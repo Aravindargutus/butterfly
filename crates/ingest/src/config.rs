@@ -295,13 +295,36 @@ impl TagFinder {
         m
     }
 
-    /// Tags for the function at `line_start..=line_end` (1-based).
+    /// Tags for the function at `line_start..=line_end` (1-based). With the
+    /// header scope, the comment block above the function: above its first
+    /// line, or above its declaration when that first line is an opening
+    /// brace of its own.
     pub fn find(&self, text: &[String], line_start: u32, line_end: u32) -> Vec<String> {
         let mut tags = Vec::new();
         if self.scope == "header" || self.scope == "both" {
             let mut header = Vec::new();
             let mut l = line_start as usize;
             let mut looked = 0;
+            // A C function's coverage region starts at its opening brace. On
+            // a line of its own (Allman style) the declaration sits between
+            // that line and the comment above it, so the scan below stopped
+            // at the signature and the tag was never seen. Skip back over the
+            // declaration first: its lines, however many, up to a blank or
+            // comment line or one ending a previous statement or block.
+            // Bounded on its own, so `lookback` still counts only the comment
+            // lines above.
+            if text.get(l.wrapping_sub(1)).is_some_and(|s| s.trim_start().starts_with('{')) {
+                let mut skipped = 0;
+                while l > 1 && skipped < DECLARATION_LINES {
+                    let Some(prev) = text.get(l - 2) else { break };
+                    let s = prev.trim();
+                    if s.is_empty() || is_comment(s) || s.ends_with(';') || s.ends_with('{') || s.ends_with('}') {
+                        break;
+                    }
+                    l -= 1;
+                    skipped += 1;
+                }
+            }
             while l > 1 && looked < self.lookback {
                 l -= 1;
                 looked += 1;
@@ -314,16 +337,7 @@ impl TagFinder {
                 // `Evidence::validate` exists to have an opinion.
                 let Some(line) = text.get(l - 1) else { continue };
                 let s = line.trim();
-                let is_comment = s.starts_with("//")
-                    || s.starts_with("/*")
-                    || s.starts_with('*')
-                    || s.starts_with("*/")
-                    || s.starts_with("#[")
-                    || s.starts_with("--")
-                    || s.starts_with('#')
-                    || s.starts_with("///")
-                    || s.starts_with("//!");
-                if !is_comment && !s.is_empty() {
+                if !is_comment(s) && !s.is_empty() {
                     break;
                 }
                 self.tags_in(s, &mut header);
@@ -347,6 +361,16 @@ impl TagFinder {
     }
 }
 
+/// The most lines of a declaration skipped back over to reach the comment
+/// above a function whose opening brace is on a line of its own.
+const DECLARATION_LINES: usize = 32;
+
+/// A line the header scan reads through: a comment, a doc comment, or an
+/// attribute or preprocessor line.
+fn is_comment(s: &str) -> bool {
+    s.starts_with("//") || s.starts_with("/*") || s.starts_with('*') || s.starts_with("*/") || s.starts_with("#[") || s.starts_with("--") || s.starts_with('#')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,6 +378,43 @@ mod tests {
     /// file on disk -- a stale export, evidence from another build, or a file
     /// edited since ingest. The header lookback walked backwards from that
     /// line and indexed the text directly.
+    fn lines(src: &str) -> Vec<String> {
+        src.lines().map(str::to_string).collect()
+    }
+
+    /// Aravindargutus/butterfly#12: a tag above a function whose opening
+    /// brace is on a line of its own, where the coverage region starts.
+    #[test]
+    fn a_tag_above_an_allman_brace_function_is_found() {
+        let f = Config::default().finder().unwrap();
+        let text = lines("/* @satisfies REQ-1 */\nint knr(int x) {\n    return x;\n}\n\n/* @satisfies REQ-2 */\nint allman(int x)\n{\n    return x;\n}\n");
+        assert_eq!(f.find(&text, 2, 4), ["REQ-1"], "K&R, as before");
+        assert_eq!(f.find(&text, 8, 10), ["REQ-2"], "the region starts at the brace on line 8");
+        // a declaration over several lines
+        let text = lines("// @satisfies REQ-3\nstatic int\nwide(int a,\n     int b)\n{\n    return a + b;\n}\n");
+        assert_eq!(f.find(&text, 5, 7), ["REQ-3"]);
+        // the declaration's lines do not use up the comment lookback
+        let narrow = Config { requirements: Requirements { lookback: 1, ..Config::default().requirements }, ..Config::default() }.finder().unwrap();
+        assert_eq!(narrow.find(&text, 5, 7), ["REQ-3"], "one comment line above, after a three-line declaration");
+        // a brace on its own line inside a function is not a declaration's:
+        // the skip stops at the line ending the statement above
+        let text = lines("/* @satisfies REQ-4 */\nint g(void) {\n    int x = 1;\n    {\n        x++;\n    }\n    return x;\n}\n");
+        assert!(f.find(&text, 4, 6).is_empty(), "the inner block takes no tag from above the function");
+    }
+
+    /// The skip never reaches past the previous function, and never takes a
+    /// tag that is not directly above the declaration.
+    #[test]
+    fn the_declaration_skip_stops_at_the_previous_function() {
+        let f = Config::default().finder().unwrap();
+        let text = lines("/* @satisfies REQ-1 */\nint a(void)\n{\n    return 1;\n}\nint b(void)\n{\n    return 2;\n}\n");
+        assert_eq!(f.find(&text, 3, 5), ["REQ-1"]);
+        assert!(f.find(&text, 7, 9).is_empty(), "b carries no tag; a's is not b's");
+        // a prototype above is a statement: it ends the skip
+        let text = lines("/* @satisfies REQ-1 */\nint proto(void);\nint c(void)\n{\n    return 3;\n}\n");
+        assert!(f.find(&text, 4, 6).is_empty());
+    }
+
     #[test]
     fn a_function_starting_past_the_end_of_the_file_does_not_panic() {
         let cfg = Config::default().finder().unwrap();

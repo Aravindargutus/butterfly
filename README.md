@@ -1563,6 +1563,16 @@ Requirement-tag patterns are regexes (capture group 1 = the ID). The file is
 picked up from the source root or the build directory, or passed with
 `--config`; the patterns used are recorded in provenance.
 
+With `scope = "header"`, a function's tags are those in the comment lines
+directly above it, read upwards for up to `lookback` comment lines. "Above
+it" means above its declaration. When the function's first line is an opening
+brace of its own (C in Allman style, where the coverage region starts at the
+brace), the declaration above that brace is skipped first, over as many lines
+as it spans (up to 32), so the comment above the signature is read (#12). Two
+placements are still not read: a comment between the signature and its
+brace, and a tag above a macro invocation with no `;` that stands directly
+above the declaration, which is read as the function's.
+
 ### `[change]` — tickets in commit messages
 
 ```toml
