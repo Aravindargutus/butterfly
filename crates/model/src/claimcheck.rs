@@ -215,6 +215,11 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
 
     let test_by_name: BTreeMap<&str, usize> = ev.tests.iter().map(|t| (t.name.as_str(), t.id)).collect();
     let per_test = !ev.tests.is_empty();
+    // Monarch's verdicts answer a test claim too, but only from results
+    // bound to this build (#18): another build's verdicts say nothing
+    // about this one.
+    let bound = ev.test_results.as_ref().filter(|r| r.is_bound());
+    let unbound = ev.test_results.as_ref().filter(|r| !r.is_bound());
 
     /// Did `t` execute any line this requirement claims?
     fn reaches(t: &crate::TestRun, scoped: &BTreeMap<usize, BTreeSet<u32>>) -> bool {
@@ -270,8 +275,39 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
 
         // 3. a test the document says verifies it, that never reached the code
         for t in &req.claim.tests {
+            if bound.is_some_and(|m| m.unverified_file(t).is_some()) {
+                // A claim whose file is not the one Monarch recorded names a
+                // test that is not established, so neither Monarch nor a
+                // same-named coverage run judges it; 3m reports it as not
+                // checked (#18 review).
+                continue;
+            }
             let name = split_claim(t).map(|(_, s)| s).unwrap_or(t.as_str());
             let Some(&id) = test_by_name.get(name) else {
+                if bound.is_some_and(|m| m.find(t).is_some()) {
+                    // Monarch ran it; its verdict is checked below.
+                    continue;
+                }
+                if let Some(m) = bound {
+                    if let Some(n) = m.find_not_executed(t) {
+                        out.disagreements.push(Disagreement {
+                            kind: "test-not-in-run".into(),
+                            requirement: req.id.clone(),
+                            claimed: t.clone(),
+                            measured: format!("`{n}` is registered with Monarch but was not executed in the run"),
+                        });
+                        continue;
+                    }
+                }
+                if unbound.is_some_and(|m| m.find(t).is_some() || m.find_not_executed(t).is_some() || m.unverified_file(t).is_some()) {
+                    out.not_checked.push(NotChecked {
+                        kind: "monarch-not-bound".into(),
+                        requirement: req.id.clone(),
+                        claimed: t.clone(),
+                        reason: "Monarch ran this test, but its results are not bound to this build, so its verdict says nothing about this build".into(),
+                    });
+                    continue;
+                }
                 if per_test {
                     out.disagreements.push(Disagreement {
                         kind: "test-not-found".into(),
@@ -334,6 +370,60 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
                     claimed: t.clone(),
                     measured: format!("`{name}` ran, but executed none of the lines this requirement claims"),
                 });
+            }
+        }
+
+        // 3m. Monarch's verdicts on the tests the document claims, and the
+        // tests Monarch says verify it that the document does not claim.
+        if let Some(m) = bound {
+            let mut claimed_ids: BTreeSet<&str> = BTreeSet::new();
+            for t in &req.claim.tests {
+                let Some(mt) = m.find(t) else {
+                    // A claim not matched for its file is not checked, also
+                    // when per-test coverage has a test of that name (#18
+                    // review), and is not an omission of the test it may
+                    // name either.
+                    if let Some(reason) = m.unverified_file(t) {
+                        out.not_checked.push(NotChecked { kind: "monarch-file-unverified".into(), requirement: req.id.clone(), claimed: t.clone(), reason });
+                        claimed_ids.extend(t.trim().split_once("::").map(|(_, id)| id));
+                    }
+                    continue;
+                };
+                claimed_ids.insert(mt.id.as_str());
+                if !mt.requirements.iter().any(|r| r == &req.id) {
+                    out.disagreements.push(Disagreement {
+                        kind: "test-does-not-cite".into(),
+                        requirement: req.id.clone(),
+                        claimed: t.clone(),
+                        measured: format!(
+                            "`{}` ran in Monarch, but cites {}",
+                            mt.id,
+                            if mt.requirements.is_empty() { "no requirement".to_string() } else { mt.requirements.join(", ") }
+                        ),
+                    });
+                } else if mt.status != crate::monarch::TestStatus::Pass {
+                    out.disagreements.push(Disagreement {
+                        kind: "test-did-not-pass".into(),
+                        requirement: req.id.clone(),
+                        claimed: t.clone(),
+                        measured: format!(
+                            "`{}` cites it, and Monarch's verdict is {}{}",
+                            mt.id,
+                            mt.status.as_str(),
+                            mt.disposition.as_ref().map(|d| format!(" (explained by {}, {}: {})", d.reviewer, d.date, d.explanation)).unwrap_or_default()
+                        ),
+                    });
+                }
+            }
+            if !req.claim.tests.is_empty() {
+                for mt in m.tests.iter().filter(|mt| mt.requirements.iter().any(|r| r == &req.id) && !claimed_ids.contains(mt.id.as_str())) {
+                    out.disagreements.push(Disagreement {
+                        kind: "cited-not-claimed".into(),
+                        requirement: req.id.clone(),
+                        claimed: "not in the document's traceability".into(),
+                        measured: format!("Monarch test `{}` cites it", mt.id),
+                    });
+                }
             }
         }
 

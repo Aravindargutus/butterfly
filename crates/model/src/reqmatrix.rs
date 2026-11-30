@@ -53,6 +53,11 @@ pub struct ReqRow {
     /// Of those, lines the attributed tests covered (or, with no per-test
     /// data, the aggregate's covered lines).
     pub lines_covered: usize,
+    /// The Monarch tests citing this requirement, as indices into
+    /// `Evidence.test_results.tests` (#16). Empty without Monarch results.
+    pub results: Vec<usize>,
+    /// Their statuses, counted: `[pass, fail, panic, timeout, crash]`.
+    pub result_counts: [u64; 5],
 }
 
 /// The whole table, with its orphans made explicit.
@@ -69,6 +74,48 @@ pub struct Matrix {
     pub functions_without_requirement: Vec<usize>,
     /// Whether coverage columns come from named tests or from the aggregate.
     pub per_test_data: bool,
+    /// Whether the evidence carries Monarch test results (#16); the three
+    /// lists below are empty without them.
+    pub test_results: bool,
+    /// Requirements tagged in code or in the requirements universe that no
+    /// passing Monarch test cites.
+    pub requirements_without_passing_test: Vec<String>,
+    /// Requirements cited by at least one Monarch test that did not pass.
+    pub requirements_with_failing_test: Vec<String>,
+    /// Requirements Monarch tests cite that no code is tagged with and the
+    /// requirements universe does not list.
+    pub requirements_tested_without_code: Vec<String>,
+    /// Every requirement a Monarch test cites, with its tests and their
+    /// statuses: the one index the rows, the lists and the report read.
+    pub results_by_requirement: BTreeMap<String, Verdicts>,
+}
+
+/// The Monarch tests citing one requirement.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Verdicts {
+    /// Indices into `Evidence.test_results.tests`, in execution order.
+    pub tests: Vec<usize>,
+    /// `[pass, fail, panic, timeout, crash]`.
+    pub counts: [u64; 5],
+}
+
+/// Requirement to Monarch tests and statuses, in one pass over the tests.
+fn index(ev: &Evidence) -> BTreeMap<String, Verdicts> {
+    let mut out: BTreeMap<String, Verdicts> = BTreeMap::new();
+    if let Some(tr) = &ev.test_results {
+        for (i, t) in tr.tests.iter().enumerate() {
+            let slot = crate::monarch::TestStatus::ALL.iter().position(|s| *s == t.status).expect("every status is listed");
+            for r in &t.requirements {
+                let v = out.entry(r.clone()).or_default();
+                // A test citing a requirement twice counts once.
+                if v.tests.last() != Some(&i) {
+                    v.tests.push(i);
+                    v.counts[slot] += 1;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// What a requirement claims inside one function.
@@ -128,6 +175,8 @@ fn aggregate_line_covered(ev: &Evidence, f: usize, ln: u32) -> bool {
 /// Build the matrix.
 pub fn compute(ev: &Evidence) -> Matrix {
     let per_test_data = !ev.tests.is_empty();
+    let results_by_requirement = index(ev);
+    let verdicts = |req: &str| results_by_requirement.get(req).map(|v| (v.tests.clone(), v.counts)).unwrap_or_default();
 
     // requirement -> function -> what it claims there. A function-level tag
     // takes the whole function; a line-level tag takes only its lines.
@@ -188,13 +237,53 @@ pub fn compute(ev: &Evidence) -> Matrix {
         if per_test_data && tests.is_empty() {
             without_tests.push((*req).to_string());
         }
-        rows.push(ReqRow { requirement: (*req).to_string(), functions: per_fn.keys().copied().collect(), tests: tests.into_iter().collect(), lines_total, lines_covered });
+        let (results, result_counts) = verdicts(req);
+        rows.push(ReqRow {
+            requirement: (*req).to_string(),
+            functions: per_fn.keys().copied().collect(),
+            tests: tests.into_iter().collect(),
+            lines_total,
+            lines_covered,
+            results,
+            result_counts,
+        });
     }
 
     let requirements_without_code = ev.requirements_universe.iter().filter(|r| !impls.contains_key(r.as_str())).cloned().collect();
     let functions_without_requirement = ev.functions.iter().filter(|f| f.requirements.is_empty() && f.line_requirements.is_empty()).map(|f| f.id).collect();
 
-    Matrix { rows, requirements_without_code, requirements_without_tests: without_tests, functions_without_requirement, per_test_data }
+    // Monarch's verdicts per requirement (#16). The requirements in scope
+    // are those the code claims and those the universe lists.
+    let (mut without_passing, mut with_failing, mut tested_without_code) = (Vec::new(), Vec::new(), Vec::new());
+    if ev.test_results.is_some() {
+        let known: BTreeSet<&str> = impls.keys().copied().chain(ev.requirements_universe.iter().map(String::as_str)).collect();
+        for &req in &known {
+            if results_by_requirement.get(req).is_none_or(|v| v.counts[0] == 0) {
+                without_passing.push(req.to_string());
+            }
+        }
+        for (req, v) in &results_by_requirement {
+            if v.counts[1..].iter().any(|&n| n > 0) {
+                with_failing.push(req.clone());
+            }
+            if !known.contains(req.as_str()) {
+                tested_without_code.push(req.clone());
+            }
+        }
+    }
+
+    Matrix {
+        rows,
+        requirements_without_code,
+        requirements_without_tests: without_tests,
+        functions_without_requirement,
+        per_test_data,
+        test_results: ev.test_results.is_some(),
+        requirements_without_passing_test: without_passing,
+        requirements_with_failing_test: with_failing,
+        requirements_tested_without_code: tested_without_code,
+        results_by_requirement,
+    }
 }
 
 #[cfg(test)]

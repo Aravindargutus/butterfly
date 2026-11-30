@@ -295,6 +295,168 @@ pub fn render_with_warnings(ev: &Evidence, res: &Resolutions, reqs: Option<&butt
         }
     }
 
+    // ---- requirements-based test results (Monarch, #16) ---------------
+    // The verdicts are Monarch's, read from its results file; Butterfly
+    // records and joins them and says so, attributing them to that file by
+    // its digest.
+    // Present only when the evidence carries Monarch results, like the other
+    // conditional sections: the numbering closes up around it otherwise.
+    match &ev.test_results {
+        None => {}
+        Some(tr) => {
+            section(&mut o, "Requirements-based test results (Monarch)");
+            let short = |d: &str| esc(&d.chars().take(12).collect::<String>());
+            let _ = write!(
+                o,
+                "<p>Verdicts below are Monarch's, recorded from <code>{}</code> <span class=muted>{}</span>. Butterfly does not judge tests; it shows which requirements they cite beside the coverage above.</p>",
+                esc(&tr.path),
+                short(&tr.sha256)
+            );
+            // Whether these verdicts are about the code whose coverage this
+            // report shows (#17). Said before anything else about them.
+            let bound = |b: &butterfly_model::monarch::Bound| match b {
+                butterfly_model::monarch::Bound::Matches => "<span class=ok>matches</span>".to_string(),
+                butterfly_model::monarch::Bound::Differs { butterfly, monarch } => {
+                    format!("<b class=bad>differs</b>: Butterfly analysed <code>{}</code>, Monarch recorded <code>{}</code>", short(butterfly), short(monarch))
+                }
+                butterfly_model::monarch::Bound::Unknown { reason } => format!("<span class=warn>cannot be compared</span>: {}", esc(reason)),
+            };
+            let binding = match &tr.binding {
+                Some(b) => {
+                    if !b.bound() {
+                        let _ = write!(
+                            o,
+                            "<div class=\"banner bad\">These Monarch results are <b>not shown to belong to this build</b>: the executable and the source revision must both match for the verdicts to be about the code whose coverage is reported here.</div>"
+                        );
+                    }
+                    format!("<tr><th>bound to this build</th><td>executable {}<br>source revision {}</td></tr>", bound(&b.executable), bound(&b.revision))
+                }
+                None => {
+                    let _ = write!(o, "<div class=\"banner bad\">No binding was recorded for these Monarch results; re-ingest them to compare them with this build.</div>");
+                    String::new()
+                }
+            };
+            if tr.mode != "formal" {
+                let _ = write!(o, "<div class=\"banner\">A <b>development</b> run: Monarch's formal-run checks (complete test set, configuration and environment named, clean revision) did not apply.</div>");
+            }
+            let revision = match (&tr.revision, tr.revision_modified) {
+                (Some(c), Some(true)) => format!("<code>{}</code> <span class=bad>with uncommitted changes</span>", short(c)),
+                (Some(c), _) => format!("<code>{}</code>", short(c)),
+                _ => "<span class=muted>not available</span>".to_string(),
+            };
+            // Where Monarch executed the tests, and the run's named
+            // configuration and environment: an emulator and a board are told
+            // apart by these, not by the target triple.
+            let execution = match &tr.execution {
+                None => "<span class=muted>not recorded</span>".to_string(),
+                Some(e) if e.kind == "target" => format!(
+                    "on a target, through the runner <code>{}</code>; driven by <code>{}</code> <span class=muted>{}</span>",
+                    esc(e.runner.as_deref().unwrap_or("")),
+                    esc(e.host_executable_path.as_deref().unwrap_or("")),
+                    short(e.host_executable_sha256.as_deref().unwrap_or(""))
+                ),
+                Some(e) => esc(&e.kind),
+            };
+            let named = |v: &Option<String>| match v {
+                Some(s) if !s.trim().is_empty() => esc(s),
+                _ => "<span class=muted>not named</span>".to_string(),
+            };
+            let inputs = if tr.inputs.is_empty() {
+                "<span class=muted>none</span>".to_string()
+            } else {
+                tr.inputs.iter().map(|i| format!("{} <code>{}</code> <span class=muted>{}</span>", esc(&i.role), esc(&i.path), short(&i.sha256))).collect::<Vec<_>>().join("<br>")
+            };
+            let c = tr.counts();
+            let verdict = if tr.verdict == "pass" { "<b class=ok>pass</b>" } else { "<b class=bad>fail</b>" };
+            let _ = write!(
+                o,
+                "<table>{binding}<tr><th>Monarch</th><td>{} ({})</td></tr><tr><th>execution</th><td>{execution}</td></tr><tr><th>environment</th><td>{}</td></tr><tr><th>configuration</th><td>{}</td></tr><tr><th>inputs</th><td>{inputs}</td></tr><tr><th>executable</th><td><code>{}</code> <span class=muted>{}</span></td></tr><tr><th>target</th><td><code>{}</code>, {}</td></tr><tr><th>revision</th><td>{revision}</td></tr><tr><th>run</th><td>{} to {}</td></tr><tr><th>verdict</th><td>{verdict}: {} executed of {} registered, {} pass, {} fail, {} panic, {} timeout, {} crash; {} unexplained{}</td></tr></table>",
+                esc(&tr.monarch_version),
+                esc(&tr.mode),
+                named(&tr.environment),
+                named(&tr.config_id),
+                esc(&tr.executable_path),
+                short(&tr.executable_sha256),
+                esc(&tr.target),
+                esc(&tr.rustc_version),
+                esc(&tr.started_utc),
+                esc(&tr.finished_utc),
+                tr.tests.len(),
+                tr.registered_tests,
+                c[0],
+                c[1],
+                c[2],
+                c[3],
+                c[4],
+                tr.unexplained,
+                if tr.complete { String::new() } else { format!("; <span class=bad>{} registered test(s) not executed</span>", tr.not_executed.len()) },
+            );
+            let m = butterfly_model::reqmatrix::compute(ev);
+            let mut reqs: std::collections::BTreeSet<&str> = m.rows.iter().map(|r| r.requirement.as_str()).collect();
+            reqs.extend(ev.requirements_universe.iter().map(String::as_str));
+            reqs.extend(tr.tests.iter().flat_map(|t| t.requirements.iter().map(String::as_str)));
+            let _ = write!(o, "<table><tr><th>requirement</th><th>tests (Monarch status)</th><th>pass</th><th>not pass</th></tr>");
+            for req in &reqs {
+                let cited: Vec<&butterfly_model::monarch::TestResult> =
+                    m.results_by_requirement.get(*req).map(|v| v.tests.iter().map(|&i| &tr.tests[i]).collect()).unwrap_or_default();
+                let pass = cited.iter().filter(|t| t.status == butterfly_model::monarch::TestStatus::Pass).count();
+                let tests = if cited.is_empty() {
+                    "<b class=bad>no Monarch test cites it</b>".to_string()
+                } else {
+                    cited
+                        .iter()
+                        .map(|t| {
+                            let cls = if t.status == butterfly_model::monarch::TestStatus::Pass { "ok" } else { "bad" };
+                            let note = match &t.disposition {
+                                Some(d) if d.legacy => {
+                                    format!(" <span class=warn-tag title=\"{}\">explained, reviewer and date not kept: re-ingest to credit it</span>", esc(&d.explanation))
+                                }
+                                Some(d) => format!(" <span class=warn-tag title=\"{}\">explained by {}, {}</span>", esc(&d.explanation), esc(&d.reviewer), esc(&d.date)),
+                                None => String::new(),
+                            };
+                            format!("<code>{}</code> <span class={cls}>{}</span>{note}", esc(&t.id), t.status.as_str())
+                        })
+                        .collect::<Vec<_>>()
+                        .join("<br>")
+                };
+                let not_pass = cited.len() - pass;
+                let _ = write!(
+                    o,
+                    "<tr><td><code>{}</code></td><td>{tests}</td><td class={}>{pass}</td><td class={}>{not_pass}</td></tr>",
+                    esc(req),
+                    if pass > 0 { "ok" } else { "bad" },
+                    if not_pass > 0 { "bad" } else { "ok" }
+                );
+            }
+            let _ = write!(o, "</table>");
+            let list = |v: &[String]| v.iter().map(|r| format!("<code>{}</code>", esc(r))).collect::<Vec<_>>().join(", ");
+            if !m.requirements_without_passing_test.is_empty() {
+                let _ = write!(
+                    o,
+                    "<p class=bad><b>{} requirement(s) with no passing Monarch test:</b> {}.</p>",
+                    m.requirements_without_passing_test.len(),
+                    list(&m.requirements_without_passing_test)
+                );
+            }
+            if !m.requirements_with_failing_test.is_empty() {
+                let _ = write!(
+                    o,
+                    "<p class=bad><b>{} requirement(s) cited by a test that did not pass:</b> {}.</p>",
+                    m.requirements_with_failing_test.len(),
+                    list(&m.requirements_with_failing_test)
+                );
+            }
+            if !m.requirements_tested_without_code.is_empty() {
+                let _ = write!(
+                    o,
+                    "<p class=warn><b>{} requirement(s) Monarch tests cite that no code here is tagged with:</b> {}. Untagged code, or a requirement outside this evidence.</p>",
+                    m.requirements_tested_without_code.len(),
+                    list(&m.requirements_tested_without_code)
+                );
+            }
+        }
+    }
+
     // ---- baseline ----
     section(&mut o, "Analysis baseline (§4.4.2.c)");
     if let Some(b) = &ev.baseline {
@@ -763,6 +925,20 @@ pub fn render_with_warnings(ev: &Evidence, res: &Resolutions, reqs: Option<&butt
                             esc(&what),
                             esc(&ob.detail)
                         );
+                    }
+                    let _ = write!(o, "</table>");
+                }
+                // Retests a Monarch run bound to this build already did (#18).
+                if !im.discharged.is_empty() {
+                    let _ = write!(
+                        o,
+                        "<p>{} retest obligation(s) discharged by Monarch results bound to this build (run <code>{}</code>): every test citing the requirement passed.</p><table><tr><th>function</th><th>requirement</th><th>passing tests</th></tr>",
+                        im.discharged.len(),
+                        esc(im.discharged[0].monarch_sha256.get(..12).unwrap_or(&im.discharged[0].monarch_sha256))
+                    );
+                    for d in &im.discharged {
+                        let name = ev.functions.get(d.function_id).map(|f| f.name.as_str()).unwrap_or("—");
+                        let _ = write!(o, "<tr><td class=mono>{}</td><td class=mono>{}</td><td class=mono>{}</td></tr>", esc(name), esc(&d.requirement), esc(&d.tests.join(", ")));
                     }
                     let _ = write!(o, "</table>");
                 }

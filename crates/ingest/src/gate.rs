@@ -36,6 +36,14 @@ pub struct Thresholds {
     /// Floor on MC/DC conditions with an independence pair or a recorded
     /// justification, percent.
     pub min_mcdc: Option<f64>,
+    /// Monarch results must be present and bound to this build (#17). The
+    /// other Monarch gates require the same before they count anything.
+    pub require_test_results: bool,
+    /// At most this many requirements with no passing Monarch test.
+    pub max_requirements_without_passing_test: Option<usize>,
+    /// At most this many requirements cited by a non-passing Monarch test
+    /// that no disposition explains.
+    pub max_failed_requirements: Option<usize>,
 }
 
 /// One reason the gate fails.
@@ -118,7 +126,7 @@ fn mcdc_counts(ev: &Evidence, res: &Resolutions) -> (usize, usize) {
 
 /// Check the absolute thresholds.
 pub fn evaluate(ev: &Evidence, res: &Resolutions, th: &Thresholds) -> Vec<Breach> {
-    let mut out = Vec::new();
+    let mut out = test_result_breaches(ev, th);
     let s = &ev.summary;
 
     if let Some(min) = th.min_lines {
@@ -219,6 +227,75 @@ fn ratio_fell(c: usize, t: usize, pc: usize, pt: usize) -> bool {
 /// `butterfly-baseline.json` fingerprints compiler, flags and object code,
 /// and deliberately carries no coverage numbers, so there is nothing in it
 /// to regress against. Freeze an evidence file instead and hand it here.
+/// The Monarch gates (#17). Each judges Monarch's verdicts as recorded; none
+/// re-judges a test.
+fn test_result_breaches(ev: &Evidence, th: &Thresholds) -> Vec<Breach> {
+    let mut out = Vec::new();
+    let wants = th.require_test_results || th.max_requirements_without_passing_test.is_some() || th.max_failed_requirements.is_some();
+    if !wants {
+        return out;
+    }
+    let Some(tr) = &ev.test_results else {
+        out.push(breach("test-results-missing", "a Monarch gate was required, but the evidence carries no Monarch results (ingest --monarch-results)".into()));
+        return out;
+    };
+    // Every Monarch gate is a statement about this build, so each needs the
+    // results bound to it first; unbound, the verdicts are about another
+    // build and are not counted (#17).
+    {
+        let describe = |what: &str, b: &butterfly_model::monarch::Bound| match b {
+            butterfly_model::monarch::Bound::Matches => None,
+            butterfly_model::monarch::Bound::Differs { butterfly, monarch } => Some(format!("{what} differs: Butterfly analysed {butterfly}, Monarch ran {monarch}")),
+            butterfly_model::monarch::Bound::Unknown { reason } => Some(format!("{what} cannot be compared: {reason}")),
+        };
+        match &tr.binding {
+            None => out.push(breach("test-results-unbound", "the Monarch results carry no binding to this build; re-ingest them".into())),
+            Some(b) => {
+                for why in [describe("the executable", &b.executable), describe("the source revision", &b.revision)].into_iter().flatten() {
+                    out.push(breach("test-results-unbound", format!("the Monarch results are not bound to this build: {why}")));
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    let m = butterfly_model::reqmatrix::compute(ev);
+    if let Some(max) = th.max_requirements_without_passing_test {
+        let n = m.requirements_without_passing_test.len();
+        if n > max {
+            out.push(breach(
+                "requirements-without-passing-test",
+                format!("{n} requirement(s) have no passing Monarch test, against a maximum of {max}: {}", m.requirements_without_passing_test.join(", ")),
+            ));
+        }
+    }
+    if let Some(max) = th.max_failed_requirements {
+        // A failing test that a reviewer's disposition explains is still a
+        // failure, but an explained one; the gate counts the unexplained. A
+        // legacy disposition, without its reviewer and date, explains nothing.
+        let failed: Vec<&str> = m
+            .results_by_requirement
+            .iter()
+            .filter(|(_, v)| {
+                v.tests.iter().any(|&i| tr.tests[i].status != butterfly_model::monarch::TestStatus::Pass && !tr.tests[i].disposition.as_ref().is_some_and(|d| d.check().is_ok()))
+            })
+            .map(|(r, _)| r.as_str())
+            .collect();
+        if failed.len() > max {
+            out.push(breach(
+                "failed-requirements",
+                format!(
+                    "{} requirement(s) are cited by a Monarch test that did not pass and that no disposition explains, against a maximum of {max}: {}",
+                    failed.len(),
+                    failed.join(", ")
+                ),
+            ));
+        }
+    }
+    out
+}
+
 pub fn regressions(ev: &Evidence, res: &Resolutions, prior: &Evidence, prior_res: &Resolutions) -> Vec<Breach> {
     let mut out = Vec::new();
     let (s, p) = (&ev.summary, &prior.summary);

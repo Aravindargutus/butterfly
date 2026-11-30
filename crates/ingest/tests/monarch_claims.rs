@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Dhakshnamoorthy Durgaraj
+
+//! `claims` against Monarch's verdicts (#18): a test the document says
+//! verifies a requirement is checked against the run, only when the run is
+//! bound to the build.
+
+mod common;
+
+use butterfly_model::claimcheck::{compare, Report};
+use butterfly_model::monarch::TestStatus;
+use butterfly_model::reqtext::{Claim, Requirement, Requirements};
+use butterfly_model::Evidence;
+
+/// One function, `f0`, tagged LLR-0; no per-test coverage.
+fn evidence(tests: &[(&str, &[&str], TestStatus)], bound: bool) -> Evidence {
+    let mut file = common::file(&["a", "b", "c"], &[Some(1), Some(1), Some(1)]);
+    let mut f = common::function(0, "f0", 1, 3);
+    f.requirements = vec!["LLR-0".into()];
+    file.function_ids.push(0);
+    let mut e = common::evidence(vec![file], vec![f]);
+    e.test_results = Some(common::monarch(tests, bound));
+    e
+}
+
+fn claiming(tests: &[&str]) -> Requirements {
+    Requirements {
+        entries: vec![Requirement {
+            id: "LLR-0".into(),
+            text: "shall".into(),
+            claim: Claim { code: vec![], tests: tests.iter().map(|t| t.to_string()).collect() },
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+fn kinds(r: &Report) -> Vec<&str> {
+    r.disagreements.iter().map(|d| d.kind.as_str()).collect()
+}
+
+#[test]
+fn m01_a_claimed_test_that_cites_it_and_passed_agrees() {
+    let r = compare(&evidence(&[("lim::clamp", &["LLR-0"], TestStatus::Pass)], true), &claiming(&["lim::clamp"]));
+    assert!(r.disagreements.is_empty() && r.not_checked.is_empty(), "{r:?}");
+    assert_eq!(r.agreed, vec!["LLR-0"]);
+    // written with the file Monarch recorded it in, as the corpus writes
+    // claims, in any spelling of that path
+    for claim in ["tests/t.rs::lim::clamp", "./tests/t.rs::lim::clamp", "tests/../tests/t.rs::lim::clamp"] {
+        let r = compare(&evidence(&[("lim::clamp", &["LLR-0"], TestStatus::Pass)], true), &claiming(&[claim]));
+        assert_eq!(r.agreed, vec!["LLR-0"], "{claim}: {r:?}");
+    }
+}
+
+/// The reviewer's reproduction: the right test ID in the wrong file is not
+/// agreement. It is left unchecked, since which test the claim means is not
+/// established, and the test it may name is not reported as unclaimed.
+#[test]
+fn m06_a_claim_naming_another_file_does_not_agree() {
+    let run: &[(&str, &[&str], TestStatus)] = &[("lim::clamp", &["LLR-0"], TestStatus::Pass)];
+    for claim in ["tests/wrong.rs::lim::clamp", "other/t.rs::lim::clamp", "t2.rs::lim::clamp"] {
+        let r = compare(&evidence(run, true), &claiming(&[claim]));
+        assert!(r.agreed.is_empty() && r.disagreements.is_empty(), "{claim}: {r:?}");
+        assert_eq!(r.not_checked.len(), 1, "{claim}: {r:?}");
+        assert_eq!(r.not_checked[0].kind, "monarch-file-unverified");
+        assert!(r.not_checked[0].reason.contains("declared in `tests/t.rs`"), "{}", r.not_checked[0].reason);
+    }
+    // A test that did not execute has no recorded file to check against.
+    let r = compare(&evidence(run, true), &claiming(&["tests/t.rs::t::skipped"]));
+    assert_eq!(r.not_checked.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>(), ["monarch-file-unverified"], "{r:?}");
+    assert!(r.not_checked[0].reason.contains("records no file"), "{}", r.not_checked[0].reason);
+    // Unbound, it is the binding that leaves it unchecked.
+    let r = compare(&evidence(run, false), &claiming(&["tests/wrong.rs::lim::clamp"]));
+    assert_eq!(r.not_checked.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>(), ["monarch-not-bound"], "{r:?}");
+}
+
+#[test]
+fn m02_each_disagreement() {
+    let run: &[(&str, &[&str], TestStatus)] =
+        &[("t::other", &["LLR-9"], TestStatus::Pass), ("t::failing", &["LLR-0"], TestStatus::Fail), ("t::extra", &["LLR-0"], TestStatus::Pass)];
+    let r = compare(&evidence(run, true), &claiming(&["t::other", "t::failing", "t::skipped"]));
+    assert_eq!(kinds(&r), vec!["test-not-in-run", "test-does-not-cite", "test-did-not-pass", "cited-not-claimed"], "{r:?}");
+    assert!(r.disagreements[1].measured.contains("cites LLR-9"));
+    assert!(r.disagreements[2].measured.contains("verdict is fail"));
+    assert!(r.disagreements[3].measured.contains("t::extra"));
+    assert!(r.agreed.is_empty());
+}
+
+#[test]
+fn m03_unbound_results_check_nothing_and_say_so() {
+    let r = compare(&evidence(&[("t::failing", &["LLR-0"], TestStatus::Fail)], false), &claiming(&["t::failing"]));
+    assert!(r.disagreements.is_empty(), "{r:?}");
+    assert_eq!(r.not_checked.len(), 1);
+    assert_eq!(r.not_checked[0].kind, "monarch-not-bound");
+    assert!(r.agreed.is_empty(), "unchecked is not agreed");
+}
+
+#[test]
+fn m04_matching_is_exact() {
+    // a near miss is not the test: no false agreement
+    let run: &[(&str, &[&str], TestStatus)] = &[("lim::clamp", &["LLR-0"], TestStatus::Pass)];
+    for claim in ["clamp", "lim::clam", "lim::clamp_nan", "other::lim::clamp"] {
+        let r = compare(&evidence(run, true), &claiming(&[claim]));
+        assert!(r.agreed.is_empty(), "{claim}: {r:?}");
+    }
+}
+
+#[test]
+fn m05_with_no_test_claims_monarch_adds_nothing() {
+    let r = compare(&evidence(&[("t::a", &["LLR-0"], TestStatus::Fail)], true), &claiming(&[]));
+    assert!(r.disagreements.is_empty(), "the document made no test claim to contradict: {r:?}");
+}
+
+/// The reviewer's re-review: an absolute path was matched to another by its
+/// suffix, and a per-test coverage run of the same name skipped the file
+/// check. Paths now match only when equal, both relative or both absolute.
+#[test]
+fn m07_paths_match_exactly_and_coverage_does_not_bypass_the_file_check() {
+    let run: &[(&str, &[&str], TestStatus)] = &[("lim::clamp", &["LLR-0"], TestStatus::Pass)];
+    let mut e = evidence(run, true);
+    e.test_results.as_mut().unwrap().tests[0].file = "/work/tests/t.rs".into();
+    let r = compare(&e, &claiming(&["/work/tests/t.rs::lim::clamp"]));
+    assert_eq!(r.agreed, vec!["LLR-0"], "{r:?}");
+    for claim in ["/tests/t.rs::lim::clamp", "tests/t.rs::lim::clamp", "/other/work/tests/t.rs::lim::clamp", "../tests/t.rs::lim::clamp"] {
+        let r = compare(&e, &claiming(&[claim]));
+        assert!(r.agreed.is_empty() && r.disagreements.is_empty(), "{claim}: {r:?}");
+        assert_eq!(r.not_checked.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>(), ["monarch-file-unverified"], "{claim}: {r:?}");
+    }
+    // Per-test coverage has a run of the same name that reached f0.
+    let mut e = evidence(run, true);
+    e.functions[0].tests = vec![0];
+    let mut lines = std::collections::BTreeMap::new();
+    lines.insert(0usize, vec![(1u32, 3u32)]);
+    e.tests = vec![butterfly_model::TestRun { id: 0, name: "lim::clamp".into(), path: "clamp.json".into(), functions: vec![0], lines }];
+    let r = compare(&e, &claiming(&["tests/wrong.rs::lim::clamp"]));
+    assert!(r.agreed.is_empty(), "{r:?}");
+    assert_eq!(r.not_checked.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>(), ["monarch-file-unverified"], "{r:?}");
+    let r = compare(&e, &claiming(&["tests/t.rs::lim::clamp"]));
+    assert_eq!(r.agreed, vec!["LLR-0"], "with the recorded file it agrees: {r:?}");
+}
+
+/// The reviewer's third probe: a same-named coverage run that did not reach
+/// the requirement's code judged a wrong-file claim (`test-does-not-reach`),
+/// which can fail `claims`, though the claim's test was never established.
+#[test]
+fn m08_an_unverified_claim_is_not_judged_by_coverage_either() {
+    let run: &[(&str, &[&str], TestStatus)] = &[("lim::clamp", &["LLR-0"], TestStatus::Pass)];
+    let mut e = evidence(run, true);
+    // the coverage run of that name reached nothing of f0
+    e.tests = vec![butterfly_model::TestRun { id: 0, name: "lim::clamp".into(), path: "clamp.json".into(), functions: vec![], lines: Default::default() }];
+    let r = compare(&e, &claiming(&["tests/wrong.rs::lim::clamp"]));
+    assert!(r.disagreements.is_empty() && r.agreed.is_empty(), "{r:?}");
+    assert_eq!(r.not_checked.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>(), ["monarch-file-unverified"], "{r:?}");
+    // With the recorded file, coverage does judge it.
+    let r = compare(&e, &claiming(&["tests/t.rs::lim::clamp"]));
+    assert!(r.disagreements.iter().any(|d| d.kind == "test-does-not-reach"), "{r:?}");
+}
