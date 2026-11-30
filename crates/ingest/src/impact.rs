@@ -263,6 +263,35 @@ pub fn compute(ev: &Evidence, res: &Resolutions) -> Result<Impact, String> {
             );
         }
     }
+    // Which requirements Monarch's verdicts discharge (#18): only from
+    // results bound to this build, only from a run that executed every
+    // registered test, and only when every test citing the requirement
+    // passed. A disposition explains a failure; it does not make it a
+    // passing retest. A filtered run's skipped tests are listed by identity
+    // alone, without the requirements they cite, so any of them may also
+    // verify the requirement, unrun (#18 review).
+    enum Retest {
+        Discharged(Vec<String>),
+        Open(String),
+    }
+    let retest = |r: &str| -> Retest {
+        let Some(tr) = &ev.test_results else { return Retest::Open(String::new()) };
+        if !tr.is_bound() {
+            return Retest::Open("; the Monarch results are not bound to this build, so they cannot discharge it".into());
+        }
+        let citing: Vec<&butterfly_model::monarch::TestResult> = tr.tests.iter().filter(|t| t.requirements.iter().any(|x| x == r)).collect();
+        let failed: Vec<&str> = citing.iter().filter(|t| t.status != butterfly_model::monarch::TestStatus::Pass).map(|t| t.id.as_str()).collect();
+        if citing.is_empty() {
+            Retest::Open("; no test in the Monarch run cites it".into())
+        } else if !failed.is_empty() {
+            Retest::Open(format!("; in the Monarch run, {} did not pass", failed.join(", ")))
+        } else if !tr.complete || !tr.not_executed.is_empty() {
+            Retest::Open(format!("; the Monarch run did not execute {} of its {} registered test(s), any of which may also verify it", tr.not_executed.len(), tr.registered_tests))
+        } else {
+            Retest::Discharged(citing.iter().map(|t| t.id.clone()).collect())
+        }
+    };
+    let mut discharged: Vec<butterfly_model::Discharge> = Vec::new();
     let mut add = |sev: &str, kind: &str, f: usize, target: Option<usize>, key: Option<String>, req: Option<String>, commit: Option<usize>, detail: String| {
         add_full(sev, kind, Some(f), target, key, req, commit, None, None, detail);
     };
@@ -330,7 +359,16 @@ pub fn compute(ev: &Evidence, res: &Resolutions) -> Result<Impact, String> {
         }
         // ---- advisory: what to re-run ------------------------------------
         for r in &reqs {
-            add("advisory", "retest-requirement", fi, None, None, Some(r.clone()), None, format!("re-run the tests for {r}"));
+            match retest(r) {
+                Retest::Discharged(tests) => discharged.push(butterfly_model::Discharge {
+                    kind: "retest-requirement".into(),
+                    function_id: fi,
+                    requirement: r.clone(),
+                    monarch_sha256: ev.test_results.as_ref().map(|t| t.sha256.clone()).unwrap_or_default(),
+                    tests,
+                }),
+                Retest::Open(why) => add("advisory", "retest-requirement", fi, None, None, Some(r.clone()), None, format!("re-run the tests for {r}{why}")),
+            }
         }
         let mut seen_callers = BTreeSet::new();
         for c in &f.callers {
@@ -456,5 +494,6 @@ pub fn compute(ev: &Evidence, res: &Resolutions) -> Result<Impact, String> {
         // revision it was derived from (#249).
         resolutions_digest: resolutions_digest(res),
         evidence_digest: evidence_digest(ev),
+        discharged,
     })
 }

@@ -1243,7 +1243,9 @@ async fn gates_handler(State(s): State<Arc<AppState>>, Query(q): Query<GateQuery
         Err(r) => return r,
     };
     let th = match (pct(q.min_lines), pct(q.min_outcomes), pct(q.min_mcdc)) {
-        (Ok(l), Ok(o), Ok(m)) => butterfly_ingest::gate::Thresholds { min_lines: l, min_outcomes: o, min_mcdc: m, max_unresolved_gaps: q.max_unresolved_gaps },
+        (Ok(l), Ok(o), Ok(m)) => {
+            butterfly_ingest::gate::Thresholds { min_lines: l, min_outcomes: o, min_mcdc: m, max_unresolved_gaps: q.max_unresolved_gaps, ..Default::default() }
+        }
         (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
     let st = s.clone();

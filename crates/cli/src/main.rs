@@ -75,6 +75,10 @@ enum Cmd {
         /// only add attribution.
         #[arg(long = "tests")]
         tests: Vec<PathBuf>,
+        /// A Monarch results file (monarch-result/1): requirements-based test
+        /// verdicts to record beside the coverage. Read whole or refused.
+        #[arg(long = "monarch-results")]
+        monarch_results: Option<PathBuf>,
         /// Frozen analysis baseline to compare against (see `baseline`).
         #[arg(long)]
         baseline: Option<PathBuf>,
@@ -303,6 +307,20 @@ enum Cmd {
         /// Floor on MC/DC conditions proven or justified, percent
         #[arg(long, value_parser = parse_pct)]
         min_mcdc: Option<f64>,
+        /// Monarch results must be present and bound to this build: the
+        /// executable and the source revision both match (#17).
+        #[arg(long)]
+        require_test_results: bool,
+        /// At most N requirements with no passing Monarch test (#17).
+        /// Like every Monarch gate, it first requires the results bound to
+        /// this build, and counts nothing from another build.
+        #[arg(long, value_name = "N")]
+        max_requirements_without_passing_test: Option<usize>,
+        /// At most N requirements cited by a Monarch test that did not pass
+        /// and that no valid disposition explains (#17). Requires the
+        /// results bound to this build, as above.
+        #[arg(long, value_name = "N")]
+        max_failed_requirements: Option<usize>,
         /// A prior evidence file nothing may be worse than. This is prior
         /// *evidence*, not butterfly-baseline.json: the baseline fingerprints
         /// the build and deliberately carries no coverage to regress against
@@ -464,6 +482,14 @@ fn print_impact(ev: &butterfly_model::Evidence, imp: &butterfly_model::Impact) {
         }
         if imp.obligations.len() > 300 {
             let _ = writeln!(so, "… {} more (use --json for all)", imp.obligations.len() - 300);
+        }
+    }
+    if !imp.discharged.is_empty() {
+        let _ = writeln!(so);
+        let _ = writeln!(so, "discharged by Monarch results bound to this build ({}):", imp.discharged.len());
+        for d in &imp.discharged {
+            let name = ev.functions.get(d.function_id).map(|f| f.name.as_str()).unwrap_or("—");
+            let _ = writeln!(so, "  {:<19} {:<30} {:<28} passed: {}", d.kind, name.chars().take(30).collect::<String>(), d.requirement, d.tests.join(", "));
         }
     }
     for cv in &imp.caveats {
@@ -805,6 +831,7 @@ fn main() -> Result<()> {
             stack_usage,
             requirements,
             tests,
+            monarch_results,
             baseline,
             config,
             out,
@@ -839,6 +866,9 @@ fn main() -> Result<()> {
             }
             if requirements.is_some() {
                 opts.requirements_list = requirements;
+            }
+            if monarch_results.is_some() {
+                opts.monarch_results = monarch_results;
             }
             if baseline.is_some() {
                 opts.baseline = baseline;
@@ -1057,18 +1087,47 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Check { evidence, resolutions, no_resolutions, max_unresolved_gaps, min_lines, min_outcomes, min_mcdc, no_regression, json } => {
+        Cmd::Check {
+            evidence,
+            resolutions,
+            no_resolutions,
+            max_unresolved_gaps,
+            min_lines,
+            min_outcomes,
+            min_mcdc,
+            require_test_results,
+            max_requirements_without_passing_test,
+            max_failed_requirements,
+            no_regression,
+            json,
+        } => {
             let text = read_evidence_text(&evidence)?;
             let ev: butterfly_model::Evidence = serde_json::from_str(&text).with_context(|| format!("{} is not a butterfly evidence file", evidence.display()))?;
             ev.validate().map_err(|e| anyhow::anyhow!("{}: inconsistent evidence — {e}", evidence.display()))?;
             ev.check_summary_derivation().map_err(|e| anyhow::anyhow!("{}: {e}", evidence.display()))?;
             let (res, _) = if no_resolutions { (butterfly_model::Resolutions::default(), None) } else { load_resolutions(&evidence, &ev, resolutions)? };
 
-            let th = butterfly_ingest::gate::Thresholds { max_unresolved_gaps, min_lines, min_outcomes, min_mcdc };
+            let th = butterfly_ingest::gate::Thresholds {
+                max_unresolved_gaps,
+                min_lines,
+                min_outcomes,
+                min_mcdc,
+                require_test_results,
+                max_requirements_without_passing_test,
+                max_failed_requirements,
+            };
             // Nothing asked, nothing judged: a quiet exit 0 would read as a
             // gate that held. One line says so, in the viewer's words; the
             // exit status and stdout are what a pass gives (#325).
-            if max_unresolved_gaps.is_none() && min_lines.is_none() && min_outcomes.is_none() && min_mcdc.is_none() && no_regression.is_none() {
+            if max_unresolved_gaps.is_none()
+                && min_lines.is_none()
+                && min_outcomes.is_none()
+                && min_mcdc.is_none()
+                && no_regression.is_none()
+                && !require_test_results
+                && max_requirements_without_passing_test.is_none()
+                && max_failed_requirements.is_none()
+            {
                 eprintln!("note     : no thresholds given; nothing is gated");
             }
             let mut breaches = butterfly_ingest::gate::evaluate(&ev, &res, &th);
@@ -1362,10 +1421,18 @@ fn main() -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             }
-            if ev.tests.is_empty() {
+            let monarch_bound = ev.test_results.as_ref().is_some_and(|r| r.is_bound());
+            if ev.tests.is_empty() && !monarch_bound {
                 // Without per-test data a test claim cannot be checked at
                 // all, and silence would read as agreement.
                 eprintln!("note       no per-test coverage in this evidence, so test claims were not checked (see --tests on ingest)");
+            } else if ev.tests.is_empty() {
+                // Monarch's verdicts answer whether a claimed test ran, cites
+                // the requirement and passed; not which lines it executed.
+                eprintln!("note       no per-test coverage in this evidence: test claims were checked against Monarch's verdicts, not against the lines each test executed (see --tests on ingest)");
+            }
+            if ev.test_results.as_ref().is_some_and(|r| !r.is_bound()) {
+                eprintln!("note       the Monarch results are not bound to this build, so their verdicts were not used");
             }
             // What could not be checked, claim by claim. The note above says
             // it of the *evidence*; this says it of the *claims*, which is

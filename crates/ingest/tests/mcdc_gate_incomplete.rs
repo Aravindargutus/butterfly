@@ -20,7 +20,7 @@ fn res() -> Resolutions {
 }
 
 fn only_mcdc(min: f64) -> Thresholds {
-    Thresholds { max_unresolved_gaps: None, min_lines: None, min_outcomes: None, min_mcdc: Some(min) }
+    Thresholds { max_unresolved_gaps: None, min_lines: None, min_outcomes: None, min_mcdc: Some(min), ..Default::default() }
 }
 
 /// One function with a single, fully covered decision: on its own it is 100%.

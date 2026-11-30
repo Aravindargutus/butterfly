@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 pub mod claimcheck;
 pub mod limits;
+pub mod monarch;
 pub mod reqmatrix;
 pub mod reqtext;
 pub mod resolutions;
@@ -68,6 +69,11 @@ pub struct Evidence {
     /// git history (`butterfly changes`). Absent until that command has run.
     #[serde(default)]
     pub changes: Option<Changes>,
+    /// Requirements-based test verdicts from a Monarch results file
+    /// (`ingest --monarch-results`, #16). Absent unless one was given, so
+    /// older evidence still loads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_results: Option<monarch::TestResults>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +174,26 @@ pub struct Impact {
     pub resolutions_digest: String,
     #[serde(default)]
     pub evidence_digest: String,
+    /// `retest-requirement` obligations that Monarch results bound to this
+    /// build discharge (#18). Kept apart from `obligations`, which, with the
+    /// counts and `--fail-on`, stay "what is still to do".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discharged: Vec<Discharge>,
+}
+
+/// A retest obligation that a Monarch run discharged: the requirement of a
+/// changed function, with every test citing it passed in a run bound to this
+/// build (#18).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Discharge {
+    pub kind: String,
+    pub function_id: usize,
+    pub requirement: String,
+    /// The Monarch results file's SHA-256: the run that discharged it.
+    pub monarch_sha256: String,
+    /// The passing tests citing the requirement.
+    pub tests: Vec<String>,
 }
 
 /// One thing to do or to redo. `kind` values and their severities:
@@ -1625,6 +1651,35 @@ impl Evidence {
         if let Some(r) = &self.provenance.source_revision {
             r.check()?;
         }
+        if let Some(r) = &self.test_results {
+            r.check().map_err(|e| format!("testResults: {e}"))?;
+        }
+        // The results file's path and digest, as the section records them,
+        // must be the ones provenance recorded when it was read, and each
+        // requires the other. A consistency check: a digest kept inside the
+        // same document cannot authenticate edited result rows; it only stops
+        // the two records disagreeing about which file the verdicts came from.
+        let read: Vec<&InputArtifact> = self.provenance.inputs.iter().filter(|i| i.role == "monarch-results").collect();
+        match (&self.test_results, read.as_slice()) {
+            (None, []) => {}
+            (Some(r), [i]) if i.path == r.path && i.sha256 == r.sha256 => {}
+            (Some(r), [i]) => return Err(format!("testResults: path {} and sha256 {} disagree with provenance's monarch-results input {} {}", r.path, r.sha256, i.path, i.sha256)),
+            (Some(_), []) => return Err("testResults: no monarch-results input in provenance".into()),
+            (None, _) => return Err("provenance lists a monarch-results input, but there is no testResults section".into()),
+            (Some(_), _) => return Err("provenance lists more than one monarch-results input".into()),
+        }
+        // The binding is derived from the objects and the revision in this
+        // same evidence; a stored one that no longer follows from them is
+        // refused rather than shown (#17).
+        if let Some(r) = &self.test_results {
+            if let Some(b) = &r.binding {
+                let objects: Vec<&InputArtifact> = self.provenance.inputs.iter().filter(|i| i.role == "object").collect();
+                let now = monarch::Binding::of(r, &objects, self.provenance.source_revision.as_ref());
+                if *b != now {
+                    return Err(format!("testResults.binding: recorded {b:?}, but the evidence gives {now:?}"));
+                }
+            }
+        }
         let (nf, nfn, nsym, ng) = (self.files.len(), self.functions.len(), self.symbols.len(), self.globals.len());
         // Macros, not closures, so the message is built only when the check
         // fails. As closures taking `&str`, every call site had to `format!`
@@ -2394,6 +2449,7 @@ mod tests {
             ozone_report: None,
             baseline: None,
             changes: None,
+            test_results: None,
         }
     }
 

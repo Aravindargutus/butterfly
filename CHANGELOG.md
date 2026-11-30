@@ -134,6 +134,41 @@ nothing below is waiting on the tag.
   measurement (#59, issue #57).
 - Requirement statements in the source pane (#60), in the report (#62), and a
   requirements viewer (#68).
+- Requirements-based test verdicts from Monarch, a separately qualified
+  DO-178C test harness for Rust (#16). `butterfly ingest --monarch-results`
+  reads its results file (`monarch-result/1`) whole or refuses it: an unknown
+  schema, a record out of place, an unknown status, a run without its
+  summary, counts that disagree, or a cited identifier missing from the
+  listing its declared requirements, test-case or couplings file promises are
+  errors naming the file and line. The
+  verdicts are kept in a new optional `testResults` section, checked on every
+  load, and the file is recorded in `provenance.inputs` (role
+  `monarch-results`). The requirements matrix gains per-requirement verdicts
+  and three lists (no passing test, a failing test, tested but tagged nowhere);
+  the report gains a "Requirements-based test results (Monarch)" section,
+  present only when the evidence carries results; the viewer's requirement
+  panel shows the tests citing a requirement and their statuses. Butterfly
+  shares no code with Monarch and does not judge tests: every verdict is
+  attributed to the Monarch run by the results file's digest. An additive
+  field; evidence without it loads as before.
+- Monarch results are bound to the analysed build (#17): ingest records
+  whether Monarch's executable or target image is an object Butterfly
+  analysed (by SHA-256) and whether Monarch's commit is Butterfly's source
+  revision, each `matches`, `differs` or `unknown` with the reason; every load
+  checks the stored binding against the evidence. The report and the viewer
+  say plainly when results are not shown to belong to the build. `check`
+  gains `--require-test-results`, `--max-requirements-without-passing-test`
+  and `--max-failed-requirements`; without Monarch results each is a breach.
+- Monarch phase 3 (#18), from results bound to the build only: `impact`
+  discharges a `retest-requirement` obligation when the run executed every
+  registered test and every Monarch test citing the requirement passed, and
+  lists it under `discharged` with the tests and the run's digest, out of the
+  open counts (a filtered run discharges nothing: a test it skipped may also
+  verify the requirement); `claims` checks the document's test claims against
+  Monarch's verdicts (`test-not-in-run`, `test-does-not-cite`,
+  `test-did-not-pass`, `cited-not-claimed`), and reports claims on an unbound
+  run, and `file::id` claims whose file is not the one Monarch recorded, as
+  not checked.
 
 ### Baselines and change impact
 
