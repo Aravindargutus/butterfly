@@ -260,3 +260,72 @@ fn serve_with_gcov_branch(tag: &str) -> Option<(Server, String)> {
 
     Some((start(dir), key))
 }
+
+/// #22: two declarations of one name, as two C++ overloads on one line that
+/// demangle alike. The viewer keys each one's source-to-object review by its
+/// declaration, and the server accepts those keys; the name-only key, which
+/// would read as both, is refused, as is a declaration key naming nothing.
+#[test]
+fn a_shared_name_is_reviewed_per_declaration_over_http() {
+    let Some(ev) = evidence() else { return };
+    let dir = butterfly_testsupport::scratch_dir("res-api-shared-name");
+    // the example's first function, and a second declaration of its name
+    // at another column of the same line
+    let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ev).unwrap()).unwrap();
+    let fns = v["functions"].as_array_mut().unwrap();
+    let id = fns.len();
+    let mut twin = fns[0].clone();
+    fns[0]["colStart"] = 1.into();
+    fns[0]["colEnd"] = 2.into();
+    twin["id"] = id.into();
+    // a symbol of its own, as an overload has; the original keeps its name
+    twin["mangled"] = format!("{}_twin", twin["name"].as_str().unwrap()).into();
+    twin["colStart"] = 40.into();
+    twin["colEnd"] = 41.into();
+    twin["object"] = serde_json::Value::Null;
+    twin["symbolId"] = serde_json::Value::Null;
+    twin["count"] = 0.into();
+    twin["tests"] = serde_json::json!([]);
+    // its own branches and decisions would count twice in the summary
+    twin["branches"] = serde_json::json!([]);
+    twin["decisions"] = serde_json::json!([]);
+    let (name, file_id, line) = (twin["name"].as_str().unwrap().to_string(), twin["fileId"].as_u64().unwrap() as usize, twin["lineStart"].as_u64().unwrap());
+    fns.push(twin);
+    v["files"][file_id]["functionIds"].as_array_mut().unwrap().push(id.into());
+    v["summary"]["functions"] = (id + 1).into();
+    let file = v["files"][file_id]["display"].as_str().unwrap().to_string();
+    // with each function's object fingerprint, as this Butterfly ingests it
+    let mut filled: butterfly_model::Evidence = serde_json::from_value(v).unwrap();
+    filled.fill_object_fingerprints();
+    let v = serde_json::to_value(&filled).unwrap();
+    std::fs::write(dir.join("evidence.json"), serde_json::to_vec(&v).unwrap()).unwrap();
+    let mut srv = start(dir);
+
+    let post = |srv: &mut Server, key: &str| {
+        let body = serde_json::json!({"key": key, "category": "traceable", "justification": "compared", "author": "me", "date": "2026-11-30"}).to_string();
+        request(srv, "POST", "/api/resolutions", &body)
+    };
+    // each declaration's key, as the viewer computes it (`s2oKey`)
+    let parsed: butterfly_model::Evidence = serde_json::from_value(v).unwrap();
+    let ix = butterfly_model::S2oIndex::new(&parsed);
+    let keys: Vec<String> = [0, id].iter().map(|&i| ix.key(i).to_string()).collect();
+    for k in &keys {
+        assert!(k.starts_with(&format!("s2o:{name}")) && k.contains(&format!("|{file}|h:")), "{k}");
+    }
+    assert_ne!(keys[0], keys[1]);
+    let (status, body) = post(&mut srv, &keys[0]);
+    assert_eq!(status, 200, "the declaration takes its own review: {body}");
+    let (_, saved) = request(&mut srv, "GET", "/api/resolutions", "");
+    let fp = parsed.functions[0].object_fingerprint.clone().expect("a fingerprint");
+    assert!(saved.contains(&fp), "stamped by the server with the object code reviewed: {saved}");
+    // the twin has no object code here: nothing to review it against
+    let (status, body) = post(&mut srv, &keys[1]);
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("no object code"), "{body}");
+    let (status, body) = post(&mut srv, &format!("s2o:{name}"));
+    assert_eq!(status, 400, "the name-only key would read as both declarations': {body}");
+    let (status, body) = post(&mut srv, &keys[1].replace("_twin|", "_other|"));
+    assert_eq!(status, 400, "no function has that symbol: {body}");
+    let (status, body) = post(&mut srv, &format!("s2o:{name}|{file}|L{line}C1"));
+    assert_eq!(status, 400, "a position alone names no function for certain: {body}");
+}

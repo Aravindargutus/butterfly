@@ -27,7 +27,10 @@ fn no_res() -> Resolutions {
 fn resolve(keys: &[String]) -> Resolutions {
     Resolutions {
         schema: RESOLUTIONS_SCHEMA.into(),
-        entries: keys.iter().map(|k| Resolution { key: k.clone(), category: "a".into(), justification: "t".into(), author: "t".into(), date: "2026-09-02".into() }).collect(),
+        entries: keys
+            .iter()
+            .map(|k| Resolution { key: k.clone(), category: "a".into(), justification: "t".into(), author: "t".into(), date: "2026-09-02".into(), object: None })
+            .collect(),
     }
 }
 

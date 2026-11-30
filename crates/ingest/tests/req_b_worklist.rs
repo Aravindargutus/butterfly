@@ -13,7 +13,10 @@ use butterfly_model::*;
 fn res(keys: &[String]) -> Resolutions {
     Resolutions {
         schema: RESOLUTIONS_SCHEMA.into(),
-        entries: keys.iter().map(|k| Resolution { key: k.clone(), category: "a".into(), justification: "t".into(), author: "t".into(), date: "2026-10-01".into() }).collect(),
+        entries: keys
+            .iter()
+            .map(|k| Resolution { key: k.clone(), category: "a".into(), justification: "t".into(), author: "t".into(), date: "2026-10-01".into(), object: None })
+            .collect(),
     }
 }
 

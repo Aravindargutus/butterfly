@@ -94,8 +94,25 @@ pub fn render(ev: &Evidence, res: &Resolutions, reqs: Option<&butterfly_model::r
     render_with_warnings(ev, res, reqs, variant, &[])
 }
 
+/// Why a saved source-to-object review credits no function.
+fn s2o_unmatched_why(s2o: &butterfly_model::S2oIndex, e: &Resolution) -> &'static str {
+    if s2o.object_changed(e).is_some() {
+        "the object code has changed since it was reviewed"
+    } else if s2o.owner(&e.key).is_some() && e.object.is_none() {
+        "saved without a record of the object code reviewed, so it cannot be verified"
+    } else if s2o.owner(&e.key).is_some() {
+        "the object code reviewed cannot be compared with this evidence"
+    } else {
+        "its key no longer identifies one function as compiled"
+    }
+}
+
 pub fn render_with_warnings(ev: &Evidence, res: &Resolutions, reqs: Option<&butterfly_model::reqtext::Requirements>, variant: Option<&str>, req_stale: &[String]) -> String {
     let r: BTreeMap<&str, &Resolution> = res.entries.iter().map(|e| (e.key.as_str(), e)).collect();
+    // A source-to-object review, credited only from the key that is this
+    // function's alone (#22); the index is built once for every lookup.
+    let s2o = butterfly_model::S2oIndex::new(ev);
+    let s2o_review = |f: &Function| -> Option<&Resolution> { r.get(s2o.key(f.id)).copied().filter(|x| s2o.credits(x)) };
     let s = &ev.summary;
     let pv = &ev.provenance;
     let mut o = String::new();
@@ -377,8 +394,7 @@ pub fn render_with_warnings(ev: &Evidence, res: &Resolutions, reqs: Option<&butt
         } else {
             format!(" <small class=muted>incl. {}</small>", esc(&f.variants.iter().filter_map(|v| v.variant.as_deref()).collect::<Vec<_>>().join(" ")))
         };
-        let rev = r
-            .get(format!("s2o:{}", f.name).as_str())
+        let rev = s2o_review(f)
             .map(|x| format!("{} — {} ({}, {})", esc(&x.category), esc(&x.justification), esc(&x.author), esc(&x.date)))
             .unwrap_or_else(|| "<span class=muted>not reviewed</span>".into());
         // no record: no count and no line figures of its own (#273)
@@ -575,7 +591,7 @@ pub fn render_with_warnings(ev: &Evidence, res: &Resolutions, reqs: Option<&butt
 
     // ---- source-to-object review ----
     let fns: Vec<&Function> = ev.functions.iter().filter(|f| f.object.is_some()).collect();
-    let reviewed: Vec<&Function> = fns.iter().copied().filter(|f| r.contains_key(format!("s2o:{}", f.name).as_str())).collect();
+    let reviewed: Vec<&Function> = fns.iter().copied().filter(|f| s2o_review(f).is_some()).collect();
     let tot_l: usize = fns.iter().map(|f| f.lines_total).sum();
     let rev_l: usize = reviewed.iter().map(|f| f.lines_total).sum();
     section(&mut o, "Source-to-object traceability analysis (A-7 obj 9, CAST-12)");
@@ -585,7 +601,7 @@ pub fn render_with_warnings(ev: &Evidence, res: &Resolutions, reqs: Option<&butt
         for k in f.constructs.keys() {
             let e = cons.entry(k.as_str()).or_default();
             e.0 += 1;
-            if r.contains_key(format!("s2o:{}", f.name).as_str()) {
+            if s2o_review(f).is_some() {
                 e.1 += 1;
             }
         }
@@ -606,13 +622,17 @@ pub fn render_with_warnings(ev: &Evidence, res: &Resolutions, reqs: Option<&butt
         ev.baseline.as_ref().map(|b| b.functions_source_changed.contains(&f.name) || b.functions_object_changed.contains(&f.name) || b.status == "changed").unwrap_or(false)
     };
     if !reviewed.is_empty() {
-        let _ = write!(o, "<table><tr><th>function</th><th>verdict</th><th>notes</th><th>reviewer</th><th>date</th><th>status</th></tr>");
+        // two functions can demangle alike (#22): the compiled symbol and
+        // the line say which one the verdict is of
+        let _ = write!(o, "<table><tr><th>function</th><th>compiled symbol</th><th>verdict</th><th>notes</th><th>reviewer</th><th>date</th><th>status</th></tr>");
         for f in &reviewed {
-            let x = r[format!("s2o:{}", f.name).as_str()];
+            let Some(x) = s2o_review(f) else { continue };
             let _ = write!(
                 o,
-                "<tr><td class=mono>{}</td><td{}>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"{}\">{}</td></tr>",
+                "<tr><td class=mono>{} <small>L{}</small></td><td class=mono>{}</td><td{}>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"{}\">{}</td></tr>",
                 esc(&f.name),
+                f.line_start,
+                esc(&f.mangled),
                 // a review that found the object code not traceable is a
                 // finding needing action, not a pass
                 if x.category == "not-traceable" { " class=bad" } else { "" },
@@ -622,6 +642,31 @@ pub fn render_with_warnings(ev: &Evidence, res: &Resolutions, reqs: Option<&butt
                 esc(&x.date),
                 if stale(f) { "bad" } else { "ok" },
                 if stale(f) { "STALE (baseline changed)" } else { "valid" }
+            );
+        }
+        let _ = write!(o, "</table>");
+    }
+    // A saved review that credits no function is listed, with the functions
+    // it may be of, so it is neither lost nor counted above (#22).
+    let unmatched: Vec<&Resolution> = res.entries.iter().filter(|e| butterfly_model::resolutions::is_s2o_review_key(&e.key) && !s2o.credits(e)).collect();
+    if !unmatched.is_empty() {
+        let _ = write!(
+            o,
+            "<p class=bad>{} saved review(s) credit no function: each no longer matches the function as compiled. Redo the review on the right one.</p><table><tr><th>saved key</th><th>verdict</th><th>reviewer</th><th>date</th><th>why</th><th>may be of</th></tr>",
+            unmatched.len()
+        );
+        for e in unmatched {
+            let may: Vec<String> =
+                s2o.owners(&e.key).iter().map(|&i| &ev.functions[i]).map(|f| format!("{} L{} <small>{}</small>", esc(&f.name), f.line_start, esc(&f.mangled))).collect();
+            let _ = write!(
+                o,
+                "<tr><td class=mono>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=mono>{}</td></tr>",
+                esc(&e.key),
+                esc(&e.category),
+                esc(&e.author),
+                esc(&e.date),
+                s2o_unmatched_why(&s2o, e),
+                if may.is_empty() { "no function of its name".to_string() } else { may.join("<br>") }
             );
         }
         let _ = write!(o, "</table>");
@@ -702,13 +747,27 @@ pub fn render_with_warnings(ev: &Evidence, res: &Resolutions, reqs: Option<&butt
             c.tickets.len(),
             c.unticketed.len()
         );
-        match &c.impact {
+        // A persisted impact is bound to the resolutions and evidence revision
+        // it was derived from (#249). When either has moved -- a review
+        // re-saved, even only its object fingerprint (#22 review) -- the
+        // count is recomputed from the evidence and resolutions this report is
+        // of, rather than a cached one shown as current. Only if that fails is
+        // the saved count shown, marked stale.
+        let recomputed = c.impact.as_ref().and_then(|im| butterfly_ingest::impact::staleness(im, ev, res).map(|why| (why, butterfly_ingest::impact::compute(ev, res))));
+        let shown = match &recomputed {
+            Some((_, Ok(fresh))) => Some(fresh),
+            _ => c.impact.as_ref(),
+        };
+        match shown {
             Some(im) => {
-                // A persisted impact is bound to the resolutions and evidence
-                // revision it was derived from; if either has moved, say so
-                // rather than present a stale count as current (#249).
-                if let Some(reason) = butterfly_ingest::impact::staleness(im, ev, res) {
-                    let _ = write!(o, "<div class=\"banner bad\">Change impact below is STALE: {}.</div>", esc(&reason));
+                match &recomputed {
+                    Some((why, Ok(_))) => {
+                        let _ = write!(o, "<p class=muted>Change impact recomputed for this report: the saved result was out of date ({}).</p>", esc(why));
+                    }
+                    Some((why, Err(e))) => {
+                        let _ = write!(o, "<div class=\"banner bad\">Change impact below is STALE: {}; it could not be recomputed: {}.</div>", esc(why), esc(e));
+                    }
+                    None => {}
                 }
                 let sev = |k: &str| im.by_severity.get(k).copied().unwrap_or(0);
                 let _ = write!(

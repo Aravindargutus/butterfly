@@ -379,10 +379,15 @@ fn obligations_computed_before_a_new_review_are_marked_stale() {
     .unwrap();
     let (code, html, err) = report(&d, &ev, &[]);
     assert_eq!(code, 0, "{err}");
-    assert!(section(&html, "Change impact").contains("STALE"), "not presented as current");
-    // and impact --write brings it up to date
+    // not presented as current: recomputed for the report, and it says why
+    // (#22 review: a cached count shown as current was the defect)
+    let s = section(&html, "Change impact");
+    assert!(s.contains("Change impact recomputed for this report") && s.contains("out of date"), "{s}");
+    assert!(!s.contains("STALE"), "recomputed, so not stale");
+    // and impact --write brings the saved result up to date
     let (code, _, err) = bf(&d, &["impact", ev.to_str().unwrap(), "--write"]);
     assert_eq!(code, 0, "{err}");
     let (_, html, _) = report(&d, &ev, &[]);
-    assert!(!section(&html, "Change impact").contains("STALE"));
+    let s = section(&html, "Change impact");
+    assert!(!s.contains("STALE") && !s.contains("recomputed"), "{s}");
 }

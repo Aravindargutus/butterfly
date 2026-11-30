@@ -48,6 +48,16 @@ pub const ALLOWED_CATEGORIES: &[&str] = &["a", "b", "c", "d1", "d2", "analysis"]
 /// (#325 D5).
 pub const ALLOWED_S2O_CATEGORIES: &[&str] = &["traceable", "analysed", "not-traceable"];
 
+/// Whether `key` is a source-to-object review key rather than a coverage-gap
+/// key that happens to begin `s2o:`. A gap key is `<symbol>@<kind>@<address>`
+/// and the symbol is a C++ name such as `s2o::compute`, so such a key begins
+/// `s2o::`; a review key's name never begins with `:`. Whatever follows --
+/// a declaration's file may contain `@`, as `lib@v1/other.cpp` does -- does
+/// not decide it (#22).
+pub fn is_s2o_review_key(key: &str) -> bool {
+    key.starts_with("s2o:") && !key.starts_with("s2o::")
+}
+
 /// Which vocabulary applies: the ticket's own ask is a category "appropriate
 /// to the key type", and a source-to-object review is a different kind of
 /// finding from a coverage gap.
@@ -59,7 +69,7 @@ pub const ALLOWED_S2O_CATEGORIES: &[&str] = &["traceable", "analysed", "not-trac
 /// it rejects the correct `analysis` justification outright. The `@` is what
 /// separates them: no source-level key has one (review of #66).
 fn allowed_categories_for(key: &str) -> &'static [&'static str] {
-    if key.starts_with("s2o:") && !key.contains('@') {
+    if is_s2o_review_key(key) {
         ALLOWED_S2O_CATEGORIES
     } else {
         ALLOWED_CATEGORIES
@@ -75,7 +85,7 @@ pub const MAX_RESOLUTION_ENTRIES: usize = 20_000;
 /// A gap key is `<symbol>@<kind>@<hex address>`; the source-level keys are a
 /// tag and a few small integers. Long past this, a key is not naming
 /// anything butterfly itself would have written.
-const MAX_KEY_LEN: usize = 512;
+pub const MAX_KEY_LEN: usize = 512;
 /// Generous for a paragraph of DO-178C rationale, bounded so one entry
 /// cannot dominate the file a reviewer or a diff has to read.
 const MAX_JUSTIFICATION_LEN: usize = 8192;
@@ -181,7 +191,8 @@ impl Resolutions {
             .chain(ev.image.iter().flat_map(|im| im.dead_candidates.iter().map(|d| d.key.as_str())))
             .collect();
         let names: HashSet<&str> = ev.functions.iter().map(|f| f.name.as_str()).collect();
-        self.entries.iter().map(|e| e.key.as_str()).filter(|k| !gaps.contains(k) && !source_key_names_an_obligation(k, ev, &names)).collect()
+        let s2o = crate::S2oIndex::new(ev);
+        self.entries.iter().map(|e| e.key.as_str()).filter(|k| !gaps.contains(k) && !source_key_names_an_obligation(k, ev, &names, &s2o)).collect()
     }
 
     /// `validate`, plus the requirement that every key names an obligation
@@ -213,11 +224,15 @@ impl Resolutions {
 /// because one may legitimately contain a `:` (a C++ namespace does) which
 /// would defeat the parsing below. `names` is the function-name index, passed
 /// in so a caller checking many keys builds it once.
-fn source_key_names_an_obligation(key: &str, ev: &Evidence, names: &HashSet<&str>) -> bool {
+fn source_key_names_an_obligation(key: &str, ev: &Evidence, names: &HashSet<&str>, s2o: &crate::S2oIndex) -> bool {
     let Some((kind, rest)) = key.split_once(':') else { return false };
     let parts: Vec<&str> = rest.split(':').collect();
     match kind {
-        "s2o" | "dead" => names.contains(rest),
+        // exactly the key of one function (`S2oIndex`): a declaration key for
+        // a shared name, never the name-only key that would read as every
+        // declaration's, nor a key two functions share (#22)
+        "s2o" => s2o.is_credited(key),
+        "dead" => names.contains(rest),
         "fn" => parts.len() == 1 && parts[0].parse::<usize>().is_ok_and(|i| i < ev.functions.len()),
         // `branch:<fid>:<site>:<outcome>`, where the site is itself
         // `<line>:<col>` or `<line>:#<ordinal>` and so contains a colon of
@@ -286,7 +301,7 @@ mod tests {
     use crate::*;
 
     fn entry(key: &str) -> Resolution {
-        Resolution { key: key.into(), category: "a".into(), justification: "because".into(), author: "reviewer".into(), date: "2026-01-15".into() }
+        Resolution { key: key.into(), category: "a".into(), justification: "because".into(), author: "reviewer".into(), date: "2026-01-15".into(), object: None }
     }
     fn res(entries: Vec<Resolution>) -> Resolutions {
         Resolutions { schema: RESOLUTIONS_SCHEMA.into(), entries }
@@ -335,17 +350,124 @@ mod tests {
     #[test]
     fn every_real_key_shape_is_accepted() {
         let ev = ev_with_obligations();
-        for k in ["_f@line-zero@100", "fn:0", "dead:f", "s2o:f", "branch:0:2:5:T", "branch:0:2:5:F", "cond:0:3:5:0", "line:0:3"] {
+        let s2o = crate::S2oIndex::new(&ev).key(0).to_string();
+        for k in ["_f@line-zero@100", "fn:0", "dead:f", &s2o, "branch:0:2:5:T", "branch:0:2:5:F", "cond:0:3:5:0", "line:0:3"] {
             // through the public path, which is what production uses
             assert!(res(vec![entry(k)]).stale_keys(&ev).is_empty(), "{k} should be a real obligation");
         }
+    }
+
+    /// #22: a source path long enough to take a declaration key past the
+    /// stored-key limit still gives a key that can be written -- the bounded
+    /// `s2o:#<FNV-1a 64>` -- and the review is credited to its function only.
+    /// The hash and its value are the viewer's too (`ui/source_copies.test.cjs`).
+    #[test]
+    fn a_long_source_path_still_gives_a_writable_review_key() {
+        assert_eq!(format!("{:016x}", crate::fnv1a64(b"")), "cbf29ce484222325");
+        assert_eq!(format!("{:016x}", crate::fnv1a64(b"a")), "af63dc4c8601ec8c");
+        let mut ev = ev_with_obligations();
+        // no source text: the same vectors as the viewer's test
+        let base = SourceFile { text: vec![], ..ev.files[0].clone() };
+        let long = format!("/build/{}\u{fc}nit.cpp", "deep/".repeat(102));
+        ev.files.push(SourceFile { display: "unit.cpp".into(), path: long.clone(), ..base.clone() });
+        ev.files.push(SourceFile { display: "unit.cpp".into(), path: "/p/vendor/unit.cpp".into(), ..base });
+        let (a, b) = (ev.files.len() - 2, ev.files.len() - 1);
+        let decl = |id: usize, file_id: usize, sym: &str, line: u32| Function {
+            id,
+            file_id,
+            name: "step<int>(int)".into(),
+            mangled: sym.into(),
+            line_start: line,
+            line_end: line,
+            col_start: Some(61),
+            col_end: Some(70),
+            ..Default::default()
+        };
+        let n = ev.functions.len();
+        ev.functions.push(decl(n, a, "_Z4stepIiEvi", 1));
+        ev.functions.push(decl(n + 1, a, "_Z4stepIiEvT_", 3));
+        ev.functions.push(decl(n + 2, b, "", 1));
+        let ix = crate::S2oIndex::new(&ev);
+        assert_eq!(format!("s2o:step<int>(int)|sym:_Z4stepIiEvi|{long}|h:cbf29ce484222325").len(), 581, "past the limit");
+        let ka = "s2o:#bd7a1ff43284fd54-305e1e8b1070c226-1b216c6cfa00254a-aa7e04a5f8b28bb5";
+        assert_eq!(ix.key(n), ka, "name, symbol, file and key, hashed");
+        assert_eq!(ix.key(n + 1), "s2o:#bd7a1ff43284fd54-a17f1f4cf049a316-1b216c6cfa00254a-041ada8173f9a0fd");
+        assert_eq!(ix.key(n + 2), "s2o:step<int>(int)|/p/vendor/unit.cpp|h:cbf29ce484222325");
+        let review =
+            |k: &str| res(vec![Resolution { key: k.into(), category: "traceable".into(), justification: "j".into(), author: "r".into(), date: "2026-11-30".into(), object: None }]);
+        assert!(review(ka).validate_for_write(&ev).is_ok(), "the long path's review saves");
+        assert!(ix.is_credited(ka) && ix.owners(ka) == vec![n], "credited to its function only");
+        // swapped and changed: the hashed key still names its symbol
+        ev.functions[n].line_start = 3;
+        ev.functions[n].line_end = 3;
+        ev.functions[n + 1].line_start = 1;
+        ev.functions[n + 1].line_end = 1;
+        ev.files[a].text = vec![String::new(), String::new(), "int step(int v) { return v * 3; }".into()];
+        let ix = crate::S2oIndex::new(&ev);
+        assert!(!ix.is_credited(ka));
+        assert_eq!(ix.resolve(ka), crate::S2oOwner::Identified(n), "the reviewed symbol's, not its sibling's");
+    }
+
+    #[test]
+    fn an_at_sign_in_a_path_does_not_make_a_review_key_a_gap_key() {
+        let review = |k: &str, cat: &str| {
+            res(vec![Resolution { key: k.into(), category: cat.into(), justification: "j".into(), author: "r".into(), date: "2026-11-30".into(), object: None }])
+        };
+        assert!(review("s2o:step<int>(int)|lib@v1/other.cpp|L1C52", "traceable").validate().is_ok(), "the s2o vocabulary");
+        assert!(review("s2o:step<int>(int)|lib@v1/other.cpp|L1C52", "analysis").validate().is_err());
+        assert!(review("s2o::compute@line-zero@200", "analysis").validate().is_ok(), "a gap key keeps the gap vocabulary");
+        assert!(review("s2o::compute@line-zero@200", "traceable").validate().is_err());
+    }
+
+    /// #22: two declarations of one name each take their own review key,
+    /// which a write accepts; the name-only key, which would read as both,
+    /// is refused, as is a declaration key naming no function.
+    #[test]
+    fn a_shared_name_is_reviewed_per_declaration() {
+        let mut ev = ev_with_obligations();
+        let twin = |id: usize, col: u32| Function {
+            id,
+            file_id: 0,
+            name: "step<int>(int)".into(),
+            mangled: format!("_Z4stepIiEv{}", if col < 100 { "T_" } else { "i" }),
+            line_start: 1,
+            line_end: 1,
+            col_start: Some(col),
+            col_end: Some(col + 10),
+            ..Default::default()
+        };
+        ev.functions.push(twin(ev.functions.len(), 52));
+        ev.functions.push(twin(ev.functions.len(), 132));
+        let file = ev.files[0].display.clone();
+        // no symbol of their own here: keyed by file, position and text
+        let h = crate::source_text_hash(&ev, &ev.functions[ev.functions.len() - 1]);
+        let review = |k: &str| {
+            res(vec![Resolution { key: k.into(), category: "traceable".into(), justification: "reviewed".into(), author: "r".into(), date: "2026-11-30".into(), object: None }])
+        };
+        assert!(review(&format!("s2o:step<int>(int)|sym:_Z4stepIiEvT_|{file}|h:{h:016x}")).validate_for_write(&ev).is_ok());
+        assert!(review(&format!("s2o:step<int>(int)|sym:_Z4stepIiEvi|{file}|h:{h:016x}")).validate_for_write(&ev).is_ok());
+        assert!(review("s2o:step<int>(int)").validate_for_write(&ev).is_err(), "the name-only key names both declarations");
+        assert!(review(&format!("s2o:step<int>(int)|sym:_Z4stepIiEvX|{file}|h:{h:016x}")).validate_for_write(&ev).is_err(), "no such symbol");
+        assert!(review(&format!("s2o:step<int>(int)|sym:_Z4stepIiEvT_|{file}|h:{:016x}", h ^ 1)).validate_for_write(&ev).is_err(), "not that text");
+        // a unique name is keyed by what was compiled too; its name alone
+        // names no function for certain
+        let f = ev.functions.iter().position(|g| g.name == "f").unwrap();
+        assert!(review(crate::S2oIndex::new(&ev).key(f)).validate_for_write(&ev).is_ok());
+        assert!(review("s2o:f").validate_for_write(&ev).is_err());
     }
 
     /// The finding's own reproduction: a real gap key, everything else
     /// forged. Field validation must catch what key existence cannot.
     #[test]
     fn the_reported_exploit_is_rejected() {
-        let r = res(vec![Resolution { key: "_f@line-zero@100".into(), category: "totally-invalid".into(), justification: "".into(), author: "".into(), date: "".into() }]);
+        let r = res(vec![Resolution {
+            key: "_f@line-zero@100".into(),
+            category: "totally-invalid".into(),
+            justification: "".into(),
+            author: "".into(),
+            date: "".into(),
+            object: None,
+        }]);
         let err = r.validate().unwrap_err();
         assert!(err.contains("category"), "{err}");
     }

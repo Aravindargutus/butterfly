@@ -887,6 +887,16 @@ pub struct Function {
     pub file_id: usize,
     pub line_start: u32,
     pub line_end: u32,
+    /// The columns the function's body starts at, on `line_start`, and ends
+    /// at, on `line_end`, from its coverage records. Two records at the same
+    /// lines and columns are one declaration -- a generic's copies, a
+    /// template's instances -- and two at different columns are two
+    /// declarations, however alike their names (#22). Absent where the
+    /// coverage gives no columns (gcov), and in evidence made before them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col_start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col_end: Option<u32>,
     /// Entry count from the instrumented run, summed over instantiations.
     pub count: u64,
     /// How many coverage records (instantiations of this source function, e.g.
@@ -929,6 +939,12 @@ pub struct Function {
     /// `Function::objects` is the one way to walk them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<ObjectFn>,
+    /// `object_fingerprint` of this function, as ingest computed it: for the
+    /// viewer, which reads the evidence as served. Checked against the
+    /// object code on load (`Evidence::validate`), so every reader has the
+    /// same value. Absent in evidence made before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_fingerprint: Option<String>,
     #[serde(default)]
     pub symbol_id: Option<usize>,
     #[serde(default)]
@@ -1031,12 +1047,15 @@ impl Default for Function {
             callers: Vec::new(),
             object: None,
             variants: Vec::new(),
+            object_fingerprint: None,
             symbol_id: None,
             data_refs: Vec::new(),
             variables: Vec::new(),
             constructs: BTreeMap::new(),
             inlined: Vec::new(),
             own_lines: None,
+            col_start: None,
+            col_end: None,
             folded_calls: Vec::new(),
             indirect_calls: Vec::new(),
             pointer_callers: Vec::new(),
@@ -1586,6 +1605,12 @@ pub struct Resolution {
     pub justification: String,
     pub author: String,
     pub date: String,
+    /// For a source-to-object review, the `object_fingerprint` of the
+    /// object code reviewed, stamped by the server when the review is
+    /// written -- never taken from the client. The review credits its
+    /// function only while the function's fingerprint still matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
 }
 
 pub const RESOLUTIONS_SCHEMA: &str = "butterfly-resolutions/1";
@@ -1613,7 +1638,462 @@ pub fn construct_name_ok(k: &str) -> bool {
     !k.is_empty() && k.len() <= MAX_CONSTRUCT_NAME && k.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'<' | b'>' | b'"' | b'\'' | b'`'))
 }
 
+/// A review key within the limit a resolution key may have
+/// (`resolutions::MAX_KEY_LEN`), or, when the name or the file's path makes
+/// it longer, a fixed-length form the server can store for any function the
+/// evidence holds (#22): `s2o:#<N>-<S>-<F>-<K>`, the FNV-1a 64 (16 hex
+/// digits) of the name, the symbol (empty where the function has none of its
+/// own), the file as the key names it, and the whole key. Name, symbol and
+/// file come first so that a review which no longer credits is still traced
+/// to its function, by symbol, as a short key is (`S2oIndex::resolve`). The
+/// viewer computes the same (`ui/app.js`, `s2oBounded`). Two keys that
+/// hashed alike would be one key two functions share, which credits neither.
+/// (`s2o:#<N>` and `s2o:#<N>-<K>` are the forms earlier keys were bounded to;
+/// they are still read.)
+pub fn s2o_bounded(key: String, name: &str, symbol: &str, file: &str) -> String {
+    if key.len() <= resolutions::MAX_KEY_LEN {
+        return key;
+    }
+    let h = |s: &str| fnv1a64(s.as_bytes());
+    format!("s2o:#{:016x}-{:016x}-{:016x}-{:016x}", h(name), h(symbol), h(file), h(&key))
+}
+
+/// Canonicalise one instruction's operands for the fingerprint: load
+/// addresses removed, so the same code compares equal wherever it was
+/// linked, while everything semantic survives.
+///
+/// The default is to keep every number exactly as objdump printed it. An
+/// immediate is part of what the code does, and treating one as an address
+/// makes two different constants fingerprint alike -- which is how AArch64's
+/// signed `#-0x1` and RISC-V's bare `lui a0, 0xdeadc` were being lost
+/// (review of #12). A value is rewritten only when something positively
+/// identifies it as an address:
+///
+///   * it lands inside this function, so it is a reference to its own code:
+///     it becomes an offset from the entry, which is stable under
+///     relocation and still tells one target from another; or
+///   * objdump printed a `<symbol>` annotation beside it -- it does that for
+///     addresses and nothing else. The raw value becomes a placeholder
+///     because the annotation carries the identity and is hashed with it, so
+///     `bl 0x2000 <alpha>` and `bl 0x2000 <beta>` differ while the same
+///     callee relocated elsewhere does not.
+///
+/// An external target objdump could not name keeps its raw value: nothing
+/// else distinguishes it, and for a baseline a spurious "changed" is safe
+/// where a missed change is not.
+///
+/// The rule needs no architecture: it reads the operand's own shape, so a
+/// bare hexadecimal immediate is kept on every target that writes one.
+pub fn normalize_operands(ops: &str, base: u64, size: u64) -> String {
+    let b = ops.as_bytes();
+    let mut out = String::with_capacity(ops.len());
+    let mut i = 0;
+    while i < b.len() {
+        if !(b[i] == b'0' && i + 1 < b.len() && (b[i + 1] | 32) == b'x') {
+            out.push(b[i] as char);
+            i += 1;
+            continue;
+        }
+        // `#0x1`, `$0x1`, `#-0x1`: an immediate, whatever the architecture
+        let prev = ops[..i].trim_end_matches(['-', '+']);
+        let is_immediate = prev.ends_with('#') || prev.ends_with('$');
+        let mut j = i + 2;
+        while j < b.len() && (b[j] as char).is_ascii_hexdigit() {
+            j += 1;
+        }
+        let annotated = ops[j..].trim_start().starts_with('<');
+        match u64::from_str_radix(&ops[i + 2..j], 16) {
+            Ok(v) if !is_immediate && v >= base && v < base.saturating_add(size) => out.push_str(&format!("@+{:x}", v - base)),
+            Ok(_) if !is_immediate && annotated => out.push_str("@ext"),
+            _ => out.push_str(&ops[i..j]),
+        }
+        i = j;
+    }
+    out
+}
+
+/// SHA-256 over a function's normalised object code and control flow.
+///
+/// Instruction and block counts are not a fingerprint: an opcode, an
+/// immediate or a branch target can change while both stay equal, and the
+/// baseline would report the object code unchanged.
+pub fn object_digest(o: &ObjectFn) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for (bi, b) in o.blocks.iter().enumerate() {
+        h.update(format!("b{bi}\n").as_bytes());
+        for ins in &b.instrs {
+            h.update(ins.mnemonic.as_bytes());
+            h.update(b"\t");
+            h.update(normalize_operands(&ins.operands, o.address, o.size).as_bytes());
+            h.update(b"\n");
+        }
+        for e in &b.succs {
+            h.update(format!(">{}:{:?}\n", e.to, e.kind).as_bytes());
+        }
+    }
+    h.finalize().iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// The fingerprint of `f`'s object code as compiled: SHA-256 over its body's
+/// `object_digest` and each variant's (a C++ constructor's or destructor's
+/// other bodies, by variant code), so two builds whose instructions and
+/// control flow agree fingerprint alike wherever the code was linked, and
+/// any change to an opcode, an immediate or a branch does not. `None`
+/// without object code. A source-to-object review records it
+/// (`Resolution::object`), and credits a function only while it still
+/// matches (#22 review): a source move can change the instructions
+/// reviewed -- `return __LINE__` -- with no line of the function changed.
+pub fn object_fingerprint(f: &Function) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let o = f.object.as_ref()?;
+    let mut variants: Vec<(String, String)> = f.variants.iter().map(|v| (v.variant.clone().unwrap_or_default(), object_digest(v))).collect();
+    variants.sort();
+    let mut h = Sha256::new();
+    h.update(b"body\t");
+    h.update(object_digest(o).as_bytes());
+    for (code, d) in &variants {
+        h.update(format!("\nvariant\t{code}\t{d}").as_bytes());
+    }
+    Some(h.finalize().iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// FNV-1a, 64-bit, over `bytes`.
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+/// The FNV-1a 64 of `f`'s source: its lines, `line_start` to `line_end`, as
+/// the evidence holds them, each followed by `\n` (none where the evidence
+/// holds no text). Part of every review key, so a review credits only the
+/// text reviewed (#22); the viewer's `sourceTextHash` is the same.
+pub fn source_text_hash(ev: &Evidence, f: &Function) -> u64 {
+    let text = ev.files.get(f.file_id).map(|fl| fl.text.as_slice()).unwrap_or_default();
+    let from = (f.line_start as usize).saturating_sub(1).min(text.len());
+    let to = (f.line_end as usize).clamp(from, text.len());
+    let mut bytes = Vec::new();
+    for line in &text[from..to] {
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
+    }
+    fnv1a64(&bytes)
+}
+
+/// Whether a compiled symbol names the same function from one build to the
+/// next, wherever its declaration moves. Not where the compiler numbers it
+/// by declaration order, so that a declaration inserted above gives it to
+/// other code: a Rust symbol (`const _` blocks and closures are numbered in
+/// v0, `_R…`, and legacy, `…17h<hash>E`, mangling alike), and a C++ lambda
+/// or unnamed type (`Ul…E<n>_`, `Ut<n>_`, clang's `$_<n>`). A coverage name
+/// may carry its file first, `unit.cpp:_ZL4stepi`. Erring towards "not
+/// stable" only leaves a review unresolved, never credited (#22).
+pub fn stable_symbol(m: &str) -> bool {
+    let sym = m.rsplit(':').next().unwrap_or(m);
+    let rust_v0 = sym.starts_with("_R") || sym.starts_with("__R");
+    let rust_legacy = sym.len() > 20 && sym.ends_with('E') && {
+        let h = &sym[sym.len() - 20..sym.len() - 1];
+        h.starts_with("17h") && h[3..].bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    let numbered = sym.contains("Ul") || sym.contains("Ut") || sym.contains("$_");
+    !(rust_v0 || rust_legacy || numbered)
+}
+
+/// Where source-to-object traceability reviews are recorded, for one
+/// evidence file: each function's review key, and which functions a key
+/// belongs to. Built once, in one pass, and asked many times -- a report or
+/// an impact analysis looks up every function and every saved review.
+///
+/// A review is of the object code the reviewer inspected, so its key names
+/// everything the evidence knows of that function, whether or not another
+/// shares its name: `s2o:<name>|sym:<mangled>|<file>|h:<text>` -- the
+/// compiled symbol (no `sym:` where the function has none of its own, as C
+/// from gcov, whose name is its symbol), the file, and the FNV-1a 64 of its
+/// source lines (`source_text_hash`). No one of these is enough (#22): two
+/// overloads can display alike and swap places; a function can be replaced
+/// by another of the same display name; a Rust symbol, or a C++ lambda's, is
+/// numbered by declaration order, so an insertion above hands it to new
+/// code. A review is credited while the function is still what was
+/// reviewed; moving it within its file does not change that. `<file>` is
+/// the file as displayed, stable across machines, unless another file is
+/// displayed alike (two `unit.cpp` outside the source root), when it is the
+/// file's path. Keys past the stored-key limit are `s2o_bounded`.
+///
+/// A review is credited to a function only when its key is that function's
+/// and no other's: two functions the evidence cannot tell apart -- same
+/// name, symbol, file and text -- are credited by neither, and no review can
+/// be written for them. Whose a review is once it no longer credits, for the
+/// blocker when its function changes, is `resolve`'s. The viewer
+/// (`ui/app.js`, `s2oKey`, `s2oResolve`), the report, impact analysis and the
+/// resolutions validator all use this one index.
+pub struct S2oIndex {
+    keys: Vec<String>,
+    /// Each function's `object_fingerprint`, as the evidence records it.
+    fingerprints: Vec<Option<String>>,
+    owners: std::collections::HashMap<String, Vec<usize>>,
+    /// Every function under `s2o:<name>`, the key an earlier Butterfly
+    /// reviewed every function under, bounded as it was (`s2o:#<N>`).
+    by_name_key: std::collections::HashMap<String, Vec<usize>>,
+    /// Every function with a `stable_symbol`, under the part of a key that
+    /// names it -- `s2o:<name>|sym:<mangled>`, with and without `|<file>` --
+    /// and under the hashes a bounded key carries of them, `<N>-<S>` and
+    /// `<N>-<S>-<F>`: the function a review was of, wherever it moved and
+    /// however it changed.
+    by_symbol: std::collections::HashMap<String, Vec<usize>>,
+    /// Every function by its name, and by its name's hash: whose review a
+    /// key may have been, when it does not identify a function.
+    by_name: std::collections::HashMap<String, Vec<usize>>,
+    by_name_hash: std::collections::HashMap<String, Vec<usize>>,
+    /// The keys an earlier draft of #22 bounded as `s2o:#<hash of the whole
+    /// key>`, name-only and per position: whose name a review saved under one
+    /// was for.
+    by_draft_key: std::collections::HashMap<String, String>,
+}
+
+/// Whose a saved `s2o:` review is, in this evidence (`S2oIndex::resolve`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum S2oOwner {
+    /// The key names no function this evidence has, under any name it could
+    /// be for.
+    Nothing,
+    /// The key identifies this one function: it is that function's key now,
+    /// or names its stable compiled symbol. Credit still needs the former.
+    Identified(usize),
+    /// Who the review was of cannot be established: the key names the
+    /// function only by name (an earlier Butterfly's `s2o:<name>`), or by a
+    /// source position, or by a symbol numbered by declaration order or no
+    /// longer there, or by a hash of any of these. These are the functions it
+    /// may have been of; none is credited by it, and each that changes must
+    /// be re-reviewed.
+    Unresolved(Vec<usize>),
+}
+
+impl S2oOwner {
+    /// Every function the review may be of.
+    pub fn ids(&self) -> Vec<usize> {
+        match self {
+            S2oOwner::Nothing => Vec::new(),
+            S2oOwner::Identified(i) => vec![*i],
+            S2oOwner::Unresolved(v) => v.clone(),
+        }
+    }
+}
+
+/// A symbol of `f`'s own, telling it from others of its name.
+fn own_symbol(f: &Function) -> Option<&str> {
+    (!f.mangled.is_empty() && f.mangled != f.name).then_some(f.mangled.as_str())
+}
+
+impl S2oIndex {
+    pub fn new(ev: &Evidence) -> Self {
+        use std::collections::HashMap;
+        let mut shown: HashMap<&str, usize> = HashMap::new();
+        for fl in &ev.files {
+            *shown.entry(fl.display.as_str()).or_default() += 1;
+        }
+        let file_of = |id: usize| match ev.files.get(id) {
+            Some(fl) if shown[fl.display.as_str()] > 1 => fl.path.as_str(),
+            Some(fl) => fl.display.as_str(),
+            None => "",
+        };
+        let keys: Vec<String> = ev
+            .functions
+            .iter()
+            .map(|f| {
+                let (name, file) = (f.name.as_str(), file_of(f.file_id));
+                let sym = own_symbol(f).unwrap_or("");
+                let tag = if sym.is_empty() { String::new() } else { format!("|sym:{sym}") };
+                s2o_bounded(format!("s2o:{name}{tag}|{file}|h:{:016x}", source_text_hash(ev, f)), name, sym, file)
+            })
+            .collect();
+        let mut owners: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_name_key: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_symbol: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_name_hash: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_draft_key: HashMap<String, String> = HashMap::new();
+        let add = |m: &mut HashMap<String, Vec<usize>>, k: String, i: usize| {
+            let e = m.entry(k).or_default();
+            if !e.contains(&i) {
+                e.push(i);
+            }
+        };
+        let h = |s: &str| format!("{:016x}", fnv1a64(s.as_bytes()));
+        let draft = |k: &str| (k.len() > resolutions::MAX_KEY_LEN).then(|| format!("s2o:#{}", h(k)));
+        for (i, f) in ev.functions.iter().enumerate() {
+            owners.entry(keys[i].clone()).or_default().push(i);
+            let name_only = format!("s2o:{}", f.name);
+            let name_key = if name_only.len() > resolutions::MAX_KEY_LEN { format!("s2o:#{}", h(&f.name)) } else { name_only.clone() };
+            if let Some(k) = draft(&name_only) {
+                by_draft_key.insert(k, f.name.clone());
+            }
+            add(&mut by_name_key, name_key, i);
+            add(&mut by_name, f.name.clone(), i);
+            add(&mut by_name_hash, h(&f.name), i);
+            let Some(fl) = ev.files.get(f.file_id) else { continue };
+            let mut files = vec![fl.display.as_str(), fl.path.as_str()];
+            files.dedup();
+            if let Some(m) = own_symbol(f).filter(|m| stable_symbol(m)) {
+                add(&mut by_symbol, format!("s2o:{}|sym:{m}", f.name), i);
+                add(&mut by_symbol, format!("{}-{}", h(&f.name), h(m)), i);
+                for file in &files {
+                    add(&mut by_symbol, format!("s2o:{}|sym:{m}|{file}", f.name), i);
+                    add(&mut by_symbol, format!("{}-{}-{}", h(&f.name), h(m), h(file)), i);
+                }
+            }
+            for file in files {
+                // an earlier draft's position keys, hashed whole
+                let at = format!("s2o:{}|{file}|L{}", f.name, f.line_start);
+                for k in [at.clone(), f.col_start.map(|c| format!("{at}C{c}")).unwrap_or_default()] {
+                    if let Some(d) = draft(&k) {
+                        by_draft_key.insert(d, f.name.clone());
+                    }
+                }
+            }
+        }
+        let fingerprints = ev.functions.iter().map(|f| f.object_fingerprint.clone()).collect();
+        S2oIndex { keys, fingerprints, owners, by_name_key, by_symbol, by_name, by_name_hash, by_draft_key }
+    }
+
+    /// The key function `id` is reviewed under.
+    pub fn key(&self, id: usize) -> &str {
+        &self.keys[id]
+    }
+
+    /// Whether `key` is the key of exactly one function: the only keys a
+    /// review may be written under, or credited from.
+    pub fn is_credited(&self, key: &str) -> bool {
+        self.owners.get(key).is_some_and(|o| o.len() == 1)
+    }
+
+    /// The function `key` is the key of, alone: the one a review under it
+    /// is written for.
+    pub fn owner(&self, key: &str) -> Option<usize> {
+        match self.owners.get(key).map(|o| &o[..]) {
+            Some([i]) => Some(*i),
+            _ => None,
+        }
+    }
+
+    /// The object fingerprint of function `id`, as the evidence records it:
+    /// what a review of it is stamped with when written.
+    pub fn fingerprint(&self, id: usize) -> Option<&str> {
+        self.fingerprints.get(id).and_then(|f| f.as_deref())
+    }
+
+    /// Whether the saved review `r` credits its function now: its key is
+    /// that function's alone, and the object code reviewed is the object
+    /// code compiled -- the fingerprint it was stamped with is the
+    /// function's. A review saved without one (before Butterfly recorded
+    /// it) cannot be verified, and credits nothing until it is redone; a
+    /// fingerprint is never backfilled from the current build, which would
+    /// attribute the verdict to instructions the reviewer may not have seen
+    /// (#22 review).
+    pub fn credits(&self, r: &Resolution) -> bool {
+        self.owner(&r.key).is_some_and(|i| r.object.is_some() && r.object.as_deref() == self.fingerprint(i))
+    }
+
+    /// The function whose object code has changed since `r` reviewed it: the
+    /// one the review is identified as of, when both the review and the
+    /// evidence record a fingerprint and they differ. A source move can do
+    /// this with no line of the function changed (`return __LINE__`), so it
+    /// is a stale review whatever the change history says.
+    pub fn object_changed(&self, r: &Resolution) -> Option<usize> {
+        let S2oOwner::Identified(i) = self.resolve(&r.key) else { return None };
+        match (r.object.as_deref(), self.fingerprint(i)) {
+            (Some(was), Some(now)) if was != now => Some(i),
+            _ => None,
+        }
+    }
+
+    /// Every function a `s2o:` key may be of, for staleness: `resolve`'s.
+    pub fn owners(&self, key: &str) -> Vec<usize> {
+        self.resolve(key).ids()
+    }
+
+    /// Whose review `key` is. Identified: the one function whose key it is
+    /// now, or the one whose compiled symbol it names, short or hashed, where
+    /// that symbol does not depend on declaration order (`stable_symbol`) --
+    /// wherever a rebuild moved the function and however it changed (#22).
+    /// Otherwise unresolved, among every function of the name it was saved
+    /// for: a name-only key, which cannot tell a function from one that
+    /// replaced it under the same display name; a position key, since after
+    /// a rebuild another declaration of the name can stand there; a symbol
+    /// numbered by declaration order, or no function's any more; or a hash
+    /// of any of these. A name or file holding a `|` is read every way it
+    /// can be. Credit needs more than this: the key must be the function's
+    /// own now (`is_credited`).
+    pub fn resolve(&self, key: &str) -> S2oOwner {
+        if let Some(o) = self.owners.get(key) {
+            return match o[..] {
+                [one] => S2oOwner::Identified(one),
+                _ => S2oOwner::Unresolved(o.clone()),
+            };
+        }
+        let one = |o: Option<&Vec<usize>>| match o.map(|v| &v[..]) {
+            Some([i]) => Some(*i),
+            _ => None,
+        };
+        let named = |ids: Vec<usize>| if ids.is_empty() { S2oOwner::Nothing } else { S2oOwner::Unresolved(ids) };
+        let Some(rest) = key.strip_prefix("s2o:") else { return S2oOwner::Nothing };
+        if let Some(hs) = rest.strip_prefix('#') {
+            let parts: Vec<&str> = hs.split('-').collect();
+            if let [n, s, f, _] = parts[..] {
+                // `#<N>-<S>-<F>-<K>`: by symbol and file, then symbol
+                if let Some(i) = one(self.by_symbol.get(&format!("{n}-{s}-{f}"))).or_else(|| one(self.by_symbol.get(&format!("{n}-{s}")))) {
+                    return S2oOwner::Identified(i);
+                }
+            }
+            if let Some(o) = self.by_name_key.get(key) {
+                return named(o.clone());
+            }
+            if let Some(name) = self.by_draft_key.get(key) {
+                return named(self.by_name.get(name).cloned().unwrap_or_default());
+            }
+            // `#<N>-…`: `N` is the hash of the name
+            return named(parts.first().filter(|_| parts.len() > 1).and_then(|n| self.by_name_hash.get(*n)).cloned().unwrap_or_default());
+        }
+        // the symbol part of the key: what precedes any `|`
+        for (cut, _) in key.match_indices('|') {
+            if let Some(i) = one(self.by_symbol.get(&key[..cut])) {
+                return S2oOwner::Identified(i);
+            }
+        }
+        if let Some(i) = one(self.by_symbol.get(key)) {
+            return S2oOwner::Identified(i);
+        }
+        if let Some(o) = self.by_name_key.get(key) {
+            return named(o.clone());
+        }
+        // `<name>|…|h:<text>`, `<name>|…|L<line>[C<col>]` or `<name>|sym:…`.
+        // A name (`operator|`) or a file (`lib|v1/unit.cpp`) may hold a `|`
+        // itself: every function whose name is a prefix ending at a `|` is
+        // one the review may have been of.
+        let Some((head, at)) = rest.rsplit_once('|') else { return S2oOwner::Nothing };
+        let shaped = at.starts_with("h:") || at.strip_prefix('L').is_some_and(|a| a.starts_with(|c: char| c.is_ascii_digit())) || rest.contains("|sym:");
+        if !shaped {
+            return S2oOwner::Nothing;
+        }
+        let mut found: Vec<usize> = Vec::new();
+        for (cut, _) in rest.match_indices('|').filter(|&(c, _)| c <= head.len()) {
+            for &i in self.by_name.get(&rest[..cut]).into_iter().flatten() {
+                if !found.contains(&i) {
+                    found.push(i);
+                }
+            }
+        }
+        found.sort_unstable();
+        named(found)
+    }
+}
+
 impl Evidence {
+    /// Record every function's `object_fingerprint` (ingest does).
+    pub fn fill_object_fingerprints(&mut self) {
+        for f in &mut self.functions {
+            f.object_fingerprint = object_fingerprint(f);
+        }
+    }
+
     /// Check every index in the database before anything renders it.
     ///
     /// An evidence file is data from outside the process (it may be handed
@@ -1622,6 +2102,13 @@ impl Evidence {
     /// an out-of-range index would panic mid-render. Validate once, on load,
     /// and fail with a message that names the offending field.
     pub fn validate(&self) -> Result<(), String> {
+        // a review is credited by this fingerprint: it must be the object
+        // code's own, whoever wrote the file (#22 review)
+        for f in &self.functions {
+            if f.object_fingerprint.is_some() && f.object_fingerprint != object_fingerprint(f) {
+                return Err(format!("functions[{}].objectFingerprint does not match its object code", f.id));
+            }
+        }
         if let Some(r) = &self.provenance.source_revision {
             r.check()?;
         }
@@ -1702,6 +2189,11 @@ impl Evidence {
             let n_lines = self.files[f.file_id].text.len();
             if f.line_start == 0 || f.line_start > f.line_end || f.line_end as usize > n_lines {
                 return Err(format!("{}: source range {}..={} is not within the file's {n_lines} line(s)", at("lines"), f.line_start, f.line_end));
+            }
+            // columns are 1-based, and an end before the start on one line is
+            // not a range
+            if f.col_start == Some(0) || f.col_end == Some(0) || (f.line_start == f.line_end && matches!((f.col_start, f.col_end), (Some(a), Some(b)) if a > b)) {
+                return Err(format!("{}: column range {:?}..{:?} is not a range on lines {}..={}", at("cols"), f.col_start, f.col_end, f.line_start, f.line_end));
             }
             if let Some(s) = f.symbol_id {
                 chk!(at("symbolId"), s, nsym);
@@ -2428,12 +2920,15 @@ mod tests {
             constructs: BTreeMap::new(),
             inlined: vec![],
             own_lines: None,
+            col_start: None,
+            col_end: None,
             folded_calls: vec![],
             indirect_calls: vec![],
             pointer_callers: vec![],
             commits: vec![],
             origin: None,
             unrecorded_within: None,
+            object_fingerprint: None,
         };
         f.file_id = 42;
         ev.functions = vec![f.clone()];
@@ -2639,6 +3134,91 @@ mod tests {
         let mut e = ev.clone();
         e.functions[1].own_lines = Some(vec![Some(1)]);
         assert!(e.check_summary_derivation().unwrap_err().contains("own line counts"));
+    }
+
+    /// #22: a source-to-object review is keyed by the function's name while
+    /// that name is its alone, and by its declaration when two functions
+    /// share the name -- so one review is never read as another
+    /// declaration's -- and the declaration key parses back.
+    #[test]
+    fn a_review_key_names_the_declaration_when_a_name_is_shared() {
+        let mut ev = tiny();
+        // no source text, so each key ends in the hash of none
+        let base = SourceFile { text: vec![], ..ev.files[0].clone() };
+        ev.files = vec![
+            SourceFile { display: "first.cpp".into(), path: "/p/first.cpp".into(), ..base.clone() },
+            SourceFile { display: "second.cpp".into(), path: "/p/second.cpp".into(), ..base.clone() },
+            // two files outside the source root, both displayed `unit.cpp`
+            SourceFile { display: "unit.cpp".into(), path: "/p/project/unit.cpp".into(), ..base.clone() },
+            SourceFile { display: "unit.cpp".into(), path: "/p/vendor/unit.cpp".into(), ..base },
+        ];
+        let f = |id: usize, file_id: usize, name: &str, sym: &str| Function {
+            id,
+            file_id,
+            name: name.into(),
+            mangled: sym.into(),
+            line_start: 1,
+            line_end: 1,
+            col_start: Some(1),
+            ..Default::default()
+        };
+        ev.functions = vec![
+            f(0, 0, "step<int>(int)", "_Z4stepIiEvT_"),
+            f(1, 0, "step<int>(int)", "_Z4stepIiEvi"),
+            f(2, 0, "other()", "_Z5otherv"),
+            f(3, 1, "step<int>(int)", "_Z4stepIiEvT_"),
+            f(4, 2, "step<int>(int)", ""),
+            f(5, 3, "step<int>(int)", ""),
+            // two records the evidence cannot tell apart: no symbol, one file,
+            // one text
+            f(6, 0, "g()", "g()"),
+            f(7, 0, "g()", "g()"),
+        ];
+        let ix = S2oIndex::new(&ev);
+        let e = "h:cbf29ce484222325";
+        assert_eq!(ix.key(2), format!("s2o:other()|sym:_Z5otherv|first.cpp|{e}"), "a unique name is keyed by what was compiled too");
+        assert_eq!(ix.key(0), format!("s2o:step<int>(int)|sym:_Z4stepIiEvT_|first.cpp|{e}"));
+        assert_eq!(ix.key(1), format!("s2o:step<int>(int)|sym:_Z4stepIiEvi|first.cpp|{e}"));
+        assert_eq!(ix.key(3), format!("s2o:step<int>(int)|sym:_Z4stepIiEvT_|second.cpp|{e}"), "the same symbol in another file");
+        assert_eq!(ix.key(4), format!("s2o:step<int>(int)|/p/project/unit.cpp|{e}"), "a display shared by two files gives way to the path");
+        assert_eq!(ix.key(5), format!("s2o:step<int>(int)|/p/vendor/unit.cpp|{e}"));
+        for id in 0..6 {
+            assert!(ix.is_credited(ix.key(id)), "{}", ix.key(id));
+        }
+        assert!(!ix.is_credited(ix.key(6)) && ix.key(6) == ix.key(7), "a key two functions share is credited to neither");
+        assert!(!ix.is_credited("s2o:step<int>(int)") && !ix.is_credited("s2o:other()"), "a name-only key is no function's");
+        assert_eq!(ix.resolve("s2o:other()"), S2oOwner::Unresolved(vec![2]), "a name does not identify what was compiled");
+        assert_eq!(ix.owners("s2o:step<int>(int)"), vec![0, 1, 3, 4, 5], "an ambiguous old review belongs to every function of the name");
+        assert_eq!(ix.owners("s2o:step<int>(int)|first.cpp|L1C132"), vec![0, 1, 3, 4, 5], "a position alone is any function of the name");
+        // the symbol says whose a changed function's review was; repeated in
+        // two files, the file does
+        assert_eq!(ix.resolve("s2o:step<int>(int)|sym:_Z4stepIiEvi|first.cpp|h:0000000000000000"), S2oOwner::Identified(1));
+        assert_eq!(ix.resolve("s2o:step<int>(int)|sym:_Z4stepIiEvT_|second.cpp|h:0000000000000000"), S2oOwner::Identified(3));
+    }
+
+    /// #22: a function's columns are optional -- evidence made before
+    /// them, and gcov's, has none and still loads -- and where given they
+    /// are a range: 1-based, the end not before the start on one line.
+    #[test]
+    fn function_columns_are_optional_and_a_range() {
+        let ev = tiny();
+        assert!(ev.validate().is_ok());
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(!json.contains("colStart"), "absent columns are not written");
+        let back: Evidence = serde_json::from_str(&json).unwrap();
+        assert!(back.functions[0].col_start.is_none() && back.validate().is_ok(), "evidence without columns loads");
+
+        let with = |start: Option<u32>, end: Option<u32>| {
+            let mut e = tiny();
+            e.functions[0].col_start = start;
+            e.functions[0].col_end = end;
+            e
+        };
+        assert!(with(Some(5), Some(9)).validate().is_ok());
+        let e = with(Some(0), Some(9)).validate().unwrap_err();
+        assert!(e.contains("column range"), "{e}");
+        // tiny()'s function is one line: an end before its start is no range
+        assert!(with(Some(9), Some(5)).validate().unwrap_err().contains("column range"));
     }
 
     #[test]

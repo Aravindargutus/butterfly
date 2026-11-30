@@ -1670,6 +1670,29 @@ fn update(v: &Variant, written: Option<&str>, mutate: impl FnOnce(&mut Resolutio
             *res = previous;
             return (StatusCode::BAD_REQUEST, format!("key {k:?} does not correspond to any obligation in this evidence")).into_response();
         }
+        // A source-to-object review is of the object code this evidence
+        // holds for its function: the server records which, from its own
+        // copy, whatever the client sent -- so the review credits only while
+        // the compiled code is still the code reviewed (#22 review). Any
+        // other record carries none.
+        let s2o = butterfly_model::resolutions::is_s2o_review_key(k).then(|| butterfly_model::S2oIndex::new(ev));
+        let stamp = match &s2o {
+            Some(ix) => match ix.owner(k).and_then(|i| ix.fingerprint(i)) {
+                Some(fp) => Some(fp.to_string()),
+                None => {
+                    *res = previous;
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        format!("key {k:?}: this evidence records no object code for that function, so there is nothing to review it against. Ingest with its executable (--object), with this Butterfly, and review it then."),
+                    )
+                        .into_response();
+                }
+            },
+            None => None,
+        };
+        if let Some(e) = res.entries.iter_mut().find(|e| e.key == k) {
+            e.object = stamp;
+        }
     }
     let written = serde_json::to_vec_pretty(&*res).map_err(|e| std::io::Error::other(e.to_string())).and_then(|bytes| sidecar::write_atomic(&v.resolutions_path, &bytes));
     match written {
@@ -1846,7 +1869,7 @@ mod tests {
         }
 
         pub(super) fn entry(key: &str) -> Resolution {
-            Resolution { key: key.into(), category: "a".into(), justification: "j".into(), author: "t".into(), date: "2026-01-01".into() }
+            Resolution { key: key.into(), category: "a".into(), justification: "j".into(), author: "t".into(), date: "2026-01-01".into(), object: None }
         }
 
         /// What is actually on disk, as a restarted server would read it.

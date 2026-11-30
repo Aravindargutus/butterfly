@@ -40,7 +40,7 @@ fn req_f_hostile_text_in_the_inputs_is_escaped_in_the_report() {
     });
     let res = Resolutions {
         schema: RESOLUTIONS_SCHEMA.into(),
-        entries: vec![Resolution { key, category: "analysis".into(), justification: HOSTILE.into(), author: HOSTILE.into(), date: "2026-01-01".into() }],
+        entries: vec![Resolution { key, category: "analysis".into(), justification: HOSTILE.into(), author: HOSTILE.into(), date: "2026-01-01".into(), object: None }],
     };
     let html = butterfly_view::report::render(&ev, &res, None, Some(HOSTILE));
     let lower = html.to_ascii_lowercase();

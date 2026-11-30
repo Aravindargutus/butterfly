@@ -101,7 +101,7 @@ a { color: var(--accent); text-decoration: none; }
 .project { color: var(--fg-2); font-family: var(--mono); font-size: 12px; }
 .spacer { flex: 1; }
 .chips { display: flex; gap: 6px; flex-wrap: wrap; min-width: 0; }
-@media (max-width: 1200px) { .chip .lbl { display: none; } #search { width: 150px; } .project { display: none; } }
+@media (max-width: 1200px) { .chip .lbl { display: none; } .project { display: none; } }
 .chip {
   display: inline-flex; align-items: center; gap: 6px;
   padding: 3px 9px; border-radius: 999px;
@@ -110,8 +110,10 @@ a { color: var(--accent); text-decoration: none; }
 }
 .chip b { color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
 .chip .dot { width: 8px; height: 8px; border-radius: 50%; }
+/* the function search, above the list it narrows */
+.side-search { padding: 8px 12px; border-bottom: 1px solid var(--line); }
 #search {
-  width: 220px; flex: none; padding: 6px 10px;
+  width: 100%; box-sizing: border-box; padding: 6px 10px;
   border: 1px solid var(--line); border-radius: 6px;
   background: var(--bg-2); outline: none;
 }
@@ -262,6 +264,9 @@ button.danger { border-color: var(--unc); color: var(--unc); background: transpa
   display: none; position: fixed; z-index: 60; max-width: 460px; min-width: 260px;
   background: var(--bg-2); border: 1px solid var(--line); border-radius: 6px;
   box-shadow: 0 8px 28px rgba(0,0,0,.45); padding: 10px 12px; font-size: 12px; line-height: 1.5;
+  /* a Monarch test identity or a results path is one long token with no
+     space: break it inside the panel rather than run past its edge */
+  overflow-wrap: anywhere;
 }
 .req-panel.on { display: block; }
 /* pinned by keyboard or click: say so, and take focus visibly */
@@ -269,6 +274,8 @@ button.danger { border-color: var(--unc); color: var(--unc); background: transpa
 .rp-more:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .rp-id { font-family: var(--mono); font-size: 11px; color: var(--accent); margin-bottom: 6px; }
 .rp-tag {
+  /* a box moves to the next line whole, never split across two */
+  display: inline-block; max-width: 100%; vertical-align: baseline;
   font-family: var(--font); font-size: 10px; margin-left: 6px; padding: 1px 6px;
   border-radius: 3px; background: rgba(255,255,255,.07); color: var(--fg-2); border: 1px solid var(--line);
 }
@@ -688,6 +695,10 @@ kbd { font-family: var(--mono); font-size: 10.5px; padding: 1px 5px; border: 1px
 .stat-line b { font-size: 18px; font-variant-numeric: tabular-nums; }
 .stat-line .ok { color: var(--cov); } .stat-line .bad { color: var(--unc); } .stat-line .warn { color: var(--jus); }
 .note { font-size: 11.5px; color: var(--fg-2); border-left: 2px solid var(--line-2); padding-left: 8px; }
+/* one compiled copy of a generic function: said where the function opens */
+.note.copies { border-left-color: var(--accent); margin: 6px 0; }
+.note.copies select { font-size: 11px; max-width: 100%; margin-left: 2px; }
+.note.copies .copies-where:not(:empty) { margin-top: 4px; }
 .obj .x { color: var(--fg-2); text-align: right; width: 60px; font-variant-numeric: tabular-nums; }
 .obj tr.i.mcov { border-left-color: var(--cov); background: var(--cov-bg); }
 .obj tr.i.munc { border-left-color: var(--unc); background: var(--unc-bg); }

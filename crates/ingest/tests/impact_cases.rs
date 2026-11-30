@@ -102,7 +102,10 @@ fn ev(n: usize, commits: &[(&str, &[&str], &[usize])], bounded: bool) -> Evidenc
 fn res(keys: &[&str]) -> Resolutions {
     Resolutions {
         schema: RESOLUTIONS_SCHEMA.into(),
-        entries: keys.iter().map(|k| Resolution { key: k.to_string(), category: "a".into(), justification: "j".into(), author: "a".into(), date: "d".into() }).collect(),
+        entries: keys
+            .iter()
+            .map(|k| Resolution { key: k.to_string(), category: "a".into(), justification: "j".into(), author: "a".into(), date: "d".into(), object: None })
+            .collect(),
     }
 }
 
@@ -174,6 +177,372 @@ fn i05_existing_source_to_object_review_becomes_stale() {
     assert_eq!(o[0].function_id, Some(0));
     assert_eq!(o[0].severity, "blocker");
     assert_eq!(o[0].key.as_deref(), Some("s2o:f0"));
+}
+
+/// #22: a review saved under a name-only key -- short, or a long name's
+/// bounded `s2o:#<hash>` -- whose name a second declaration now shares is
+/// still each changed declaration's stale review: a blocker for every one,
+/// not for none. Neither is credited with the review either way.
+#[test]
+fn i05b_a_name_only_review_now_ambiguous_is_stale_for_every_changed_declaration() {
+    let long = format!("ns::{}::step(int)", "very_long_template_namespace".repeat(19));
+    assert!(format!("s2o:{long}").len() > 512, "a name whose review key is stored hashed");
+    let mut e = ev(4, &[("ABC-1: change both, and overload each", &["ABC-1"], &[0, 1, 2, 3])], true);
+    for (i, name) in [(0, "step(int)"), (1, "step(int)"), (2, long.as_str()), (3, long.as_str())] {
+        e.functions[i].name = name.to_string();
+    }
+    let short_key = "s2o:step(int)".to_string();
+    // as an earlier Butterfly bounded a long name-only key
+    let long_key = format!("s2o:#{:016x}", butterfly_model::fnv1a64(long.as_bytes()));
+    assert!(long_key.starts_with("s2o:#"), "{long_key}");
+    let imp = impact::compute(&e, &res(&[&short_key, &long_key])).unwrap();
+    let stale = |key: &str| {
+        let mut ids: Vec<usize> = of_kind(&imp, "stale-review").iter().filter(|o| o.key.as_deref() == Some(key)).filter_map(|o| o.function_id).collect();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(stale(&short_key), vec![0, 1], "the short name's review is stale for both declarations");
+    assert_eq!(stale(&long_key), vec![2, 3], "and so is the long name's, saved under its hash");
+    let ix = butterfly_model::S2oIndex::new(&e);
+    assert!(!ix.is_credited(&short_key) && !ix.is_credited(&long_key), "neither credits a declaration");
+}
+
+/// #22: a review saved under a declaration key while its name was shared,
+/// whose sibling overload has since been removed, is still the surviving
+/// declaration's when that changes: one stale-review blocker, and the blocker
+/// gate fails (`butterfly impact --fail-on blocker` exits 3). The survivor is
+/// not credited with it: its key is now the name-only one.
+#[test]
+fn i05c_a_declaration_review_is_stale_after_its_sibling_is_removed() {
+    let mut e = ev(1, ONE_TICKETED, true);
+    e.functions[0].name = "step(int)".into();
+    e.functions[0].col_start = Some(33);
+    let display = e.files[0].display.clone();
+    let saved = format!("s2o:step(int)|{display}|L{}C33", e.functions[0].line_start);
+    let imp = impact::compute(&e, &res(&[&saved])).unwrap();
+    let o = of_kind(&imp, "stale-review");
+    assert_eq!(o.len(), 1, "one blocker, for the survivor: {o:?}");
+    assert_eq!((o[0].function_id, o[0].severity.as_str(), o[0].key.as_deref()), (Some(0), "blocker", Some(saved.as_str())));
+    assert!(impact::fails(&imp, impact::Level::Blocker), "the blocker gate fails");
+    let ix = butterfly_model::S2oIndex::new(&e);
+    assert!(ix.key(0).starts_with("s2o:step(int)|") && ix.key(0) != saved);
+    assert!(!ix.is_credited(&saved), "the survivor is unreviewed");
+}
+
+/// #22: removing an overload above the survivor moves its line, so the
+/// declaration key its review was saved under -- `L7C35` -- names no
+/// declaration now. Who owns it cannot be established, so it is the stale
+/// review of every function of the name it was saved for, read from the key,
+/// or from a hashed key's name hash: the changed survivor is one blocker, the
+/// gate fails, and the survivor is not credited.
+#[test]
+fn i05d_a_declaration_review_is_stale_when_its_function_moves_lines() {
+    let long = format!("ns::{}::step(int)", "very_long_template_namespace".repeat(19));
+    let long_path = format!("{}/unit.cpp", "deep_source_directory".repeat(24));
+    assert!(long_path.len() > 500);
+    // (function name, file as displayed): short and long names; a short name
+    // whose long path hashes its key; a `|` in the file, and in the name
+    let cases = [
+        ("step(int)".to_string(), "unit.cpp".to_string()),
+        (long, "unit.cpp".to_string()),
+        ("step(int)".to_string(), long_path),
+        ("step(int)".to_string(), "lib|v1/unit.cpp".to_string()),
+        ("Mask::operator|(Mask)".to_string(), "lib|v1/unit.cpp".to_string()),
+    ];
+    for (name, display) in cases {
+        let mut e = ev(2, &[("ABC-1: remove the overload above, change the survivor", &["ABC-1"], &[1])], true);
+        e.functions[1].name = name.clone();
+        e.functions[1].col_start = Some(35);
+        e.files[0].display = display.clone();
+        assert_eq!(e.functions[1].line_start, 5, "the survivor is now on line 5");
+        // a position key, bounded as an earlier draft of #22 bounded it
+        let at = format!("s2o:{name}|{display}|L7C35");
+        let h = |s: &str| butterfly_model::fnv1a64(s.as_bytes());
+        let saved = if at.len() > 512 { format!("s2o:#{:016x}-{:016x}", h(&name), h(&at)) } else { at };
+        let imp = impact::compute(&e, &res(&[&saved])).unwrap();
+        let o = of_kind(&imp, "stale-review");
+        assert_eq!(o.len(), 1, "{saved}: one blocker, for the survivor: {o:?}");
+        assert_eq!((o[0].function_id, o[0].severity.as_str()), (Some(1), "blocker"));
+        assert!(impact::fails(&imp, impact::Level::Blocker), "{saved}: the blocker gate fails");
+        let ix = butterfly_model::S2oIndex::new(&e);
+        assert!(!ix.is_credited(&saved), "the survivor is unreviewed");
+    }
+}
+
+/// A review saved under the key an earlier draft of #22 wrote for a long
+/// name -- the whole key hashed, `s2o:#<hash>` -- is stale for each changed
+/// function of that name, name-only or per declaration.
+#[test]
+fn i05e_a_review_under_an_earlier_drafts_hashed_key_is_still_stale() {
+    let long = format!("ns::{}::step(int)", "very_long_template_namespace".repeat(19));
+    let draft = |k: &str| format!("s2o:#{:016x}", butterfly_model::fnv1a64(k.as_bytes()));
+    let mut e = ev(2, &[("ABC-1: change both overloads", &["ABC-1"], &[0, 1])], true);
+    e.functions[0].name = long.clone();
+    e.functions[1].name = long.clone();
+    let name_only = draft(&format!("s2o:{long}"));
+    let imp = impact::compute(&e, &res(&[&name_only])).unwrap();
+    let mut o: Vec<usize> = of_kind(&imp, "stale-review").iter().filter_map(|o| o.function_id).collect();
+    o.sort_unstable();
+    assert_eq!(o, vec![0, 1], "the name-only review is stale for both overloads");
+    assert!(impact::fails(&imp, impact::Level::Blocker));
+
+    let display = e.files[0].display.clone();
+    // A position names no function for certain: after a rebuild another
+    // overload may stand there. Unresolved, it flags each changed function
+    // of the name, and says why.
+    let decl = draft(&format!("s2o:{long}|{display}|L5"));
+    let imp = impact::compute(&e, &res(&[&decl])).unwrap();
+    let o = of_kind(&imp, "stale-review");
+    let mut ids: Vec<Option<usize>> = o.iter().map(|o| o.function_id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![Some(0), Some(1)], "the position's review may be either overload's");
+    assert!(o.iter().all(|o| o.detail.contains("cannot be established")), "{o:?}");
+}
+
+/// Two overloads that demangle alike, keyed by symbol, file, position and
+/// source text -- the literals `ui/source_copies.test.cjs` checks the viewer
+/// against. Swapped to each other's exact position and the reviewed one
+/// changed: the sibling has no credit, nor has the changed one, and the
+/// blocker is the reviewed one's, by its C++ symbol. With Rust symbols,
+/// which a block inserted above renumbers, whose the review was is
+/// unresolved; and a file-local symbol that repeats is told apart by its
+/// file (#22 review).
+#[test]
+fn i05f_a_review_credits_only_the_function_as_reviewed() {
+    use butterfly_model::{S2oIndex, S2oOwner};
+    let name = "int flight::step<int>(int)";
+    let (two, three, sib) =
+        ("template <class T> int step(int x) { return x * 2; }", "template <class T> int step(int x) { return x * 3; }", "template <class T> int step(T   x) { return x + 1; }");
+    // f0 is the reviewed overload; f1 the sibling. `ev` puts f0 on lines
+    // 1-3 and f1 on 5-7; each is narrowed to its first line here.
+    let fixture = |r_text: &str, swapped: bool, syms: [&str; 2]| {
+        let mut e = ev(2, &[("ABC-2: swap the overloads, change step(int)", &["ABC-2"], &[0])], true);
+        let (r_line, s_line) = if swapped { (1, 5) } else { (5, 1) };
+        for (f, (m, l)) in e.functions.iter_mut().zip([(syms[0], r_line), (syms[1], s_line)]) {
+            f.name = name.into();
+            f.mangled = m.into();
+            (f.line_start, f.line_end, f.col_start) = (l, l, Some(36));
+        }
+        e.files[0].display = "flight.cpp".into();
+        e.files[0].text = (1..=8)
+            .map(|l| {
+                if l == r_line {
+                    r_text
+                } else if l == s_line {
+                    sib
+                } else {
+                    ""
+                }
+                .to_string()
+            })
+            .collect();
+        e
+    };
+    let cpp = ["_ZN6flight4stepIiEEii", "_ZN6flight4stepIiEEiT_"];
+    let key = format!("s2o:{name}|sym:_ZN6flight4stepIiEEii|flight.cpp|h:74906b0fc6d8083f");
+
+    let e = fixture(two, false, cpp);
+    let ix = S2oIndex::new(&e);
+    assert_eq!(ix.key(0), key);
+    assert_eq!(ix.key(1), format!("s2o:{name}|sym:_ZN6flight4stepIiEEiT_|flight.cpp|h:ce789d3d2c011df8"));
+    assert!(ix.is_credited(&key));
+
+    let e = fixture(three, true, cpp);
+    let ix = S2oIndex::new(&e);
+    assert_eq!(ix.key(1), format!("s2o:{name}|sym:_ZN6flight4stepIiEEiT_|flight.cpp|h:ce789d3d2c011df8"));
+    assert!(!ix.is_credited(&key), "neither the sibling at the reviewed position nor the changed reviewed one");
+    assert_eq!(ix.resolve(&key), S2oOwner::Identified(0), "the C++ symbol says whose it was");
+    let imp = impact::compute(&e, &res(&[&key])).unwrap();
+    let o = of_kind(&imp, "stale-review");
+    assert_eq!(o.iter().map(|o| o.function_id).collect::<Vec<_>>(), vec![Some(0)]);
+    assert!(o[0].detail.contains("must be redone"), "{}", o[0].detail);
+    assert!(impact::fails(&imp, impact::Level::Blocker));
+
+    // Rust: the reviewed symbol is now new code's, at the reviewed position
+    let rs = ["_RNvNvCs3l5j5c5PuOE_4demos_1__3run", "_RNvNvCs3l5j5c5PuOE_4demo1__3run"];
+    let rkey = format!("s2o:{name}|sym:{}|flight.cpp|h:74906b0fc6d8083f", rs[1]);
+    let e = fixture(two, true, rs);
+    let ix = S2oIndex::new(&e);
+    assert!(!ix.is_credited(&rkey), "other text at the reviewed position and symbol");
+    assert_eq!(ix.resolve(&rkey), S2oOwner::Unresolved(vec![0, 1]), "a Rust symbol does not say whose it was");
+    assert!(butterfly_model::stable_symbol("_ZN6flight4stepIiEEii") && butterfly_model::stable_symbol("unit.cpp:_ZL6helperi"));
+    for m in ["_RNvCs1_4demo3run", "_ZN4demo3run17h0123456789abcdefE", "_ZZ4mainENKUlvE_clEv", "_ZZ4mainENK3$_0clEv"] {
+        assert!(!butterfly_model::stable_symbol(m), "{m}");
+    }
+
+    // a position key, saved by an earlier draft: either overload's
+    let e = fixture(three, true, cpp);
+    let ix = S2oIndex::new(&e);
+    assert_eq!(ix.resolve(&format!("s2o:{name}|flight.cpp|L5C36")), S2oOwner::Unresolved(vec![0, 1]));
+    let imp = impact::compute(&e, &res(&[&format!("s2o:{name}|flight.cpp|L5C36")])).unwrap();
+    let o = of_kind(&imp, "stale-review");
+    assert_eq!(o.iter().map(|o| o.function_id).collect::<Vec<_>>(), vec![Some(0)], "flagged on the overload that changed");
+    assert!(o[0].detail.contains("cannot be established"), "{}", o[0].detail);
+    assert_eq!(ix.resolve(&format!("s2o:{name}|lib|v1/flight.cpp|L9C1|h:74906b0fc6d8083f")), S2oOwner::Unresolved(vec![0, 1]));
+}
+
+/// `static helper` in `a/unit.cpp` and `b/unit.cpp`: one name and one
+/// symbol, `unit.cpp:_ZL6helperi`, in both. The file in the key tells them
+/// apart, and says whose a review was once it moves (#22 review).
+#[test]
+fn i05g_a_file_local_symbol_that_repeats_is_told_apart_by_its_file() {
+    use butterfly_model::{S2oIndex, S2oOwner};
+    let (name, m) = ("unit.cpp:helper(int)", "unit.cpp:_ZL6helperi");
+    let mut e = ev(2, &[("ABC-3: change a/unit.cpp's helper", &["ABC-3"], &[0])], true);
+    let mut b = e.files[0].clone();
+    b.display = "b/unit.cpp".into();
+    b.path = "/w/b/unit.cpp".into();
+    b.text = vec!["static int helper(int x) { return x * 2; }".into()];
+    b.function_ids = vec![1];
+    e.files[0].display = "a/unit.cpp".into();
+    e.files[0].path = "/w/a/unit.cpp".into();
+    e.files[0].text = vec!["static int helper(int x) { return x + 1; }".into()];
+    e.files[0].function_ids = vec![0];
+    e.files.push(b);
+    for (i, f) in e.functions.iter_mut().enumerate() {
+        f.name = name.into();
+        f.mangled = m.into();
+        (f.file_id, f.line_start, f.line_end, f.col_start) = (i, 1, 1, Some(26));
+    }
+    let ix = S2oIndex::new(&e);
+    let a = format!("s2o:{name}|sym:{m}|a/unit.cpp|h:da6a07bb994cf309");
+    assert_eq!(ix.key(0), a);
+    assert_eq!(ix.key(1), format!("s2o:{name}|sym:{m}|b/unit.cpp|h:76f9cbf65ea8b2bb"));
+    assert!(ix.is_credited(&a));
+    let moved = format!("s2o:{name}|sym:{m}|a/unit.cpp|h:0000000000000000");
+    assert_eq!(ix.resolve(&moved), S2oOwner::Identified(0));
+    let imp = impact::compute(&e, &res(&[&moved])).unwrap();
+    assert_eq!(of_kind(&imp, "stale-review").iter().map(|o| o.function_id).collect::<Vec<_>>(), vec![Some(0)], "a/unit.cpp's, not b/unit.cpp's");
+}
+
+/// #22 review P1: reviewed while its display name was unique, then
+/// replaced by another function of that display name with another symbol.
+/// The replacement is not what was reviewed: no credit, and when it changes,
+/// one blocker saying whose the review was cannot be established.
+#[test]
+fn i05h_a_replacement_of_the_same_display_name_inherits_no_review() {
+    use butterfly_model::{S2oIndex, S2oOwner};
+    let name = "int flight::step<int>(int)";
+    let mut e = ev(1, ONE_TICKETED, true);
+    e.functions[0].name = name.into();
+    e.functions[0].mangled = "_ZN6flight4stepINS_3NumEEEiT_".into();
+    let saved = S2oIndex::new(&e).key(0).to_string();
+    assert!(saved.contains("|sym:_ZN6flight4stepINS_3NumEEEiT_|"), "a unique name is keyed by its symbol: {saved}");
+    e.functions[0].mangled = "_ZN6flight4stepIiEEii".into();
+    e.files[0].text[0] = "template <class T> int step(int x) { return x * 2; }".into();
+    let ix = S2oIndex::new(&e);
+    assert!(!ix.is_credited(&saved), "the replacement inherits nothing");
+    assert_eq!(ix.resolve(&saved), S2oOwner::Unresolved(vec![0]));
+    let imp = impact::compute(&e, &res(&[&saved])).unwrap();
+    let o = of_kind(&imp, "stale-review");
+    assert_eq!(o.iter().map(|o| o.function_id).collect::<Vec<_>>(), vec![Some(0)]);
+    assert!(o[0].detail.contains("cannot be established"), "{}", o[0].detail);
+    // an earlier Butterfly's name-only review credits no function either
+    assert!(!ix.is_credited(&format!("s2o:{name}")));
+}
+
+/// #22 review P2: the overload swap under a long source path. The bounded
+/// key carries the symbol's hash, so the blocker is the reviewed symbol's
+/// alone, as with a short path.
+#[test]
+fn i05i_a_long_path_keeps_whose_the_review_is() {
+    use butterfly_model::{S2oIndex, S2oOwner};
+    let name = "int flight::step<int>(int)";
+    let long = format!("{}/flight.cpp", "deep_source_directory".repeat(24));
+    let mut e = ev(2, &[("ABC-2: swap the overloads, change step(int)", &["ABC-2"], &[0, 1])], true);
+    e.files[0].display = long.clone();
+    for (f, m) in e.functions.iter_mut().zip(["_ZN6flight4stepIiEEii", "_ZN6flight4stepIiEEiT_"]) {
+        f.name = name.into();
+        f.mangled = m.into();
+    }
+    let saved = S2oIndex::new(&e).key(0).to_string();
+    assert!(saved.starts_with("s2o:#") && saved.len() < 100, "{saved}");
+    // swapped: each on the other's lines, each with other text
+    let (a, b) = ((e.functions[0].line_start, e.functions[0].line_end), (e.functions[1].line_start, e.functions[1].line_end));
+    (e.functions[0].line_start, e.functions[0].line_end) = b;
+    (e.functions[1].line_start, e.functions[1].line_end) = a;
+    e.files[0].text[(b.0 - 1) as usize] = "template <class T> int step(int x) { return x * 3; }".into();
+    let ix = S2oIndex::new(&e);
+    assert!(!ix.is_credited(&saved));
+    assert_eq!(ix.resolve(&saved), S2oOwner::Identified(0));
+    let imp = impact::compute(&e, &res(&[&saved])).unwrap();
+    let o = of_kind(&imp, "stale-review");
+    assert_eq!(o.iter().map(|o| o.function_id).collect::<Vec<_>>(), vec![Some(0)], "one blocker, the reviewed symbol's");
+    assert!(impact::fails(&imp, impact::Level::Blocker));
+}
+
+/// #22 review: lines inserted above `line_value() { return __LINE__; }`
+/// change its instructions with no line of it changed, so git names no
+/// change. Its review, stamped with the object code reviewed, is stale by
+/// that alone: one blocker, the gate fails. `fixed_value`'s object code is
+/// unchanged, and its review stands. Named by git as well, still one.
+#[test]
+fn i05j_a_review_is_stale_when_its_object_code_changes_with_no_line_changed() {
+    use butterfly_model::{Resolution, S2oIndex};
+    let mut e = ev(2, &[("ABC-1: insert two lines above", &["ABC-1"], &[])], true);
+    e.functions[0].name = "line_value".into();
+    e.functions[1].name = "fixed_value".into();
+    e.functions[0].object_fingerprint = Some("b".repeat(64));
+    e.functions[1].object_fingerprint = Some("c".repeat(64));
+    let ix = S2oIndex::new(&e);
+    let review = |i: usize, object: &str| Resolution {
+        key: ix.key(i).into(),
+        category: "traceable".into(),
+        justification: "j".into(),
+        author: "a".into(),
+        date: "d".into(),
+        object: Some(object.into()),
+    };
+    // line_value was reviewed when it compiled to other code
+    let res = Resolutions { schema: RESOLUTIONS_SCHEMA.into(), entries: vec![review(0, &"a".repeat(64)), review(1, &"c".repeat(64))] };
+    assert!(e.functions.iter().all(|f| f.commits.is_empty()), "git names no changed function");
+    assert!(!ix.credits(&res.entries[0]) && ix.credits(&res.entries[1]), "only fixed_value's review stands");
+    let imp = impact::compute(&e, &res).unwrap();
+    let o = of_kind(&imp, "stale-review");
+    assert_eq!(o.iter().map(|o| o.function_id).collect::<Vec<_>>(), vec![Some(0)], "one blocker, line_value's");
+    assert!(o[0].detail.contains("no longer compiles to"), "{}", o[0].detail);
+    assert!(impact::fails(&imp, impact::Level::Blocker));
+
+    // git names it too: still one blocker
+    let mut e2 = ev(2, &[("ABC-2: change line_value", &["ABC-2"], &[0])], true);
+    e2.functions = e.functions.clone();
+    e2.functions[0].commits = vec![0];
+    let o2: Vec<_> = of_kind(&impact::compute(&e2, &res).unwrap(), "stale-review").iter().map(|o| o.function_id).collect();
+    assert_eq!(o2, vec![Some(0)]);
+
+    // a review saved before fingerprints: not credited, and with nothing to
+    // compare it with, no blocker unless git names a change
+    let legacy = Resolutions { schema: RESOLUTIONS_SCHEMA.into(), entries: vec![Resolution { object: None, ..review(1, "") }] };
+    assert!(!ix.credits(&legacy.entries[0]));
+    assert!(of_kind(&impact::compute(&e, &legacy).unwrap(), "stale-review").is_empty());
+}
+
+/// #22 review: a saved impact is bound to the resolutions it was derived
+/// from, and a review's object fingerprint decides whether it is stale. Two
+/// sidecars differing only in that fingerprint -- or in having one at all --
+/// digest apart, so a cached result is never read against the other.
+#[test]
+fn i05k_the_resolutions_digest_covers_the_object_fingerprint() {
+    let with = |object: Option<&str>| Resolutions {
+        schema: RESOLUTIONS_SCHEMA.into(),
+        entries: vec![Resolution {
+            key: "s2o:f|f.c|h:0".into(),
+            category: "traceable".into(),
+            justification: "j".into(),
+            author: "a".into(),
+            date: "d".into(),
+            object: object.map(Into::into),
+        }],
+    };
+    let digests: Vec<String> = [None, Some(""), Some("a"), Some("b")].into_iter().map(|o| impact::resolutions_digest(&with(o))).collect();
+    let unique: std::collections::BTreeSet<&String> = digests.iter().collect();
+    assert_eq!(unique.len(), 4, "absent, empty and each fingerprint digest apart: {digests:?}");
+    // and a saved impact derived from one is stale against another
+    let e = ev(1, ONE_TICKETED, true);
+    let imp = impact::compute(&e, &with(Some("a"))).unwrap();
+    assert!(impact::staleness(&imp, &e, &with(Some("a"))).is_none());
+    assert!(impact::staleness(&imp, &e, &with(Some("b"))).is_some());
+    assert!(impact::staleness(&imp, &e, &with(None)).is_some());
 }
 
 #[test]

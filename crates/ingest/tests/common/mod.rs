@@ -53,12 +53,15 @@ pub fn function(id: usize, name: &str, ls: u32, le: u32) -> Function {
         constructs: BTreeMap::new(),
         inlined: vec![],
         own_lines: None,
+        col_start: None,
+        col_end: None,
         folded_calls: vec![],
         indirect_calls: vec![],
         pointer_callers: vec![],
         commits: vec![],
         origin: None,
         unrecorded_within: None,
+        object_fingerprint: None,
     }
 }
 

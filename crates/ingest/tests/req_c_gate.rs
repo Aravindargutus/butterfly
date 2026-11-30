@@ -180,7 +180,7 @@ fn unresolved_gaps_rising_is_a_regression_and_reviews_count_on_each_side() {
     let key = ev.functions.iter().flat_map(|f| f.objects()).flat_map(|o| o.gaps.iter()).map(|g| g.key.clone()).next().expect("a gap");
     let reviewed = Resolutions {
         schema: butterfly_model::RESOLUTIONS_SCHEMA.into(),
-        entries: vec![butterfly_model::Resolution { key, category: "a".into(), justification: "reviewed".into(), author: "r".into(), date: "2026-01-15".into() }],
+        entries: vec![butterfly_model::Resolution { key, category: "a".into(), justification: "reviewed".into(), author: "r".into(), date: "2026-01-15".into(), object: None }],
     };
     // reviewed back then, not now: one more unresolved gap now
     assert!(kinds(&regressions(&ev, &none(), &ev.clone(), &reviewed)).contains(&"regression-gaps"));

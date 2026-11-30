@@ -162,8 +162,20 @@ fn the_sidecar_beside_the_evidence_wins_over_the_working_directory() {
 
     let ev2 = beside.join("evidence.json");
     fs::copy(&ev, &ev2).unwrap();
-    fs::write(beside.join("resolutions.json"), GOOD.replace("reviewed", "beside-the-evidence")).unwrap();
-    fs::write(cwd.join("resolutions.json"), GOOD.replace("reviewed", "in-the-working-directory")).unwrap();
+    // `main`'s review under its own key, so the report credits and shows it
+    // (with each function's object fingerprint, which a review is stamped with)
+    let mut parsed: butterfly_model::Evidence = serde_json::from_str(&fs::read_to_string(&ev2).unwrap()).unwrap();
+    parsed.fill_object_fingerprints();
+    fs::write(&ev2, serde_json::to_vec(&parsed).unwrap()).unwrap();
+    let main = parsed.functions.iter().position(|f| f.name == "main").expect("main");
+    let key = butterfly_model::S2oIndex::new(&parsed).key(main).to_string();
+    let object = parsed.functions[main].object_fingerprint.clone();
+    let good = |note: &str| {
+        serde_json::json!({"schema": "butterfly-resolutions/1", "entries": [{"key": key, "category": "traceable", "justification": note, "author": "me", "date": "2026-01-01", "object": object}]})
+            .to_string()
+    };
+    fs::write(beside.join("resolutions.json"), good("beside-the-evidence")).unwrap();
+    fs::write(cwd.join("resolutions.json"), good("in-the-working-directory")).unwrap();
 
     let out = d.join("r.html");
     let o = Command::new(env!("CARGO_BIN_EXE_butterfly")).args(["report", ev2.to_str().unwrap(), "-o", out.to_str().unwrap()]).current_dir(&cwd).output().unwrap();

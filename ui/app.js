@@ -83,6 +83,7 @@ const S = {
   hoverFn: localStorage.getItem('sl-hover-fn') === '1',   // hover a function row -> scroll source
   hoverReq: localStorage.getItem('sl-hover-req') === '1', // hover a requirement row -> scroll source
   fnHeaders: localStorage.getItem('sl-fnhdr') === '1',     // file view: sticky function headers (off = plain source)
+  copyCounts: localStorage.getItem('sl-copy') === 'all' ? 'all' : 'this',  // function source pane: counts of the selected compiled copy (default, so the source agrees with its object code), or the sum over every copy
   varMarks: readVarMarks(),   // source pane: mark a hovered variable's declaration and accesses (#53). On unless switched off.
   varMark: { hover: null, focus: null },  // which Variables row the pointer and the keyboard are on
 };
@@ -112,8 +113,188 @@ const S2O = {
   analysed: 'Traceable with analysis — additional/compiler-generated code identified and explained (gaps resolved)',
   'not-traceable': 'Not traceable — compiler behaviour unacceptable; action required',
 };
-const s2oKey = f => `s2o:${f.name}`;
-const s2oOf = f => resFor(s2oKey(f));
+// The key a source-to-object review of `f` is recorded under, and whether a
+// review under it is credited. Mirrors `butterfly_model::S2oIndex`, which the
+// report, impact analysis and the server's key validation use (#22): a
+// review is of the object code inspected, so its key names everything the
+// evidence knows of that function, `s2o:<name>|sym:<mangled>|<file>|h:<text>`
+// -- compiled symbol (none where the name is the symbol), file, and the hash
+// of its source text -- since two overloads can display alike and swap, a
+// function can be replaced under the same display name, and a Rust or lambda
+// symbol is numbered by declaration order. `<file>` is the file as displayed
+// unless another file is displayed alike, when its path. A review is credited
+// only from a key that is one function's alone. Computed once per evidence:
+// the review lists ask it of every function.
+// A key past the length a stored resolution key may have (512 bytes,
+// `resolutions::MAX_KEY_LEN`) is stored as `s2o:#<N>-<S>-<F>-<K>`, the FNV-1a
+// 64 of name, symbol, file and whole key, exactly as
+// `butterfly_model::s2o_bounded` makes it.
+const S2O_MAX_KEY = 512;
+function utf8(str) {
+  const out = [];
+  for (let i = 0; i < str.length; i++) {
+    let c = str.charCodeAt(i);
+    if (c >= 0xd800 && c < 0xdc00 && i + 1 < str.length) { const d = str.charCodeAt(i + 1); if (d >= 0xdc00 && d < 0xe000) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i++; } }
+    if (c < 0x80) out.push(c);
+    else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63));
+    else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+    else out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+  }
+  return out;
+}
+function fnv1a64(bytes) {
+  let h = 0xcbf29ce484222325n;
+  for (const b of bytes) h = ((h ^ BigInt(b)) * 0x100000001b3n) & 0xffffffffffffffffn;
+  return h.toString(16).padStart(16, '0');
+}
+function s2oBounded(key, name, sym, file) {
+  if (utf8(key).length <= S2O_MAX_KEY) return key;
+  const h = x => fnv1a64(utf8(x));
+  return `s2o:#${h(name)}-${h(sym)}-${h(file)}-${h(key)}`;
+}
+// `butterfly_model::source_text_hash`: FNV-1a 64 of the function's source
+// lines, each followed by a newline.
+function sourceTextHash(g) {
+  const text = (S.ev.files[g.fileId] || {}).text || [];
+  const from = Math.min(Math.max(g.lineStart - 1, 0), text.length), to = Math.min(Math.max(g.lineEnd, from), text.length);
+  return fnv1a64(utf8(text.slice(from, to).map(l => l + '\n').join('')));
+}
+// `butterfly_model::stable_symbol`: a symbol not numbered by declaration
+// order (Rust; C++ lambdas and unnamed types), so it names the same function
+// wherever a rebuild moves it.
+function stableSymbol(m) {
+  const sym = m.slice(m.lastIndexOf(':') + 1);
+  const rustLegacy = sym.length > 20 && /17h[0-9a-fA-F]{16}E$/.test(sym);
+  return !(sym.startsWith('_R') || sym.startsWith('__R') || rustLegacy || sym.includes('Ul') || sym.includes('Ut') || sym.includes('$_'));
+}
+let _s2o = null, _s2oOf = null;
+const ownSymbol = g => g.mangled && g.mangled !== g.name ? g.mangled : '';
+function s2oIndex() {
+  if (_s2oOf !== S.ev) {
+    _s2oOf = S.ev;
+    const shown = new Map(), count = new Map();
+    const bump = (m, k) => m.set(k, (m.get(k) || 0) + 1);
+    for (const fl of S.ev.files) bump(shown, fl.display);
+    const where = id => { const fl = S.ev.files[id]; return !fl ? '' : shown.get(fl.display) > 1 ? fl.path : fl.display; };
+    const keys = S.ev.functions.map(g => {
+      const m = ownSymbol(g), file = where(g.fileId);
+      return s2oBounded(`s2o:${g.name}${m ? '|sym:' + m : ''}|${file}|h:${sourceTextHash(g)}`, g.name, m, file);
+    });
+    for (const k of keys) bump(count, k);
+    _s2o = { keys, count, maps: null };
+  }
+  return _s2o;
+}
+const s2oKey = f => s2oIndex().keys[f.id];
+const s2oCredited = f => s2oIndex().count.get(s2oKey(f)) === 1;
+// `butterfly_model::S2oIndex::credits`: the review's key is the function's
+// alone, and the object code it was stamped with (`object`, recorded by the
+// server on write) is the function's now (`objectFingerprint`) -- a source
+// move can change the instructions reviewed with no line of the function
+// changed (#22 review).
+const s2oCredits = (f, r) => !!(r && s2oCredited(f) && r.object && r.object === f.objectFingerprint);
+const s2oOf = f => { const r = resFor(s2oKey(f)); return s2oCredits(f, r) ? r : undefined; };
+// The one function `key` is the key of, if any.
+const s2oOwner = key => {
+  const ix = s2oIndex();
+  if (!ix.ownerOf) { ix.ownerOf = new Map(); ix.keys.forEach((k, i) => { if (ix.count.get(k) === 1) ix.ownerOf.set(k, i); }); }
+  const i = ix.ownerOf.get(key);
+  return i == null ? undefined : S.ev.functions[i];
+};
+const s2oReviewKey = key => key.startsWith('s2o:') && !key.startsWith('s2o::');
+// Whose review a saved `s2o:` key is: `butterfly_model::S2oIndex::resolve`.
+// `{ ids, identified, nameOnly }`: identified, the one function whose key it
+// is now or whose stable compiled symbol it names, wherever a rebuild moved
+// it and however it changed; otherwise every function of the name it was
+// saved for -- an earlier Butterfly's name-only key, a source position, a
+// symbol numbered by declaration order or gone, or a hash of these -- none of
+// which it credits.
+function s2oResolve(key) {
+  const ix = s2oIndex();
+  if (!ix.maps) {
+    const add = (m, k, i) => { const v = m.get(k); if (!v) m.set(k, [i]); else if (!v.includes(i)) v.push(i); };
+    const owners = new Map(), byNameKey = new Map(), bySymbol = new Map(), byName = new Map(), byNameHash = new Map(), byDraft = new Map();
+    const h = x => fnv1a64(utf8(x));
+    const draft = k => utf8(k).length > S2O_MAX_KEY ? `s2o:#${h(k)}` : null;
+    S.ev.functions.forEach((g, i) => {
+      add(owners, ix.keys[i], i);
+      const nameOnly = `s2o:${g.name}`, d = draft(nameOnly); if (d) byDraft.set(d, g.name);
+      add(byNameKey, utf8(nameOnly).length > S2O_MAX_KEY ? `s2o:#${h(g.name)}` : nameOnly, i); add(byName, g.name, i); add(byNameHash, h(g.name), i);
+      const fl = S.ev.files[g.fileId]; if (!fl) return;
+      const files = [...new Set([fl.display, fl.path].filter(x => x != null))];
+      const m = ownSymbol(g);
+      if (m && stableSymbol(m)) {
+        add(bySymbol, `s2o:${g.name}|sym:${m}`, i); add(bySymbol, `${h(g.name)}-${h(m)}`, i);
+        for (const file of files) { add(bySymbol, `s2o:${g.name}|sym:${m}|${file}`, i); add(bySymbol, `${h(g.name)}-${h(m)}-${h(file)}`, i); }
+      }
+      for (const file of files) { const at = `s2o:${g.name}|${file}|L${g.lineStart}`; for (const k of [at, g.colStart != null ? `${at}C${g.colStart}` : '']) { const dk = draft(k); if (dk) byDraft.set(dk, g.name); } }
+    });
+    ix.maps = { owners, byNameKey, bySymbol, byName, byNameHash, byDraft };
+  }
+  const M = ix.maps, one = v => v && v.length === 1 ? v[0] : null;
+  const identified = i => ({ ids: [i], identified: true, nameOnly: false });
+  const unresolved = (ids, nameOnly = false) => ({ ids: [...(ids || [])].sort((a, b) => a - b), identified: false, nameOnly });
+  const own = M.owners.get(key);
+  if (own) return own.length === 1 ? identified(own[0]) : unresolved(own);
+  if (!key.startsWith('s2o:')) return unresolved([]);
+  const rest = key.slice(4);
+  if (rest.startsWith('#')) {
+    const parts = rest.slice(1).split('-');
+    if (parts.length === 4) { const i = one(M.bySymbol.get(parts.slice(0, 3).join('-'))) ?? one(M.bySymbol.get(parts.slice(0, 2).join('-'))); if (i != null) return identified(i); }
+    if (M.byNameKey.has(key)) return unresolved(M.byNameKey.get(key), true);
+    if (M.byDraft.has(key)) return unresolved(M.byName.get(M.byDraft.get(key)));
+    return unresolved(parts.length > 1 ? M.byNameHash.get(parts[0]) : []);
+  }
+  for (let c = key.indexOf('|'); c >= 0; c = key.indexOf('|', c + 1)) { const i = one(M.bySymbol.get(key.slice(0, c))); if (i != null) return identified(i); }
+  { const i = one(M.bySymbol.get(key)); if (i != null) return identified(i); }
+  if (M.byNameKey.has(key)) return unresolved(M.byNameKey.get(key), true);
+  const last = rest.lastIndexOf('|'); if (last < 0) return unresolved([]);
+  if (!/^(L\d|h:)/.test(rest.slice(last + 1)) && !rest.includes('|sym:')) return unresolved([]);
+  const found = [];
+  for (let c = rest.indexOf('|'); c >= 0 && c <= last; c = rest.indexOf('|', c + 1)) for (const i of M.byName.get(rest.slice(0, c)) || []) if (!found.includes(i)) found.push(i);
+  return unresolved(found);
+}
+// The saved `s2o:` reviews that credit no function, each with the functions
+// it may be of.
+function s2oUnmatched() {
+  if (!S.res) return [];
+  const out = [];
+  for (const [key, r] of S.res) { if (!s2oReviewKey(key)) continue; const g = s2oOwner(key); if (!(g && s2oCredits(g, r))) out.push({ key, r, ids: s2oResolve(key).ids }); }
+  return out;
+}
+// Delete a saved review that credits no function, once the right function
+// has its own: otherwise it stays listed for good (#22). Two clicks, and no
+// browser dialog; nothing in a read-only viewer.
+function removeReviewButton(key) {
+  if (readOnly()) return null;
+  const b = h('button', { class: 'ghost danger', style: 'margin-left:8px;font-size:11px;padding:1px 6px', title: 'Delete this saved review from the resolutions sidecar. It credits no function; remove it once the right function has been reviewed.' }, 'Remove');
+  let armed = false;
+  b.onclick = async () => {
+    if (!armed) { armed = true; b.textContent = 'Click again to remove'; return; }
+    b.disabled = true;
+    if (!await api('/api/resolutions/delete', { key }, true, { variant: S.variant, gen: variantGen })) { b.disabled = false; armed = false; b.textContent = 'Remove'; }
+  };
+  return b;
+}
+// The saved reviews that may be `f`'s but credit nothing: each with why.
+function s2oPending(f) {
+  if (!S.res || s2oOf(f)) return [];
+  const out = [];
+  for (const [key, r] of S.res) {
+    if (!s2oReviewKey(key)) continue;
+    const g = s2oOwner(key);
+    if (g && s2oCredits(g, r)) continue;
+    if (g && g.id === f.id) {
+      out.push({ key, r, why: !r.object ? 'it was saved without a record of the object code reviewed (before Butterfly recorded one), so it cannot be verified against this build'
+        : !f.objectFingerprint ? 'this evidence records no object code to compare it with'
+        : 'the object code has changed since it was reviewed: the instructions or control flow are not the ones the reviewer saw' });
+      continue;
+    }
+    const o = s2oResolve(key);
+    if (o.ids.includes(f.id)) out.push({ key, r, why: o.nameOnly ? 'it was saved by an earlier Butterfly under the function’s name only, which cannot tell this function from another that replaced it under the same name' : o.identified ? 'it names this function’s compiled symbol, but the function has changed, moved, or had its name shared or unshared since it was reviewed' : o.ids.length > 1 ? `its key cannot say which of the ${o.ids.length} functions named ${f.name} it was of` : 'its key names a source position or a symbol, not this function as compiled now' });
+  }
+  return out;
+}
 const CATS = {
   a: '6.4.4.3.a — Shortcoming in requirements-based test cases/procedures',
   b: '6.4.4.3.b — Inadequacy in software requirements',
@@ -511,9 +692,12 @@ function lineIsPartial(fileId, line) {
 }
 
 // Which outcome went untaken, in words, for the row that shows it.
-function partialWhy(fileId, line) {
+function partialWhy(fileId, line, only = null) {
   const parts = [];
+  // `only`: the one compiled copy whose own counts the row shows, so its
+  // explanation names its own untaken outcomes, not another copy's
   for (const [f, b] of branchesOnLine(fileId, line)) {
+    if (only && f !== only) continue;
     const [k0, k1] = outcomeKeys(b), [w0, w1] = outcomeLabels(b);
     if (!b.trueCount && !resFor(branchKey(f.id, b, k0))) parts.push(w0);
     if (!b.falseCount && !resFor(branchKey(f.id, b, k1))) parts.push(w1);
@@ -1100,7 +1284,7 @@ function renderProvenance(p) {
 
 /* ---------------- sidebar ---------------- */
 function visibleFnIds() {
-  let fns = S.ev.functions.filter(f => !S.filter || f.name.toLowerCase().includes(S.filter) || file(f.fileId).display.toLowerCase().includes(S.filter));
+  let fns = S.ev.functions.filter(f => fnMatches(f, S.filter));
   const st = new Map(fns.map(f => [f.id, fnStats(f)]));
   const cmp = {
     file: (a, b) => a.fileId - b.fileId || a.lineStart - b.lineStart,
@@ -1113,6 +1297,17 @@ function visibleFnIds() {
   return fns.map(f => f.id);
 }
 const collapsed = new Set();
+// Whether function `f` matches the search `q`. Spaces and angle brackets are
+// ignored: a compiler spells a generic name with them where a reader does not
+// type them, as `<afdx_es::config::EsConfig<1, 0>>::new::<8, 4>` for
+// `EsConfig<1,0>::new::<8,4>`. Each word of the search must appear in the
+// function's name or in its file's.
+function fnMatches(f, q) {
+  if (!q) return true;
+  const squash = t => t.toLowerCase().replace(/[\s<>]+/g, '');
+  const name = squash(f.name), path = squash(file(f.fileId).display);
+  return q.split(/\s+/).filter(Boolean).every(w => { w = squash(w); return name.includes(w) || path.includes(w); });
+}
 function renderSidebar(onlyActive = false) {
   const list = $('#fnlist');
   if (onlyActive && list.childElementCount) {
@@ -1402,6 +1597,14 @@ function renderOverview() {
         tile(`${fmtPct(pct(revInstr, totInstr))}<small>${revInstr}/${totInstr} instr</small>`, 'object code covered by the reviewed sample', pct(revInstr, totInstr) >= 10 ? 'cov' : 'unc', pct(revInstr, totInstr)),
         tile(`${byVerdict.traceable || 0}<small> traceable · ${byVerdict.analysed || 0} analysed · ${byVerdict['not-traceable'] || 0} not</small>`, 'verdicts', byVerdict['not-traceable'] ? 'unc' : ''),
         S.ev.baseline ? tile(`${staleN}<small>/ ${reviewed.length} reviews</small>`, 'stale since baseline (4.4.2.c)', staleN ? 'unc' : 'cov') : null));
+    // saved reviews that credit no function: each with the functions it may
+    // be of, so none is lost and none is counted above (#22)
+    const unmatched = s2oUnmatched();
+    if (unmatched.length) o.append(h('div', { class: 'note' }, h('b', {}, `${unmatched.length} saved review${unmatched.length === 1 ? '' : 's'} match${unmatched.length === 1 ? 'es' : ''} no function`),
+      ' and count for none. Each may be of the functions listed; redo the review on the right one.',
+      h('ul', {}, unmatched.map(u => h('li', {}, h('span', { class: 'muted' }, u.key), ` (${u.r.category}${u.r.author ? ', ' + u.r.author : ''}): `,
+        u.ids.length ? u.ids.map(fn).map(f => h('a', { class: 'lnk', style: 'margin-right:8px', onclick: () => navigate(`#/fn/${f.id}`) }, `${f.name} (L${f.lineStart})`)) : 'no function of its name is left',
+        removeReviewButton(u.key))))));
     if (S.ev.changes) {
       // change impact: ticket -> functions -> requirements -> verification state
       const c = S.ev.changes;
@@ -1415,7 +1618,7 @@ function renderOverview() {
           const fs = tk.functions.map(fn);
           const reqs = [...new Set(fs.flatMap(f => f.requirements))];
           const gaps = fs.reduce((a, f) => a + unresolvedGaps(f), 0);
-          const unrev = fs.filter(f => !resFor(`s2o:${f.name}`)).length;
+          const unrev = fs.filter(f => !s2oOf(f)).length;
           const bt = im && im.byTicket.find(x => x.ticket === ti);
           const fnLinks = ids => (ids || []).map(fn).map(f => h('a', { class: 'lnk', style: 'margin-right:8px', onclick: () => navigate(`#/fn/${f.id}`) }, f.name));
           const untraced = (tk.files || []).filter(x => !x.functions);
@@ -1817,6 +2020,15 @@ function revealLine(ln) {
   row.classList.add('flash');
   clearTimeout(revealLine.timer); revealLine.timer = setTimeout(() => row.classList.remove('flash'), 1400);
 }
+/* the function view's source pane: scroll line `ln` into view and flash it */
+function revealFnLine(ln) {
+  const t = $('#content table.src'); const body = t && t.closest('.pane-body'); if (!body) return;
+  const row = t.querySelector(`tr[data-line="${ln}"]`); if (!row) return;
+  body.scrollTop = Math.max(0, row.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop - body.clientHeight / 3);
+  t.querySelectorAll('tr.l.flash').forEach(e => e.classList.remove('flash'));
+  row.classList.add('flash');
+  clearTimeout(revealFnLine.timer); revealFnLine.timer = setTimeout(() => row.classList.remove('flash'), 1400);
+}
 /* scroll the file source so `f` starts at the top (its sticky header lands in place) and flash its lines */
 function revealFunction(f) {
   const body = $('#content .src-scroll'); if (!body) return;
@@ -1923,6 +2135,53 @@ function renderFunction() {
         `compiled into ${sibs.length + 1} units · also `,
         ...sibs.map((g, i) => [i ? ', ' : null, h('a', { class: 'lnk', title: g.name, onclick: () => navigate(`#/fn/${g.id}`) }, tuOf(g))]).flat())];
     })(),
+    // A generic function is compiled once per set of parameters, each copy
+    // with object code of its own. Say that this is one copy, where it is
+    // opened: its object code is coloured by its own runs, so a line another
+    // copy ran is red in the graph while the source, summed, reads green.
+    ...(() => {
+      const tu = new Set(tuSiblings(f).map(g => g.id));
+      const gens = otherCopies(f).filter(g => !tu.has(g.id));
+      if (!gens.length) return [];
+      const def = isDefinitionRecord(f);
+      const pickCopy = h('label', {}, 'Open ', def ? 'a copy' : 'another copy', ': ', h('select', { 'aria-label': 'open another compiled copy of this function', onchange: e => { if (e.target.value !== '') navigate(`#/fn/${e.target.value}`); } },
+        h('option', { value: '' }, def ? `${gens.length} cop${gens.length === 1 ? 'y' : 'ies'}…` : `${gens.length} other${gens.length === 1 ? '' : 's'}…`),
+        ...gens.map(g => h('option', { value: g.id }, `${g.name} · run ${g.count}×${g.object ? '' : ' · no object code'}`))));
+      if (def) return [h('div', { class: 'note copies' },
+        h('b', {}, 'The generic definition\'s own coverage record. '),
+        `No copy was built from it, and it has no object code: the code that ran is in its ${gens.length} cop${gens.length === 1 ? 'y' : 'ies'}, each with line counts of its own. The source shows the file's total for each line. `, pickCopy)];
+      return [h('div', { class: 'note copies' },
+        h('b', {}, `One of ${gens.length + 1} copies of a generic function. `),
+        'It is compiled once per set of generic parameters, and this is one copy, run ', h('b', {}, `${f.count}×`), '. ',
+        f.object ? 'The Flow, Object and Gaps tabs show this copy\'s object code, coloured by this copy\'s runs, so a line another copy ran can be red here. '
+          : 'Its object code was not matched, so the Flow, Object and Gaps tabs have none for it; its line counts are still its own. ',
+        'The source shows this copy\'s own line counts; the "counts" switch in the Source pane shows the file\'s total for each line instead.',
+        // What this copy left unrun, said here: summed over the copies, a
+        // line another copy ran reads covered.
+        ...(() => {
+          if (!Array.isArray(f.ownLines)) return [];
+          const counted = f.ownLines.map((c, i) => [f.lineStart + i, c]).filter(([, c]) => c != null);
+          const unrun = counted.filter(([, c]) => c === 0).map(([ln]) => ln);
+          if (!unrun.length) return [' ', h('b', { style: 'color:var(--cov)' }, `In this copy, every one of its ${counted.length} lines ran.`)];
+          const shown = unrun.slice(0, 40);
+          // Which other copies ran a line this one did not: each opens that
+          // copy at the line, where its own counts show it covered.
+          const where = h('div', { class: 'copies-where' });
+          const pick = ln => {
+            revealFnLine(ln);
+            const ran = gens.filter(g => Array.isArray(g.ownLines) && (g.ownLines[ln - g.lineStart] || 0) > 0);
+            // replaceChildren, unlike h(), would print a null as text
+            where.replaceChildren(...(!ran.length ? [h('b', {}, `No copy ran line ${ln}.`)] : [
+              h('b', {}, `Line ${ln} ran in ${ran.length} other cop${ran.length === 1 ? 'y' : 'ies'}: `),
+              ...ran.map((g, i) => [i ? ', ' : null, h('a', { class: 'lnk', title: `open this copy at line ${ln}`,
+                onclick: () => { S.revealAfter = { fnId: g.id, line: ln }; navigate(`#/fn/${g.id}`); } }, `${g.name} (${g.ownLines[ln - g.lineStart]}×)`)]).flat()]).filter(x => x != null));
+          };
+          return [' ', h('b', {}, `In this copy, ${unrun.length} of its ${counted.length} lines did not run: `),
+            ...shown.map((ln, i) => [i ? ', ' : null, h('a', { class: 'lnk', title: `show line ${ln}, and which other copies ran it`, onclick: () => pick(ln) }, String(ln))]).flat(),
+            unrun.length > shown.length ? ` and ${unrun.length - shown.length} more` : null, '. ', h('span', { class: 'muted' }, 'Select a line to see which copies ran it.'), where];
+        })(),
+        ' ', pickCopy)];
+    })(),
     f.requirements.map(r => reqChip(r, { title: 'requirement tag from source' })),
     // Say it where the function is opened: the line it is written on reads
     // covered, and nothing of that is this code's (#273).
@@ -1973,6 +2232,11 @@ function renderFunction() {
         return h('span', { class: 'badge blue', style: 'cursor:help', title: f.commits.map(i => { const cm = c.commits[i]; return `${cm.short.slice(0, 7)} ${cm.date.slice(0, 10)} ${cm.subject}${cm.tickets.length ? '  [' + cm.tickets.map(t => c.tickets[t].id).join(' ') + ']' : ''}`; }).join('\n') }, `${f.commits.length} commit${f.commits.length > 1 ? 's' : ''}${ts.length ? ' · ' + ts.slice(0, 3).join(' ') + (ts.length > 3 ? ' …' : '') : ''}`); })() : null,
       (f.inlined || []).length ? h('span', { class: 'badge blue', title: (f.inlined || []).map(i => `${i.name} at L${i.callLine ?? '?'} (${i.instrCount || 'folded'})`).join('\n'), style: 'cursor:help', onclick: () => setTab('calls') }, `${f.inlined.length} inlined callee${f.inlined.length > 1 ? 's' : ''}`) : null,
       h('span', { class: 'muted', style: 'font-size:11px', title: 'source constructs in this function (for sample adequacy)' }, cons ? 'constructs: ' + cons : 'constructs: none detected')));
+    // A saved review that may be this function's but cannot be matched to
+    // it stays in view, crediting nothing, until it is redone (#22).
+    for (const p of s2oPending(f)) head.append(h('div', { class: 'note' },
+      h('b', {}, 'Unmatched review: '), `a source→object review (${p.r.category}${p.r.author ? ', ' + p.r.author : ''}${p.r.date ? ', ' + p.r.date : ''}) may be this function’s, but ${p.why}. It counts for no function. Record a review for this function to replace it.`,
+      h('br'), h('span', { class: 'muted' }, 'saved key: ' + p.key), removeReviewButton(p.key)));
   }
   if (S.variants.length > 1) {
     const row = h('div', { class: 'vrow' }, h('span', { class: 'muted' }, 'variants:'));
@@ -2070,29 +2334,223 @@ async function renderRequirements(body, f) {
 }
 
 /* ---------------- source pane ---------------- */
+// The generic argument lists of `name`: each `<...>` that follows a name or
+// `::` (the leading `<` of a qualified path is not one), as [start, end]
+// index pairs. A `<` with no matching `>`, as in `operator<`, is not one; the
+// `>` of an arrow, as in the Rust argument `fn(u8) -> u16`, closes nothing.
+const isArrow = (t, k) => t[k] === '>' && t[k - 1] === '-';
+function genericArgLists(name) {
+  const lists = [];
+  for (let i = 0; i < name.length; i++) {
+    if (name[i] === '<' && i > 0 && /[\w:]/.test(name[i - 1])) {
+      let depth = 0, j = i;
+      for (; j < name.length; j++) { if (name[j] === '<') depth++; else if (name[j] === '>' && !isArrow(name, j) && --depth === 0) break; }
+      if (j < name.length) { lists.push([i, j]); i = j; }
+    }
+  }
+  return lists;
+}
+// A function's identity across its compiled copies: its name with the
+// generic arguments left out, so `<a::EsConfig<0, 0>>::new::<4, 4>` and
+// `<a::EsConfig<1, 0>>::new::<8, 4>` are both `<a::EsConfig<>>::new::<>`.
+//
+// Only a generic's name is normalised: one whose qualified name -- set apart
+// from a C++ return type and parameter list -- has generic arguments. Any
+// other name is its own identity, so overloads (`flight::step(int)`,
+// `flight::step(double)`, or `std::vector<int> g(int)` beside `g(double)`)
+// stay apart. Parentheses inside generic arguments, as in the Rust tuple
+// `demo::f::<(u8, u8)>`, are not a parameter list.
+//
+// A C++ template instance carries its substituted return and parameter
+// types. The evidence has no column to tell two template declarations on
+// one line apart, so an instance keeps the shape of its declaration: its
+// parameter list with its own template arguments written `T`.
+// `scale_by<int>(int, int, int)` and `scale_by<short>(short, short, short)`
+// are both `flight::scale_by<>(T,T,T)`; `step<int>(int)` and `step<int>(int*)`
+// are `(T)` and `(T*)`, apart. Where the shape cannot tell two declarations
+// apart from two instances of one, they are kept apart: a copy left
+// unlinked loses navigation, a wrong link credits a line another
+// declaration ran.
+function genericIdentity(name) {
+  const lists = genericArgLists(name);
+  const inArgs = k => lists.some(([i, j]) => i < k && k < j);
+  // a top-level parameter list: the `(` matching the last `)` outside the
+  // generic arguments; what follows it, such as ` const`, goes with it
+  let head = name, params = null;
+  const close = name.lastIndexOf(')');
+  if (close > 0 && !inArgs(close)) {
+    let depth = 0, open = -1;
+    for (let k = close; k >= 0; k--) { if (name[k] === ')') depth++; else if (name[k] === '(' && --depth === 0) { open = k; break; } }
+    if (open > 0 && !inArgs(open)) { params = name.slice(open + 1, close); head = name.slice(0, open); }
+  }
+  // set a C++ return type apart: what precedes the last space outside `<...>`
+  let qual = head;
+  if (params != null) {
+    let depth = 0;
+    for (let k = head.length - 1; k >= 0; k--) {
+      if (head[k] === '>' && !isArrow(head, k)) depth++; else if (head[k] === '<') depth--;
+      else if (head[k] === ' ' && depth === 0) { qual = head.slice(k + 1); break; }
+    }
+  }
+  const own = genericArgLists(qual);
+  if (!own.length) return name;
+  let out = '', at = 0;
+  const args = [];
+  for (const [i, j] of own) {
+    out += qual.slice(at, i) + '<>'; at = j + 1;
+    // this instance's template arguments, split at top-level commas
+    let d = 0, from = i + 1;
+    for (let k = i + 1; k <= j; k++) {
+      const c = qual[k];
+      if (k === j || (c === ',' && d === 0)) { const a = qual.slice(from, k).trim(); if (a) args.push(a); from = k + 1; }
+      else if ('<(['.includes(c)) d++;
+      else if ((c === '>' && !isArrow(qual, k)) || c === ')' || c === ']') d--;
+    }
+  }
+  out += qual.slice(at);
+  if (params == null) return out.trim();
+  // the declaration's shape: each of the instance's own arguments, as a
+  // whole token, written T
+  let shape = params;
+  for (const a of [...new Set(args)].sort((x, y) => y.length - x.length)) {
+    const esc = a.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    shape = shape.replace(new RegExp(`(?<![\\w:])${esc}(?![\\w:])`, 'g'), 'T');
+  }
+  return `${out.trim()}(${shape.replace(/\s+/g, '')})`;
+}
+// Whether `f` is LLVM's coverage record of a generic definition no copy was
+// built from: every generic argument in its name is `_`, as in
+// `<a::EsConfig<_, _>>::new::<_, _>`. It is no compiled copy, has no object
+// code, and its counts are those of code that never existed.
+function isDefinitionRecord(f) {
+  const lists = genericArgLists(f.name);
+  return lists.length > 0 && lists.every(([i, j]) => f.name.slice(i + 1, j).split(',').every(a => a.trim() === '_'));
+}
+// The other copies of `f`: specialisations of the same declaration, built
+// once per set of parameters. A specialization is a copy whether or not its
+// object code was matched -- its coverage records are its own either way;
+// the definition's record is not one.
+//
+// One declaration is told by where it is: the same lines and the same start
+// and end columns, which the evidence records from the coverage (#22). Two
+// declarations on one line -- C++ overloads such as `step(A, B)` and
+// `step(B, A)`, however their names reduce -- start at different columns.
+// The identity must agree as well, so two functions a macro expanded at one
+// place (`<X as Debug>::fmt`, `<X as Clone>::clone`) are not copies.
+//
+// Evidence made before columns were recorded, or from gcov, cannot place a
+// declaration, and then no copy is claimed at all: two declarations on one
+// line -- C++ overloads, or two Rust method bodies of `S<u8>::step` and
+// `S<u16>::step` -- would otherwise be linked by their names alone, and one
+// told that the other ran its line. Re-ingesting the evidence records the
+// columns.
+function otherCopies(f) {
+  const id = genericIdentity(f.name);
+  const placed = g => g.colStart != null && g.colEnd != null;
+  return S.ev.functions.filter(g => g !== f && !isDefinitionRecord(g) && g.fileId === f.fileId && g.lineStart === f.lineStart && g.lineEnd === f.lineEnd
+    && genericIdentity(g.name) === id
+    && placed(f) && placed(g) && g.colStart === f.colStart && g.colEnd === f.colEnd);
+}
+// A line's count and status in the source pane: the sum over every copy, or,
+// when the reader chose this copy, the selected copy's own, so the source
+// agrees with the object code drawn beside it. A line outside the copy's own
+// range has no count of its own.
+//
+// A line this function never ran but the file's count says ran (another
+// function on the same lines ran it) is `copyOnly`: the source line is
+// covered, so a line-level justification, which is keyed by file and line
+// alone, neither applies to it nor is read for it. It is shown uncovered, as
+// its object code is, and resolved, if at all, in the object code's gaps.
+function copyLine(f, ln, own) {
+  if (!own) return { cnt: lineCount(f.fileId, ln), stt: lineStatus(f.fileId, ln) };
+  const c = ln >= f.lineStart ? f.ownLines[ln - f.lineStart] : undefined;
+  if (c == null) return { cnt: null, stt: 'none' };
+  if (plainMode()) return { cnt: c, stt: 'none' };
+  if (c === 0) {
+    if ((lineCount(f.fileId, ln) || 0) > 0) return { cnt: c, stt: 'unc', copyOnly: true };
+    return { cnt: c, stt: resFor(lineKey(f.fileId, ln)) ? 'jus' : 'unc' };
+  }
+  // partly covered by this copy's own branch outcomes, not the other copies'
+  const part = branchesOnLine(f.fileId, ln).some(([g, b]) => {
+    if (g !== f) return false;
+    const [k0, k1] = outcomeKeys(b);
+    return (!b.trueCount && !resFor(branchKey(f.id, b, k0))) || (!b.falseCount && !resFor(branchKey(f.id, b, k1)));
+  });
+  return { cnt: c, stt: part ? 'part' : 'cov' };
+}
+// Whether the source pane shows `f`'s own line counts: whenever it has them,
+// unless the reader chose the file's total; the generic definition's own
+// record only when the reader chose it for that record.
+function ownCounts(f) {
+  return Array.isArray(f.ownLines) && S.copyCounts === 'this' && (!isDefinitionRecord(f) || S.ownForRecord === f.id);
+}
 function renderSource(pane, f) {
   const fl = file(f.fileId);
-  const from = Math.max(1, f.lineStart - Math.min(6, f.lineStart - 1)), to = Math.min(fl.text.length, f.lineEnd + 1);
-  // start at the requirement comment block if it is right above
+  const to = Math.min(fl.text.length, f.lineEnd + 1);
+  // Start at the comment and attribute block right above the function, all
+  // of it: its requirement tags can sit anywhere in a long doc comment, and
+  // a block cut off at a fixed depth hid tags the Requirements tab lists.
+  const from = Math.max(1, f.lineStart - 200);
   let start = f.lineStart;
   while (start > from && /^\s*(\/\/|\/\*|\*|\*\/|#\[)/.test(fl.text[start - 2] || '')) start--;
+  // When the block is long, open the pane at the first line that tags one of
+  // this function's requirements, so the tags and the signature show together.
+  const ids = functionReqIds(f);
+  let openAt = null;
+  if (f.lineStart - start > 6) {
+    for (let ln = start; ln < f.lineStart && openAt == null; ln++) {
+      const text = fl.text[ln - 1] || '';
+      if (ids.some(id => text.includes(id))) openAt = ln;
+    }
+    if (openAt == null) openAt = f.lineStart - 6;
+  }
   const branchesByLine = new Map();
   for (const b of f.branches) { if (!branchesByLine.has(b.line)) branchesByLine.set(b.line, []); branchesByLine.get(b.line).push(b); }
   const decByLine = new Map(); f.decisions.forEach((d, i) => { if (!decByLine.has(d.line)) decByLine.set(d.line, []); decByLine.get(d.line).push([d, i]); });
   const execByLine = new Map();
   if (hasMeasured() && f.object) for (const ob of fnObjects(f)) for (const b of ob.blocks) for (const i of b.instrs) if (i.line && insFileId(f, i) === f.fileId && i.measured != null) execByLine.set(i.line, Math.max(execByLine.get(i.line) || 0, i.measured));
-  const tools = h('div', { class: 'pane-tools' }, h('span', {}, 'Source'), h('span', { class: 'muted hint', style: 'margin-left:auto' }, hasMeasured() ? 'count = instrumented run · exec = trace (max over the line\'s instructions)' : 'count = executions in the instrumented run · hover a line to locate it in the object code'));
+  // Other compiled copies of this function: say whose counts these are, and
+  // let the reader take this copy's own, which is what the object code beside
+  // it was projected from.
+  // A function that shares its lines with another has counts of its own
+  // (`ownLines`, from its own coverage records); the file's are the sum. They
+  // are shown whenever it has them, so a line it never ran never reads
+  // covered because another function ran it, whether or not that one has
+  // object code. The generic definition's own record, which no copy was
+  // built from, opens on the sum. The reader can switch either way.
+  const copies = otherCopies(f);
+  const concrete = copies.length + (isDefinitionRecord(f) ? 0 : 1);
+  const switchable = Array.isArray(f.ownLines);
+  const own = ownCounts(f);
+  const mine = copies.length ? 'this copy' : 'this function';
+  // the file's count for a line is a file-wide total: every copy, the
+  // definition's record and any other function on the line
+  const theirs = copies.length ? `file total (${concrete} copies)` : 'file total';
+  const whose = !switchable ? 'executions in the instrumented run' : own ? `executions of ${mine} alone` : `the file's total for each line${copies.length ? `, over all ${concrete} copies and anything else on it` : ', over every function on it'}`;
+  const tools = h('div', { class: 'pane-tools' }, h('span', {}, 'Source'),
+    switchable ? h('label', { class: 'hint', title: copies.length
+      ? `This function has ${concrete} copies, one per set of generic parameters. ${isDefinitionRecord(f) ? 'This is the definition\'s own record, which no copy was built from.' : f.object ? 'The object code shown is this copy\'s.' : 'This copy\'s object code was not matched.'} "File total" is the file's count for each line, over every copy, so a line one copy ran is green though this copy never ran it.`
+      : 'Another function shares these source lines, and the file\'s line counts are the sum of both. "This function" shows this one\'s own counts, which its object code was projected from.' },
+      'counts: ', h('select', { 'aria-label': 'whose line counts the source shows', onchange: e => {
+        S.copyCounts = e.target.value; localStorage.setItem('sl-copy', S.copyCounts);
+        S.ownForRecord = e.target.value === 'this' ? f.id : null;
+        pane.innerHTML = ''; renderSource(pane, f);
+      } },
+      h('option', { value: 'this', selected: own || null }, mine),
+      h('option', { value: 'all', selected: !own || null }, theirs))) : null,
+    h('span', { class: 'muted hint', style: 'margin-left:auto' }, hasMeasured() ? `count = ${whose} · exec = trace (max over the line's instructions)` : `count = ${whose} · hover a line to locate it in the object code`));
   const body = h('div', { class: 'pane-body' });
   const t = h('table', { class: 'src' + (plainMode() ? ' plain' : '') });
   for (let ln = start; ln <= to; ln++) {
-    const stt = lineStatus(f.fileId, ln); const cnt = lineCount(f.fileId, ln);
+    const { stt, cnt, copyOnly } = copyLine(f, ln, own);
     const tr = h('tr', { class: 'l ' + stt, 'data-line': ln,
       onmouseenter: () => hl('line', ln, true), onmouseleave: () => hl('line', ln, false),
       onclick: () => selectLine(ln) });
     const lnCell = h('td', { class: 'ln' }, ln);
-    if (stt === 'unc' || stt === 'jus') { lnCell.title = 'Resolve this uncovered line (6.4.4.3)'; lnCell.onclick = e => { e.stopPropagation(); openResolution(lineKey(f.fileId, ln), `Uncovered line ${ln}`, `${fl.display}:${ln}  ${fl.text[ln - 1].trim()}`); }; }
+    if (copyOnly) lnCell.title = `${mine[0].toUpperCase() + mine.slice(1)} never ran this line; ${copies.length ? 'another copy' : 'another function on these lines'} did, so the source line is covered and has nothing to resolve. This ${copies.length ? 'copy' : 'function'}'s unrun object code is in the Gaps tab.`;
+    else if (stt === 'unc' || stt === 'jus') { lnCell.title = 'Resolve this uncovered line (6.4.4.3)'; lnCell.onclick = e => { e.stopPropagation(); openResolution(lineKey(f.fileId, ln), `Uncovered line ${ln}`, `${fl.display}:${ln}  ${fl.text[ln - 1].trim()}`); }; }
     // Say why it is striped rather than green, in the place it is noticed.
-    if (stt === 'part') tr.title = partialWhy(f.fileId, ln);
+    if (stt === 'part') tr.title = partialWhy(f.fileId, ln, own ? f : null);
     tr.append(lnCell, h('td', { class: 'ct' }, cnt == null ? '' : cnt));
     if (hasMeasured()) tr.append(h('td', { class: 'ex', title: 'executions in the trace' }, execByLine.has(ln) ? execByLine.get(ln) : ''));
     const codeTd = h('td', { class: 'code', html: highlight(fl.text[ln - 1] || '') });
@@ -2132,6 +2590,14 @@ function renderSource(pane, f) {
   }
   body.append(t);
   pane.append(tools, body);
+  // Opened from another copy's "ran in" link: go to the line asked about.
+  const asked = S.revealAfter && S.revealAfter.fnId === f.id ? S.revealAfter.line : null;
+  S.revealAfter = null;
+  if (asked != null) setTimeout(() => revealFnLine(asked), 0);
+  else if (openAt != null) setTimeout(() => {
+    const row = t.querySelector(`tr[data-line="${openAt}"]`);
+    if (row && body.isConnected) body.scrollTop = Math.max(0, row.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop - 2);
+  }, 0);
 }
 
 function highlight(src) {
@@ -2183,8 +2649,13 @@ function currentTu() {
 function tuSiblings(f) {
   const bare = n => { const i = n.includes('::') ? -1 : n.lastIndexOf(':'); return i > 0 ? n.slice(i + 1) : n; };
   const mine = bare(f.name);
+  // Another unit's copy has the unit in its name (`a.c:fn`, `b.c:fn`), so
+  // the same name is no evidence of a second unit: two same-line C++
+  // overloads that demangle alike are one unit's two declarations (#22).
+  // Where the evidence has columns they must agree as well.
+  const sameDecl = g => f.colStart == null || g.colStart == null || (g.colStart === f.colStart && g.colEnd === f.colEnd);
   return file(f.fileId).functionIds.map(fn)
-    .filter(g => g.id !== f.id && g.lineStart === f.lineStart && g.lineEnd === f.lineEnd && bare(g.name) === mine);
+    .filter(g => g.id !== f.id && g.name !== f.name && g.lineStart === f.lineStart && g.lineEnd === f.lineEnd && bare(g.name) === mine && sameDecl(g));
 }
 
 /// The analysed functions living at a tag's definition site. A function
@@ -3952,6 +4423,29 @@ function openResolution(key, title, ctx) {
 }
 function openReview(f) {
   const target = { variant: S.variant, gen: variantGen };
+  // A key another function shares cannot be written, and a review under it
+  // is credited to neither: say so rather than offer a form the server
+  // refuses (#22).
+  if (!s2oCredited(f)) {
+    const m = $('#modal'); m.innerHTML = ''; m.classList.remove('hidden');
+    m.append(h('div', { class: 'dialog' }, h('h3', {}, 'Source-to-object review'),
+      h('div', { class: 'ctx' }, f.name, h('br'), h('span', { class: 'muted' }, 'key: ' + s2oKey(f))),
+      h('p', {}, 'The evidence cannot tell this function apart from another of the same name: no compiled symbol distinguishes them, and they share their file, line and column (or the evidence has no columns). A review could not say which one it is about, so none can be recorded for it. Re-ingest with a Butterfly that records symbols and columns.'),
+      h('div', { class: 'actions' }, h('button', { class: 'ghost', onclick: closeModal }, 'Close'))));
+    m.onclick = e => { if (e.target === m) closeModal(); };
+    return;
+  }
+  // the review records the object code it is of; without any there is
+  // nothing to review against, and the server refuses it
+  if (!f.objectFingerprint) {
+    const m = $('#modal'); m.innerHTML = ''; m.classList.remove('hidden');
+    m.append(h('div', { class: 'dialog' }, h('h3', {}, 'Source-to-object review'),
+      h('div', { class: 'ctx' }, f.name),
+      h('p', {}, f.object ? 'This evidence was made before Butterfly recorded each function’s object-code fingerprint, which a review is checked against. Re-ingest with this Butterfly to review it.' : 'This evidence records no object code for this function, so there is nothing to review it against. Ingest with its executable (--object) to review it.'),
+      h('div', { class: 'actions' }, h('button', { class: 'ghost', onclick: closeModal }, 'Close'))));
+    m.onclick = e => { if (e.target === m) closeModal(); };
+    return;
+  }
   const key = s2oKey(f); const existing = resFor(key) || {};
   const m = $('#modal'); m.innerHTML = ''; m.classList.remove('hidden');
   const sel = h('select', {}, Object.entries(S2O).map(([k, v]) => h('option', { value: k, selected: existing.category === k }, `${k} · ${v}`)));

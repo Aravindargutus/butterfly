@@ -19,7 +19,6 @@
     <div id="project" class="project"></div>
     <div id="chips" class="chips"></div>
     <div class="spacer"></div>
-    <input id="search" type="search" placeholder="Find function…  ( / )" autocomplete="off" spellcheck="false">
     <button id="reportBtn" class="ghost" title="Open the self-contained traceability report (Software Verification Results)">Report</button>
     <button id="provBtn" class="ghost" title="Provenance">Provenance</button>
     <button id="themeBtn" class="ghost" title="Toggle theme">◐</button>
@@ -36,6 +35,9 @@
         <option value="gaps">most gaps</option>
         <option value="name">by name</option>
       </select>
+    </div>
+    <div class="side-search">
+      <input id="search" type="search" placeholder="Find function…  ( / )" aria-label="Find a function by name or file" title="Matches the function name or its file. Spaces and angle brackets are ignored, and several words must all match: esconfig<1,0> new" autocomplete="off" spellcheck="false">
     </div>
     <div id="fnlist" class="fnlist"></div>
   </aside>

@@ -96,15 +96,20 @@ pub fn attribute(ev: &Evidence, id: usize, name: &str, path: &Path, text: &str) 
     let cov = coverage::parse(text).map_err(|e| format!("{e}"))?;
 
     let file_of: BTreeMap<&str, usize> = ev.files.iter().enumerate().map(|(i, f)| (f.path.as_str(), i)).collect();
-    // Key functions by (file_path, demangled_name, line_start) so same-named
-    // static twins in different directories (`alpha/dup.c:tally` vs
-    // `beta/dup.c:tally`, #249) stay distinct. Keep a unique-name fallback for
-    // functions whose per-test record lacks a body region.
-    let mut fn_by_place: BTreeMap<(&str, &str, u32), usize> = BTreeMap::new();
+    // Key functions by (file_path, demangled_name, line_start, col_start) so
+    // same-named static twins in different directories (`alpha/dup.c:tally`
+    // vs `beta/dup.c:tally`, #249) stay distinct, and so do two declarations
+    // on one line whose names demangle alike (`step<int>(int)` from
+    // `step(T)` and from `step(int)`), which the aggregate keeps apart by
+    // their columns (#22). A key two functions still share is ambiguous and
+    // matches neither: an export that cannot be told which one ran is not
+    // attributed. Keep a unique-name fallback for functions whose per-test
+    // record lacks a body region.
+    let mut fn_by_place: BTreeMap<(&str, &str, u32, Option<u32>), Option<usize>> = BTreeMap::new();
     let mut fn_by_name: BTreeMap<&str, Option<usize>> = BTreeMap::new();
     for (i, f) in ev.functions.iter().enumerate() {
         let fpath = ev.files.get(f.file_id).map(|fl| fl.path.as_str()).unwrap_or("");
-        fn_by_place.insert((fpath, f.name.as_str(), f.line_start), i);
+        fn_by_place.entry((fpath, f.name.as_str(), f.line_start, f.col_start)).and_modify(|slot| *slot = None).or_insert(Some(i));
         fn_by_name.entry(f.name.as_str()).and_modify(|slot| *slot = None).or_insert(Some(i));
     }
 
@@ -167,7 +172,16 @@ pub fn attribute(ev: &Evidence, id: usize, name: &str, path: &Path, text: &str) 
             .regions
             .iter()
             .find(|r| r.kind == coverage::KIND_CODE)
-            .and_then(|body| cfn.filenames.get(body.file_id).and_then(|p| fn_by_place.get(&(p.as_str(), dem.as_str(), body.line_start)).copied()))
+            .and_then(|body| {
+                let p = cfn.filenames.get(body.file_id)?;
+                // evidence made with columns is matched by them; evidence
+                // without (gcov's) by the line, as before
+                fn_by_place
+                    .get(&(p.as_str(), dem.as_str(), body.line_start, (body.col_start > 0).then_some(body.col_start)))
+                    .or_else(|| fn_by_place.get(&(p.as_str(), dem.as_str(), body.line_start, None)))
+                    .copied()
+                    .flatten()
+            })
             .or_else(|| fn_by_name.get(dem.as_str()).and_then(|o| *o));
         match found {
             Some(i) => {

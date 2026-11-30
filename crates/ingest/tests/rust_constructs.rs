@@ -105,6 +105,10 @@ fn each_monomorphised_copy_is_projected_from_its_own_record() {
 
     // Two functions, one source range, two symbols -- not merged into one.
     assert_eq!((i32_.line_start, i32_.line_end), (u64_.line_start, u64_.line_end));
+    // One declaration: the same columns as well, which is how the viewer
+    // tells copies from two declarations on one line (#22).
+    assert!(i32_.col_start.is_some_and(|c| c > 0) && i32_.col_end.is_some_and(|c| c > 0), "columns are recorded");
+    assert_eq!((i32_.col_start, i32_.col_end), (u64_.col_start, u64_.col_end));
     assert_eq!((i32_.instantiations, u64_.instantiations), (1, 1));
     assert_ne!(i32_.symbol_id, u64_.symbol_id);
     assert!(i32_.object.is_some() && u64_.object.is_some(), "both copies are analysed as object code");
