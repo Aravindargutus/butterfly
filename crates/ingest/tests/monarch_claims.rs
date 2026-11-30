@@ -155,3 +155,37 @@ fn m08_an_unverified_claim_is_not_judged_by_coverage_either() {
     let r = compare(&e, &claiming(&["tests/t.rs::lim::clamp"]));
     assert!(r.disagreements.iter().any(|d| d.kind == "test-does-not-reach"), "{r:?}");
 }
+
+/// The reviewer's #20 probe: a Monarch identity with `::` of its own, whose
+/// coverage reached none of the requirement's code. Bare or file-qualified,
+/// the claim names the same test run and the same verdict: it does not
+/// reach.
+#[test]
+fn m09_a_namespaced_identity_is_judged_by_its_own_coverage() {
+    let run: &[(&str, &[&str], TestStatus)] = &[("suite::t_clamp", &["LLR-0"], TestStatus::Pass)];
+    let mut e = evidence(run, true);
+    e.tests = vec![butterfly_model::TestRun { id: 0, name: "suite::t_clamp".into(), path: "t.json".into(), functions: vec![], lines: Default::default() }];
+    for claim in ["suite::t_clamp", "tests/t.rs::suite::t_clamp"] {
+        let r = compare(&e, &claiming(&[claim]));
+        assert!(r.agreed.is_empty(), "{claim}: {r:?}");
+        assert_eq!(kinds(&r), ["test-does-not-reach"], "{claim}: {r:?}");
+    }
+}
+
+/// The reviewer's second #20 probe: `t_clamp` ran, and `suite::t_clamp` is
+/// a registered test Monarch did not execute. A claim of the skipped one
+/// names it, is not split into the one that ran, and is not in the run.
+#[test]
+fn m10_a_test_monarch_did_not_execute_is_never_credited_as_another() {
+    let mut e = evidence(&[("t_clamp", &["LLR-0"], TestStatus::Pass)], true);
+    let tr = e.test_results.as_mut().unwrap();
+    tr.not_executed = vec!["suite::t_clamp".into()];
+    let mut lines = std::collections::BTreeMap::new();
+    lines.insert(0usize, vec![(1u32, 3u32)]);
+    e.functions[0].tests = vec![0];
+    e.tests = vec![butterfly_model::TestRun { id: 0, name: "t_clamp".into(), path: "t.json".into(), functions: vec![0], lines }];
+    let r = compare(&e, &claiming(&["t_clamp", "suite::t_clamp"]));
+    assert!(r.agreed.is_empty(), "{r:?}");
+    assert!(kinds(&r).contains(&"test-not-in-run"), "{r:?}");
+    assert!(r.disagreements.iter().any(|d| d.claimed == "suite::t_clamp" && d.kind == "test-not-in-run"), "{r:?}");
+}

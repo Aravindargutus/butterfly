@@ -66,6 +66,86 @@ pub struct TestResult {
     /// by Monarch; the status is unchanged by it.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "disposition_or_legacy")]
     pub disposition: Option<Disposition>,
+    /// The test's coverage profile as Monarch recorded it, with
+    /// `--coverage-profiles` (Monarch TOR §28).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_profile: Option<CoverageProfile>,
+    /// What Butterfly made of that profile, with `--monarch-profiles` (#20).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<TestCoverage>,
+}
+
+/// A test's coverage profile as Monarch recorded it (Monarch TOR-MON-294 to
+/// 298, 303). Monarch measures nothing: this names the file the test's own
+/// process wrote and says whether it can be trusted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverageProfile {
+    /// Relative to the coverage directory: `<sha256 of id>/<pid>.profraw`.
+    pub file: String,
+    /// `collected`, `absent` or `unreadable`.
+    pub state: String,
+    /// The test's process ended by exiting, not by a signal.
+    pub exited: bool,
+    /// Entries in the test's directory other than its own profile.
+    pub other_files: u64,
+    /// Monarch established that the test's process attempted no `fork`.
+    pub fork_free: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The provenance roles whose digest Monarch's executable is compared with:
+/// the analysed objects, and the instrumented binary a coverage run's
+/// coverage is exported from (#17, #20).
+pub const BINDS_EXECUTABLE: [&str; 2] = ["object", "coverage-binary"];
+
+/// Whether a profile's `file` is exactly `<sha256 of id>/<decimal
+/// pid>.profraw`: the test's own directory, as Monarch names it (Monarch
+/// TOR-MON-292, 294). Applied at ingest and again on load (#20, #20
+/// review).
+pub fn names_its_test(file: &str, id: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let Some((dir, name)) = file.split_once('/') else { return false };
+    let Some(pid) = name.strip_suffix(".profraw") else { return false };
+    let own: String = Sha256::digest(id.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    dir == own && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Why a test's profile is not attributed to it (#20).
+pub const PROFILE_REASONS: [&str; 7] = ["absent", "unreadable", "not-exited", "fork-free-not-established", "digest-mismatch", "missing-file", "wrong-path"];
+
+/// What Butterfly made of a test's profile (#20).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestCoverage {
+    /// Merged into the run's aggregate: collected, exited, and the file the
+    /// record names.
+    pub in_aggregate: bool,
+    /// Attributed to the test: in the aggregate, and fork-free.
+    pub eligible: bool,
+    /// One of [`PROFILE_REASONS`] when not eligible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The index of the test run its export was attributed as, when it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_run: Option<usize>,
+}
+
+/// The run's coverage directory and how many profiles had each state, as
+/// Monarch recorded them in the header and the summary (Monarch TOR-MON-300,
+/// 301).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverageProfiles {
+    pub directory: String,
+    pub collected: u64,
+    pub absent: u64,
+    pub unreadable: u64,
 }
 
 /// Evidence written before #17 kept a disposition's explanation alone, as a
@@ -327,6 +407,10 @@ pub struct TestResults {
     /// before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<Binding>,
+    /// With `--coverage-profiles`: where the run's profiles were written and
+    /// the summary's counts (Monarch TOR §28).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_profiles: Option<CoverageProfiles>,
 }
 
 /// A commit identifier as Monarch records one: 7 to 64 lowercase hex digits.
@@ -473,6 +557,7 @@ impl TestResults {
         if self.complete != self.not_executed.is_empty() {
             return Err(format!("complete: {}, but {} registered test(s) were not executed", self.complete, self.not_executed.len()));
         }
+        self.check_profiles()?;
         // Last, so a file inconsistent in itself is reported as such first.
         if self.mode == "formal" {
             self.check_formal()?;
@@ -506,6 +591,60 @@ impl TestResults {
         }
         if let Some(t) = self.tests.iter().find(|t| t.test_cases.is_empty()) {
             return fail(&format!("has a test case for every test, but {} cites none", t.id));
+        }
+        Ok(())
+    }
+
+    /// The run's profile records agree with each other, in both directions
+    /// (Monarch TOR §2.2): with the header's `coverage_profiles` every test
+    /// carries its profile and the summary's counts are the tests' states;
+    /// without it, no test carries one (#20).
+    fn check_profiles(&self) -> Result<(), String> {
+        let Some(run) = &self.coverage_profiles else {
+            if let Some(t) = self.tests.iter().find(|t| t.coverage_profile.is_some() || t.coverage.is_some()) {
+                return Err(format!("tests: {} carries a coverage profile, but the run recorded no coverage_profiles", t.id));
+            }
+            return Ok(());
+        };
+        let mut counts = [0u64; 3];
+        for t in &self.tests {
+            let Some(p) = &t.coverage_profile else {
+                return Err(format!("tests: {} carries no coverage profile, but the run recorded coverage_profiles", t.id));
+            };
+            let slot = ["collected", "absent", "unreadable"]
+                .iter()
+                .position(|s| *s == p.state)
+                .ok_or_else(|| format!("tests: {}'s profile state {:?} is not collected, absent or unreadable", t.id, p.state))?;
+            counts[slot] += 1;
+            let collected = p.state == "collected";
+            if collected != (p.bytes.is_some() && p.sha256.as_deref().is_some_and(is_sha256)) {
+                return Err(format!("tests: {}'s profile has bytes and a sha256 exactly when it is collected", t.id));
+            }
+            if (p.state == "unreadable") != p.reason.as_deref().is_some_and(|r| !r.trim().is_empty()) {
+                return Err(format!("tests: {}'s profile has a reason exactly when it is unreadable", t.id));
+            }
+            if let Some(c) = &t.coverage {
+                if c.eligible && !(c.in_aggregate && p.fork_free) {
+                    return Err(format!("tests: {} is eligible, but its profile is not in the aggregate or not fork-free", t.id));
+                }
+                if c.in_aggregate && !(collected && p.exited) {
+                    return Err(format!("tests: {} is in the aggregate, but its profile is not collected or did not exit", t.id));
+                }
+                match (&c.reason, c.eligible) {
+                    (None, true) => {}
+                    (Some(r), false) if PROFILE_REASONS.contains(&r.as_str()) => {}
+                    _ => return Err(format!("tests: {} has a coverage reason exactly when it is not eligible, one of {PROFILE_REASONS:?}", t.id)),
+                }
+                if c.test_run.is_some() && !c.eligible {
+                    return Err(format!("tests: {} is attributed, but not eligible", t.id));
+                }
+            }
+        }
+        if counts != [run.collected, run.absent, run.unreadable] {
+            return Err(format!(
+                "coverageProfiles: the summary counts {}/{}/{} collected/absent/unreadable, but the tests' profiles are {}/{}/{}",
+                run.collected, run.absent, run.unreadable, counts[0], counts[1], counts[2]
+            ));
         }
         Ok(())
     }
@@ -552,6 +691,7 @@ mod tests {
             not_executed: vec![],
             unexplained: 0,
             binding: None,
+            coverage_profiles: None,
         }
     }
 
