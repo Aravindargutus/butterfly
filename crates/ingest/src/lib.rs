@@ -472,12 +472,23 @@ fn base_name(p: &str) -> &str {
 }
 
 /// `.su` records by function name: each record's (file, bytes, dynamic).
-type SuByName = HashMap<String, Vec<(String, u64, bool)>>;
+/// `.su` records by function name: (file, bytes, dynamic, the index of the
+/// `.su` input that supplied it). The input is kept because it stands for
+/// the unit that emitted the record (#14).
+type SuByName = HashMap<String, Vec<(String, u64, bool, usize)>>;
 
+#[cfg(test)]
 fn su_by_name(records: Vec<stack::SuRecord>) -> SuByName {
+    su_by_name_from(vec![records])
+}
+
+/// As [`su_by_name`], one list of records per `.su` input, in input order.
+fn su_by_name_from(inputs: Vec<Vec<stack::SuRecord>>) -> SuByName {
     let mut out = SuByName::new();
-    for r in records {
-        out.entry(r.name).or_default().push((r.file, r.bytes, r.dynamic));
+    for (origin, records) in inputs.into_iter().enumerate() {
+        for r in records {
+            out.entry(r.name).or_default().push((r.file, r.bytes, r.dynamic, origin));
+        }
     }
     out
 }
@@ -487,7 +498,7 @@ fn su_by_name(records: Vec<stack::SuRecord>) -> SuByName {
 /// guard, so a guess cannot hide a missing record.
 fn su_unplaced(su: &SuByName, dem: &str, cov_name: &str) -> Option<(u64, bool)> {
     let keys: &[&str] = if dem == cov_name { &[dem] } else { &[dem, cov_name] };
-    keys.iter().filter_map(|k| su.get(*k)).flatten().map(|(_, b, d)| (*b, *d)).reduce(worst)
+    keys.iter().filter_map(|k| su.get(*k)).flatten().map(|(_, b, d, _)| (*b, *d)).reduce(worst)
 }
 
 fn worst((b1, d1): (u64, bool), (b2, d2): (u64, bool)) -> (u64, bool) {
@@ -505,6 +516,8 @@ struct SuSlot<'a> {
     dem: &'a str,
     cov_name: &'a str,
     tu: &'a str,
+    /// The unit the DWARF says emitted this copy; `None` when it does not say.
+    emit: Option<&'a str>,
 }
 
 /// The `-fstack-usage` frame at each analysed address whose records are all
@@ -517,48 +530,107 @@ struct SuSlot<'a> {
 ///   exactly one of the files that define a function of its name. A bare
 ///   `dup.c` matches both `src/alpha/dup.c` and `src/beta/dup.c`, and an
 ///   ambiguous record satisfies neither, as `resolve_fn` never guesses a unit.
-/// - Every emitting unit writes one record per copy it emits, so a function
-///   needs at least as many assigned records as it has distinct addresses. A
+/// - Every emitting unit writes one record per copy it emits into its own
+///   `.su` file, so each copy needs a record from the `.su` input of the unit
+///   that emitted it, and a unit emitting several copies needs as many. A
 ///   header's `static inline` compiled into geom.c and main.c is two copies
-///   naming one header: with main.c's `.su` gone -- even a `.su` holding only
-///   header functions -- geom.c's record no longer covers both.
+///   naming one header: with main.c's record gone, geom.c's record does not
+///   cover main.c's copy, also when geom.c's `.su` holds it twice
+///   (#14). An input's unit is the one emitting unit that emits a copy of
+///   every analysed function the input describes (a unity build's input
+///   names several source files and has one unit); an input no single unit
+///   accounts for belongs to none, and none of its records is credited.
 ///
-/// The count cannot tell which copy's record is the missing one, so every
-/// copy of a short function is refused. Several records for one copy (a
-/// C++ inline the linker folded) keep the worst case. A C++ ctor/dtor alias
+/// A copy without its unit's record has no stated frame, which the
+/// missing-.su guard reports. Several records for one copy (a C++ inline the
+/// linker folded) keep the worst case. A C++ ctor/dtor alias
 /// with no record of its own shares its address with the variant that has
 /// one, so the address carries the frame for both (#266 review).
+/// A function's `.su` frames by the unit whose input supplied them.
+type RecordsByUnit<'a> = HashMap<&'a str, Vec<(u64, bool)>>;
+
 fn place_su(su: &SuByName, slots: &[SuSlot]) -> HashMap<u64, (u64, bool)> {
-    // (record name, defining file) -> the distinct addresses that need it
-    let mut needs: BTreeMap<(&str, &str), BTreeSet<u64>> = BTreeMap::new();
+    // (record name, defining file) -> the distinct addresses that need it,
+    // each with the unit that emitted it
+    let mut needs: BTreeMap<(&str, &str), BTreeMap<u64, Option<&str>>> = BTreeMap::new();
+    // the analysed copies by the record name they are matched under, so each
+    // row looks only at its own name's copies (#14)
+    let mut slots_of: HashMap<&str, Vec<&SuSlot>> = HashMap::new();
     for s in slots {
         let key = if su.contains_key(s.dem) { s.dem } else { s.cov_name };
         if su.contains_key(key) {
-            needs.entry((key, s.tu)).or_default().insert(s.addr);
+            needs.entry((key, s.tu)).or_default().entry(s.addr).or_insert(s.emit);
+            slots_of.entry(key).or_default().push(s);
         }
     }
+    // The unit each `.su` input belongs to: the one emitting unit that emits
+    // a copy of every analysed function its records describe. A unity build
+    // (one .c that includes others) names several source files in one input
+    // and still has one unit; an input describing functions no single unit
+    // emits -- two units' records merged, or only header functions several
+    // units emit -- belongs to none.
+    let mut candidates: BTreeMap<usize, Option<BTreeSet<&str>>> = BTreeMap::new();
+    for (name, rows) in su {
+        for (file, _, _, origin) in rows {
+            let emitters: BTreeSet<&str> = slots_of.get(name.as_str()).into_iter().flatten().filter(|s| file.is_empty() || same_tu(file, s.tu)).filter_map(|s| s.emit).collect();
+            if emitters.is_empty() {
+                // describes no analysed copy (inlined away, or not in the
+                // image): it says nothing about whose input this is
+                continue;
+            }
+            let c = candidates.entry(*origin).or_insert(None);
+            *c = Some(match c.take() {
+                None => emitters,
+                Some(prev) => prev.intersection(&emitters).copied().collect(),
+            });
+        }
+    }
+    let unit_of: HashMap<usize, &str> = candidates
+        .iter()
+        .filter_map(|(origin, units)| {
+            let mut it = units.as_ref()?.iter();
+            match (it.next(), it.next()) {
+                (Some(u), None) => Some((*origin, *u)),
+                _ => None,
+            }
+        })
+        .collect();
     let mut files_of: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (name, tu) in needs.keys() {
         files_of.entry(name).or_default().push(tu);
     }
-    let mut assigned: HashMap<(&str, &str), Vec<(u64, bool)>> = HashMap::new();
+    // (record name, defining file) -> (emitting unit -> its records). A
+    // record of an input that belongs to no unit is credited to no copy.
+    let mut assigned: HashMap<(&str, &str), RecordsByUnit> = HashMap::new();
     for (name, tus) in &files_of {
-        for (file, b, d) in &su[*name] {
+        for (file, b, d, origin) in &su[*name] {
+            let Some(unit) = unit_of.get(origin).copied() else { continue };
             let mut hits = tus.iter().filter(|t| file.is_empty() || same_tu(file, t));
             if let (Some(tu), None) = (hits.next(), hits.next()) {
-                assigned.entry((name, tu)).or_default().push((*b, *d));
+                assigned.entry((name, tu)).or_default().entry(unit).or_default().push((*b, *d));
             }
         }
     }
     let mut out = HashMap::new();
     for (key, addrs) in &needs {
-        let Some(recs) = assigned.get(key).filter(|r| r.len() >= addrs.len()) else { continue };
-        let frame = recs.iter().copied().reduce(worst).expect("at least one address, so one record");
-        // Two differently-named functions folded onto one address (ICF) are
-        // one body: keep the worst of their frames rather than whichever
-        // name came last.
-        for a in addrs {
-            out.entry(*a).and_modify(|cur| *cur = worst(*cur, frame)).or_insert(frame);
+        let Some(by_unit) = assigned.get(key) else { continue };
+        let mut copies: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+        for (a, emit) in addrs {
+            // a copy whose emitting unit the DWARF does not name cannot be
+            // matched to its unit's record, so it has no stated frame
+            if let Some(u) = emit {
+                copies.entry(u).or_default().push(*a);
+            }
+        }
+        for (unit, unit_addrs) in &copies {
+            let Some(recs) = by_unit.get(unit).filter(|r| r.len() >= unit_addrs.len()) else { continue };
+            let frame = recs.iter().copied().reduce(worst).expect("at least one address, so one record");
+            // Two differently-named functions folded onto one address (ICF)
+            // are one body: keep the worst of their frames rather than
+            // whichever name came last.
+            for a in unit_addrs {
+                out.entry(*a).and_modify(|cur| *cur = worst(*cur, frame)).or_insert(frame);
+            }
         }
     }
     out
@@ -1276,13 +1348,13 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     let mut image: Option<Image> = None;
     let mut measured: Option<Measured> = None;
     let mut measured_counts: Option<HashMap<u64, u64>> = None;
-    let mut su_entries: Vec<stack::SuRecord> = Vec::new();
+    let mut su_entries: Vec<Vec<stack::SuRecord>> = Vec::new();
     for su in &opts.stack_usage {
         let t = read_input(su, limits::Kind::Auxiliary, &lim, by_name(su, "--stack-usage"))?;
         inputs.push(artifact("stack-usage", su, t.as_bytes()));
-        su_entries.extend(stack::parse_su_records(&t));
+        su_entries.push(stack::parse_su_records(&t));
     }
-    let su_map = su_by_name(su_entries);
+    let su_map = su_by_name_from(su_entries);
     if declared.as_ref().is_some_and(|d| !d.stack_usage) && !opts.stack_usage.is_empty() {
         caveats.push(format!(
             "{} .su file(s) were read, but build-info.txt records the analysis build's flags without -fstack-usage: the provenance does not describe the build that produced this stack evidence. Record the flags the build really used.",
@@ -1994,7 +2066,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
                         Some(fid) => files[functions[fid].file_id].path.as_str(),
                         None => bin.tu_of(sym.address)?,
                     };
-                    Some(SuSlot { addr: sym.address, dem, cov_name, tu })
+                    Some(SuSlot { addr: sym.address, dem, cov_name, tu, emit: bin.tu_of(sym.address) })
                 })
                 .collect();
             let su_by_addr = place_su(&su_map, &slots);
@@ -3929,8 +4001,14 @@ mod tests {
         none(vec![blk(0, &[10], Some(InstrFlag::Branch), &[(1, EdgeKind::Jump)], &counts), blk(1, &[99], None, &[], &counts)], &[], "unknown");
     }
 
+    /// A copy emitted by the unit that defines it.
     fn slot<'a>(addr: u64, name: &'a str, tu: &'a str) -> SuSlot<'a> {
-        SuSlot { addr, dem: name, cov_name: name, tu }
+        SuSlot { addr, dem: name, cov_name: name, tu, emit: Some(tu) }
+    }
+
+    /// One `.su` input per text, as each unit writes its own file.
+    fn inputs(texts: &[&str]) -> SuByName {
+        su_by_name_from(texts.iter().map(|t| stack::parse_su_records(t)).collect())
     }
 
     #[test]
@@ -3941,11 +4019,8 @@ mod tests {
         // record by name; the address carries the base variant's frame.
         let su = su_by_name(stack::parse_su_records("chan.cc:12:3:_ZN2fc7ChannelC2Ei\t48\tstatic\n"));
         let dem = "fc::Channel::Channel(int)";
-        let slots = [
-            SuSlot { addr: 0x9e8, dem, cov_name: "_ZN2fc7ChannelC2Ei", tu: "/w/chan.cc" },
-            SuSlot { addr: 0x9e8, dem, cov_name: "_ZN2fc7ChannelC1Ei", tu: "/w/chan.cc" },
-            SuSlot { addr: 0x2000, dem: "fc::Other::gone()", cov_name: "_ZN2fc5Other4goneEv", tu: "/w/chan.cc" },
-        ];
+        let at = |addr, dem, cov_name| SuSlot { addr, dem, cov_name, tu: "/w/chan.cc", emit: Some("/w/chan.cc") };
+        let slots = [at(0x9e8, dem, "_ZN2fc7ChannelC2Ei"), at(0x9e8, dem, "_ZN2fc7ChannelC1Ei"), at(0x2000, "fc::Other::gone()", "_ZN2fc5Other4goneEv")];
         let placed = place_su(&su, &slots);
         assert_eq!(placed.get(&0x9e8), Some(&(48, false)), "one address, one record: both variants have it");
         // a genuinely unrecorded function at its own address is still missing
@@ -3958,12 +4033,12 @@ mod tests {
     #[test]
     fn functions_folded_onto_one_address_keep_the_worst_frame() {
         let slots = [slot(0x70, "a", "/w/a.c"), slot(0x70, "b", "/w/b.c")];
-        for (text, want) in [
-            ("a.c:1:a\t16\tstatic\nb.c:1:b\t32\tdynamic\n", (32, true)),
-            ("a.c:1:a\t32\tdynamic\nb.c:1:b\t16\tstatic\n", (32, true)),
-            ("a.c:1:a\t48\tstatic\nb.c:1:b\t16\tdynamic\n", (48, true)),
+        for (a, b, want) in [
+            ("a.c:1:a\t16\tstatic\n", "b.c:1:b\t32\tdynamic\n", (32, true)),
+            ("a.c:1:a\t32\tdynamic\n", "b.c:1:b\t16\tstatic\n", (32, true)),
+            ("a.c:1:a\t48\tstatic\n", "b.c:1:b\t16\tdynamic\n", (48, true)),
         ] {
-            assert_eq!(place_su(&su_by_name(stack::parse_su_records(text)), &slots).get(&0x70), Some(&want), "{text:?}");
+            assert_eq!(place_su(&inputs(&[a, b]), &slots).get(&0x70), Some(&want), "{a:?} {b:?}");
         }
     }
 
@@ -3972,19 +4047,18 @@ mod tests {
     #[test]
     fn a_same_named_function_in_another_unit_does_not_supply_a_missing_su_record() {
         let slots = [slot(0x10, "scale", "/w/src/aux.c"), slot(0x20, "scale", "/w/src/scale.c")];
-        let both = su_by_name(stack::parse_su_records("src/aux.c:9:scale\t16\tstatic\nsrc/scale.c:7:scale\t24\tdynamic\n"));
-        let placed = place_su(&both, &slots);
+        let (aux, scale) = ("src/aux.c:9:scale\t16\tstatic\n", "src/scale.c:7:scale\t24\tdynamic\n");
+        let placed = place_su(&inputs(&[aux, scale]), &slots);
         assert_eq!((placed.get(&0x10), placed.get(&0x20)), (Some(&(16, false)), Some(&(24, true))), "each unit gets its own record");
 
-        let aux_only = su_by_name(stack::parse_su_records("src/aux.c:9:scale\t16\tstatic\n"));
-        let placed = place_su(&aux_only, &slots);
+        let placed = place_su(&inputs(&[aux]), &slots);
         assert_eq!(placed.get(&0x10), Some(&(16, false)));
         assert_eq!(placed.get(&0x20), None, "aux.c's record is not scale.c's");
 
         // a symbol tied to no function keeps the name-only worst case
-        assert_eq!(su_unplaced(&both, "scale", "scale"), Some((24, true)));
+        assert_eq!(su_unplaced(&inputs(&[aux, scale]), "scale", "scale"), Some((24, true)));
         // a record with no file still serves the one function of its name
-        let unplaced = su_by_name(stack::parse_su_records("scale\t8\tstatic\n"));
+        let unplaced = inputs(&["scale\t8\tstatic\n"]);
         assert_eq!(place_su(&unplaced, &slots[1..]).get(&0x20), Some(&(8, false)));
         assert_eq!(place_su(&unplaced, &slots).get(&0x20), None, "but not one of two");
     }
@@ -3995,35 +4069,65 @@ mod tests {
     #[test]
     fn an_ambiguous_su_record_satisfies_neither_unit() {
         let slots = [slot(0x30, "tally", "/w/src/alpha/dup.c"), slot(0x40, "tally", "/w/src/beta/dup.c")];
-        let bare = su_by_name(stack::parse_su_records("dup.c:8:1:tally\t16\tstatic\n"));
-        assert!(place_su(&bare, &slots).is_empty(), "one bare record cannot cover either unit");
-        let bare_both = su_by_name(stack::parse_su_records("dup.c:8:1:tally\t16\tstatic\ndup.c:6:1:tally\t16\tstatic\n"));
-        assert!(place_su(&bare_both, &slots).is_empty(), "nor two that cannot be told apart");
+        let bare = "dup.c:8:1:tally\t16\tstatic\n";
+        assert!(place_su(&inputs(&[bare]), &slots).is_empty(), "one bare record cannot cover either unit");
+        assert!(place_su(&inputs(&[bare, "dup.c:6:1:tally\t16\tstatic\n"]), &slots).is_empty(), "nor two that cannot be told apart");
         // a qualified record still picks out its own unit
-        let alpha = su_by_name(stack::parse_su_records("src/alpha/dup.c:8:tally\t16\tstatic\n"));
-        let placed = place_su(&alpha, &slots);
+        let placed = place_su(&inputs(&["src/alpha/dup.c:8:tally\t16\tstatic\n"]), &slots);
         assert_eq!((placed.get(&0x30), placed.get(&0x40)), (Some(&(16, false)), None));
         // and with one function of the name, a bare record is unambiguous
-        assert_eq!(place_su(&bare, &slots[..1]).get(&0x30), Some(&(16, false)));
-        // a copy tied to no coverage function stands for its DWARF unit, so
-        // the bare record is ambiguous against it too
-        let with_unplaced = [slot(0x30, "tally", "/w/src/alpha/dup.c"), slot(0x40, "tally", "src/beta/dup.c")];
-        assert!(place_su(&bare_both, &with_unplaced).is_empty());
+        assert_eq!(place_su(&inputs(&[bare]), &slots[..1]).get(&0x30), Some(&(16, false)));
     }
 
     /// #11 review: a header's static inline is one defining file for every
-    /// unit that emits a copy. Each copy needs its own unit's record, so a
-    /// unit whose .su holds only header functions is still missed.
+    /// unit that emits a copy. Each copy needs its own unit's record.
     #[test]
     fn each_copy_of_a_header_function_needs_its_own_record() {
-        let slots = [slot(0x50, "geom_clamp", "/w/inc/geom.h"), slot(0x60, "geom_clamp", "/w/inc/geom.h")];
-        let two = su_by_name(stack::parse_su_records("inc/geom.h:15:geom_clamp\t16\tstatic\ninc/geom.h:15:geom_clamp\t32\tstatic\n"));
-        let placed = place_su(&two, &slots);
-        assert_eq!((placed.get(&0x50), placed.get(&0x60)), (Some(&(32, false)), Some(&(32, false))), "both present: the worst of them");
-        let one = su_by_name(stack::parse_su_records("inc/geom.h:15:geom_clamp\t16\tstatic\n"));
-        assert!(place_su(&one, &slots).is_empty(), "two copies, one record: a unit's record is missing");
-        // a C++ inline the linker folded to one copy keeps every unit's record
-        assert_eq!(place_su(&two, &slots[..1]).get(&0x50), Some(&(32, false)));
+        let copy = |addr, unit| SuSlot { addr, dem: "geom_clamp", cov_name: "geom_clamp", tu: "/w/inc/geom.h", emit: Some(unit) };
+        let (geom_c, main_c) = ("/w/src/geom.c", "/w/src/main.c");
+        let slots = [copy(0x50, geom_c), copy(0x60, main_c), slot(0x80, "geom_area", geom_c), slot(0x90, "main", main_c)];
+        let geom = "src/geom.c:3:geom_area\t8\tstatic\ninc/geom.h:15:geom_clamp\t16\tstatic\n";
+        let main = "src/main.c:5:main\t64\tstatic\ninc/geom.h:15:geom_clamp\t32\tstatic\n";
+        let placed = place_su(&inputs(&[geom, main]), &slots);
+        assert_eq!((placed.get(&0x50), placed.get(&0x60)), (Some(&(16, false)), Some(&(32, false))), "each copy its own unit's record");
+        let main_without = "src/main.c:5:main\t64\tstatic\n";
+        let placed = place_su(&inputs(&[geom, main_without]), &slots);
+        assert_eq!((placed.get(&0x50), placed.get(&0x60)), (Some(&(16, false)), None), "main.c's record is missing");
+    }
+
+    /// #14: with main.c's record removed and geom.c's duplicated,
+    /// the count of records matched the count of copies. Records are
+    /// credited per emitting unit, so geom.c's two cannot cover main.c's.
+    #[test]
+    fn a_duplicated_record_in_one_unit_does_not_cover_another_units_copy() {
+        let copy = |addr, unit| SuSlot { addr, dem: "geom_clamp", cov_name: "geom_clamp", tu: "/w/inc/geom.h", emit: Some(unit) };
+        let (geom_c, main_c) = ("/w/src/geom.c", "/w/src/main.c");
+        let slots = [copy(0x50, geom_c), copy(0x60, main_c), slot(0x80, "geom_area", geom_c), slot(0x90, "main", main_c)];
+        let geom_twice = "src/geom.c:3:geom_area\t8\tstatic\ninc/geom.h:15:geom_clamp\t16\tstatic\ninc/geom.h:15:geom_clamp\t16\tstatic\n";
+        let main_without = "src/main.c:5:main\t64\tstatic\n";
+        let placed = place_su(&inputs(&[geom_twice, main_without]), &slots);
+        assert_eq!(placed.get(&0x50), Some(&(16, false)));
+        assert_eq!(placed.get(&0x60), None, "geom.c's duplicate is not main.c's record");
+        // an input whose paths name two emitting units belongs to neither
+        let merged = "src/geom.c:3:geom_area\t8\tstatic\nsrc/main.c:5:main\t64\tstatic\ninc/geom.h:15:geom_clamp\t16\tstatic\ninc/geom.h:15:geom_clamp\t32\tstatic\n";
+        assert!(place_su(&inputs(&[merged]), &slots).is_empty());
+        // a copy whose emitting unit the DWARF does not name has no stated frame
+        let unknown = [SuSlot { emit: None, ..copy(0x50, geom_c) }, slot(0x80, "geom_area", geom_c)];
+        assert_eq!(place_su(&inputs(&[geom_twice]), &unknown).get(&0x50), None);
+    }
+
+    /// A unity build: single.c includes util.c and main.c, so its one `.su`
+    /// names two source files while the DWARF says single.c emitted both.
+    /// The input is single.c's, because single.c emits every function it
+    /// describes.
+    #[test]
+    fn a_unity_builds_su_belongs_to_the_unit_that_includes_the_files() {
+        let single = "/w/src/single.c";
+        let at = |addr, name, tu| SuSlot { addr, dem: name, cov_name: name, tu, emit: Some(single) };
+        let slots = [at(0x10, "twice", "/w/src/util.c"), at(0x20, "main", "/w/src/main.c")];
+        let unity = "src/../src/util.c:2:twice\t0\tstatic\nsrc/../src/main.c:3:main\t16\tstatic\n";
+        let placed = place_su(&inputs(&[unity]), &slots);
+        assert_eq!((placed.get(&0x10), placed.get(&0x20)), (Some(&(0, false)), Some(&(16, false))));
     }
 
     #[test]
