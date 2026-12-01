@@ -139,8 +139,9 @@ fn test(v: &Value) -> Result<TestResult, String> {
 }
 
 fn execution(h: &Value) -> Result<Option<Execution>, String> {
-    let Some(e) = h.get("execution") else { return Ok(None) };
-    let host = e.get("host_executable");
+    // An explicit null is absent, as for the other optional fields.
+    let Some(e) = h.get("execution").filter(|v| !v.is_null()) else { return Ok(None) };
+    let host = e.get("host_executable").filter(|v| !v.is_null());
     Ok(Some(Execution {
         kind: text(e, "kind")?,
         runner: opt_text(e, "runner")?,
@@ -232,8 +233,15 @@ pub fn parse(bytes: &[u8], path: &str, sha256: &str) -> Result<TestResults, Stri
                 header = Some(v);
             }
             Phase::Tests => {
-                couplings.push(strings(&v, "coupling").map_err(|e| fail(n, e))?);
-                tests.push(test(&v).map_err(|e| fail(n, e))?);
+                let t = test(&v).map_err(|e| fail(n, e))?;
+                // Couplings are not kept on the results, so nothing later
+                // checks them: a blank one is refused here (#19 review).
+                let c = strings(&v, "coupling").map_err(|e| fail(n, e))?;
+                if c.iter().any(|s| s.trim().is_empty()) {
+                    return Err(fail(n, format!("tests: {} cites a blank coupling", t.id)));
+                }
+                couplings.push(c);
+                tests.push(t);
             }
             Phase::Trailer(t) => trailers.push((n, t, v)),
             Phase::Done => summary = Some((n, v)),
@@ -269,7 +277,11 @@ pub fn parse(bytes: &[u8], path: &str, sha256: &str) -> Result<TestResults, Stri
         if !seen.insert((*t, key.clone())) {
             return Err(fail(*n, format!("a second `{kind}` record for {key:?}")));
         }
-        let listed: BTreeSet<String> = strings(v, "tests").map_err(|e| fail(*n, e))?.into_iter().collect();
+        let raw: Vec<String> = strings(v, "tests").map_err(|e| fail(*n, e))?;
+        let listed: BTreeSet<String> = raw.iter().cloned().collect();
+        if listed.len() != raw.len() {
+            return Err(fail(*n, format!("the `{kind}` record for {key:?} lists a test more than once")));
+        }
         let (citing, expected) = cited.get(&(*t, key.as_str())).unwrap_or(&none);
         if listed.len() != citing.len() || !listed.iter().all(|id| citing.contains(id.as_str())) {
             return Err(fail(*n, format!("the `{kind}` record for {key:?} lists {listed:?}, but the tests citing it are {citing:?}")));
@@ -286,7 +298,8 @@ pub fn parse(bytes: &[u8], path: &str, sha256: &str) -> Result<TestResults, Stri
     let declared: BTreeSet<&str> = header.get("inputs").and_then(Value::as_array).into_iter().flatten().filter_map(|i| i.get("role")?.as_str()).collect();
     for ((t, key), (citing, _)) in &cited {
         let (kind, _, role, tor) = TRAILERS[*t];
-        // a blank identifier is refused by the results' own check, by name
+        // a blank identifier is refused by name: requirements and test
+        // cases by the results' own check, couplings as they are read
         if declared.contains(role) && !key.trim().is_empty() && !seen.contains(&(*t, key.to_string())) {
             let by = citing.first().expect("a cited identifier has a citing test");
             return Err(fail(sn, format!("no `{kind}` record for {key:?}, which {by} cites; a run given a {role} file lists every identifier in it ({tor})")));

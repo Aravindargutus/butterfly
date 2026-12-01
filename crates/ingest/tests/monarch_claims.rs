@@ -79,9 +79,10 @@ fn m02_each_disagreement() {
     let run: &[(&str, &[&str], TestStatus)] =
         &[("t::other", &["LLR-9"], TestStatus::Pass), ("t::failing", &["LLR-0"], TestStatus::Fail), ("t::extra", &["LLR-0"], TestStatus::Pass)];
     let r = compare(&evidence(run, true), &claiming(&["t::other", "t::failing", "t::skipped"]));
-    assert_eq!(kinds(&r), vec!["test-not-in-run", "test-does-not-cite", "test-did-not-pass", "cited-not-claimed"], "{r:?}");
-    assert!(r.disagreements[1].measured.contains("cites LLR-9"));
-    assert!(r.disagreements[2].measured.contains("verdict is fail"));
+    // in the order the document claims them, then the unclaimed
+    assert_eq!(kinds(&r), vec!["test-does-not-cite", "test-did-not-pass", "test-not-in-run", "cited-not-claimed"], "{r:?}");
+    assert!(r.disagreements[0].measured.contains("cites LLR-9"));
+    assert!(r.disagreements[1].measured.contains("verdict is fail"));
     assert!(r.disagreements[3].measured.contains("t::extra"));
     assert!(r.agreed.is_empty());
 }
@@ -188,4 +189,30 @@ fn m10_a_test_monarch_did_not_execute_is_never_credited_as_another() {
     assert!(r.agreed.is_empty(), "{r:?}");
     assert!(kinds(&r).contains(&"test-not-in-run"), "{r:?}");
     assert!(r.disagreements.iter().any(|d| d.claimed == "suite::t_clamp" && d.kind == "test-not-in-run"), "{r:?}");
+}
+
+/// A claimed test that Monarch registered but did not run is not agreement,
+/// also when per-test coverage has a run of the same short name that reaches
+/// the requirement's code: the claim names Monarch's test, and Monarch says
+/// it did not run (review of #19).
+#[test]
+fn m11_a_test_monarch_did_not_run_is_reported_whatever_coverage_shares_its_name() {
+    let mut e = evidence(&[("t::ran", &["LLR-0"], TestStatus::Pass)], true);
+    let lines: std::collections::BTreeMap<usize, Vec<(u32, u32)>> = [(0usize, vec![(1u32, 3u32)])].into_iter().collect();
+    e.tests = vec![butterfly_model::TestRun { id: 0, name: "skipped".into(), path: "skipped.json".into(), functions: vec![0], lines }];
+    let r = compare(&e, &claiming(&["t::skipped"]));
+    assert!(kinds(&r).contains(&"test-not-in-run"), "{r:?}");
+    assert!(r.agreed.is_empty(), "not agreed: {r:?}");
+}
+
+/// A disposition recorded before reviewers and dates were kept says so,
+/// rather than "explained by , :" (review of #19).
+#[test]
+fn m12_a_legacy_disposition_reads_as_one() {
+    let mut e = evidence(&[("t::failing", &["LLR-0"], TestStatus::Fail)], true);
+    e.test_results.as_mut().unwrap().tests[0].disposition =
+        Some(butterfly_model::monarch::Disposition { explanation: "known defect PR-12".into(), reviewer: String::new(), date: String::new(), problem_report: None, legacy: true });
+    let r = compare(&e, &claiming(&["t::failing"]));
+    let d = r.disagreements.iter().find(|d| d.kind == "test-did-not-pass").expect("{r:?}");
+    assert!(d.measured.contains("(explained, reviewer and date not kept: known defect PR-12)"), "{}", d.measured);
 }

@@ -321,7 +321,9 @@ pub fn render_with_warnings(ev: &Evidence, res: &Resolutions, reqs: Option<&butt
         None => {}
         Some(tr) => {
             section(&mut o, "Requirements-based test results (Monarch)");
-            let short = |d: &str| esc(&d.chars().take(12).collect::<String>());
+            // A digest, or a `, `-joined list of them (every object analysed),
+            // each shortened on its own.
+            let short = |d: &str| esc(&d.split(", ").map(|x| x.chars().take(12).collect::<String>()).collect::<Vec<_>>().join(", "));
             let _ = write!(
                 o,
                 "<p>Verdicts below are Monarch's, recorded from <code>{}</code> <span class=muted>{}</span>. Butterfly does not judge tests; it shows which requirements they cite beside the coverage above.</p>",
@@ -956,7 +958,7 @@ pub fn render_with_warnings(ev: &Evidence, res: &Resolutions, reqs: Option<&butt
                         o,
                         "<p>{} retest obligation(s) discharged by Monarch results bound to this build (run <code>{}</code>): every test citing the requirement passed.</p><table><tr><th>function</th><th>requirement</th><th>passing tests</th></tr>",
                         im.discharged.len(),
-                        esc(im.discharged[0].monarch_sha256.get(..12).unwrap_or(&im.discharged[0].monarch_sha256))
+                        esc(&im.discharged[0].monarch_sha256.chars().take(12).collect::<String>())
                     );
                     for d in &im.discharged {
                         let name = ev.functions.get(d.function_id).map(|f| f.name.as_str()).unwrap_or("—");

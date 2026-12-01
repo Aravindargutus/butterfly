@@ -3213,6 +3213,11 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
                 b.revision
             );
         }
+        // BF-MONARCH-002: results that do not belong to this build are a
+        // provenance caveat, not only a field of the binding (#19 review).
+        if let Some(c) = b.caveat(&tr.path) {
+            ev.provenance.caveats.push(c);
+        }
         if let Some(tr) = ev.test_results.as_mut() {
             tr.binding = Some(b);
         }

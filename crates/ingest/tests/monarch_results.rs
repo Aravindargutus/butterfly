@@ -332,6 +332,8 @@ fn a12_not_executed_is_unique_and_disjoint() {
     refused(&r, "notExecuted: identity \"t::d\" appears more than once");
     r[last]["not_executed"] = json!(["t::d", "t::a"]);
     refused(&r, "notExecuted: \"t::a\" is also an executed test");
+    r[last]["not_executed"] = json!(["t::d", "  "]);
+    refused(&r, "notExecuted: contains a blank identity");
 }
 
 #[test]
@@ -392,6 +394,32 @@ fn a14_trailers_in_order_and_consistent() {
     let dup = r[i].clone();
     r.insert(i, dup);
     refused(&r, "a second `coverage` record for \"REQ-1\"");
+    // A test listed twice (#19 review): a list, not a set.
+    let mut r = run();
+    let listed = r[i]["tests"].as_array().unwrap()[0].clone();
+    r[i]["tests"].as_array_mut().unwrap().push(listed);
+    refused(&r, "lists a test more than once");
+}
+
+/// A blank coupling is refused as it is read: couplings are not kept on the
+/// results, so no later check would see it (#19 review).
+#[test]
+fn a15_a_blank_coupling_is_refused() {
+    let mut r = run();
+    let t = r.iter().position(|v| v["record"] == "test").unwrap();
+    r[t]["coupling"] = json!(["  "]);
+    refused(&r, "cites a blank coupling");
+}
+
+/// An explicit null is an absent optional field, here as elsewhere.
+#[test]
+fn n07_a_null_execution_is_absent() {
+    let mut r = run();
+    r[0]["execution"] = Value::Null;
+    assert!(parse(&lines(&r), "r.jsonl", DIGEST).unwrap().execution.is_none());
+    r[0]["execution"] = json!({"kind": "host", "host_executable": null});
+    let e = parse(&lines(&r), "r.jsonl", DIGEST).unwrap().execution.unwrap();
+    assert_eq!(e.host_executable_path, None);
 }
 
 #[test]

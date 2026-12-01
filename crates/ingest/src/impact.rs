@@ -90,6 +90,9 @@ pub fn evidence_digest(ev: &Evidence) -> String {
     fold(serde_json::to_vec(&ev.image).unwrap_or_default());
     fold(serde_json::to_vec(&ev.baseline).unwrap_or_default());
     fold(serde_json::to_vec(&ev.requirements_universe).unwrap_or_default());
+    // Monarch's results discharge retest obligations (#18): a re-ingest that
+    // changes them -- another run, or its binding -- changes the impact.
+    fold(serde_json::to_vec(&ev.test_results).unwrap_or_default());
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
