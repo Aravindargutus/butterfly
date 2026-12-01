@@ -568,6 +568,24 @@ fn i40_bound_passing_results_discharge_the_retest() {
     assert_eq!(imp.discharged[0].monarch_sha256, "d".repeat(64));
 }
 
+/// A saved impact depends on the Monarch results that discharged its
+/// retests, so changing them -- another run, or its binding -- makes it
+/// stale (review of #19).
+#[test]
+fn i45_a_saved_impact_is_stale_when_the_monarch_results_change() {
+    let mut e = ev(1, ONE_TICKETED, true);
+    e.test_results = Some(complete(common::monarch(&[("t::a", &["LLR-0"], TestStatus::Pass)], true)));
+    let r = res(&[]);
+    let imp = impact::compute(&e, &r).unwrap();
+    assert!(impact::staleness(&imp, &e, &r).is_none());
+    let mut unbound = e.clone();
+    unbound.test_results = Some(complete(common::monarch(&[("t::a", &["LLR-0"], TestStatus::Pass)], false)));
+    assert!(impact::staleness(&imp, &unbound, &r).is_some(), "an unbound run discharges nothing: the saved impact is stale");
+    let mut failing = e.clone();
+    failing.test_results = Some(complete(common::monarch(&[("t::a", &["LLR-0"], TestStatus::Fail)], true)));
+    assert!(impact::staleness(&imp, &failing, &r).is_some());
+}
+
 #[test]
 fn i41_a_failure_keeps_the_retest_open_even_explained() {
     let mut e = ev(1, ONE_TICKETED, true);
