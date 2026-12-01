@@ -541,9 +541,15 @@ struct SuSlot<'a> {
 ///   names several source files and has one unit); an input no single unit
 ///   accounts for belongs to none, and none of its records is credited.
 ///
+/// A C++ header `inline` or template the linker COMDAT-folded has one copy,
+/// credited to the unit whose copy survived, though every unit that used it
+/// records it: an input whose records name no common unit belongs to the one
+/// unit that emits every function the input defines in its own files, and
+/// the folded copy takes the record of the unit that emitted it.
+///
 /// A copy without its unit's record has no stated frame, which the
-/// missing-.su guard reports. Several records for one copy (a C++ inline the
-/// linker folded) keep the worst case. A C++ ctor/dtor alias
+/// missing-.su guard reports. Several records for one copy from its unit
+/// keep the worst case. A C++ ctor/dtor alias
 /// with no record of its own shares its address with the variant that has
 /// one, so the address carries the frame for both (#266 review).
 /// A function's `.su` frames by the unit whose input supplied them.
@@ -569,30 +575,52 @@ fn place_su(su: &SuByName, slots: &[SuSlot]) -> HashMap<u64, (u64, bool)> {
     // and still has one unit; an input describing functions no single unit
     // emits -- two units' records merged, or only header functions several
     // units emit -- belongs to none.
+    //
+    // A C++ header `inline` or template the linker COMDAT-folds has one
+    // analysed copy, credited to the unit whose copy survived, yet every
+    // unit that used it records it in its own `.su`. Such a record names no
+    // unit the input's other records name. So when the units do not
+    // intersect, the input belongs to the one unit that emits every
+    // function it defines in that unit's own files; records of functions
+    // defined elsewhere (headers) do not decide it. Two units' records
+    // merged into one input still name two units there, and belong to none.
     let mut candidates: BTreeMap<usize, Option<BTreeSet<&str>>> = BTreeMap::new();
+    let mut own_candidates: BTreeMap<usize, Option<BTreeSet<&str>>> = BTreeMap::new();
+    fn narrow<'a>(slot: &mut Option<BTreeSet<&'a str>>, units: BTreeSet<&'a str>) {
+        *slot = Some(match slot.take() {
+            None => units,
+            Some(prev) => prev.intersection(&units).copied().collect(),
+        });
+    }
     for (name, rows) in su {
         for (file, _, _, origin) in rows {
-            let emitters: BTreeSet<&str> = slots_of.get(name.as_str()).into_iter().flatten().filter(|s| file.is_empty() || same_tu(file, s.tu)).filter_map(|s| s.emit).collect();
+            let matched: Vec<&SuSlot> = slots_of.get(name.as_str()).into_iter().flatten().copied().filter(|s| file.is_empty() || same_tu(file, s.tu)).collect();
+            let emitters: BTreeSet<&str> = matched.iter().filter_map(|s| s.emit).collect();
             if emitters.is_empty() {
                 // describes no analysed copy (inlined away, or not in the
                 // image): it says nothing about whose input this is
                 continue;
             }
-            let c = candidates.entry(*origin).or_insert(None);
-            *c = Some(match c.take() {
-                None => emitters,
-                Some(prev) => prev.intersection(&emitters).copied().collect(),
-            });
+            narrow(candidates.entry(*origin).or_insert(None), emitters);
+            let own: BTreeSet<&str> = matched.iter().filter_map(|s| s.emit.filter(|u| same_tu(s.tu, u))).collect();
+            if !own.is_empty() {
+                narrow(own_candidates.entry(*origin).or_insert(None), own);
+            }
+        }
+    }
+    fn unique<'a>(units: Option<&BTreeSet<&'a str>>) -> Option<&'a str> {
+        let mut it = units?.iter();
+        match (it.next(), it.next()) {
+            (Some(u), None) => Some(*u),
+            _ => None,
         }
     }
     let unit_of: HashMap<usize, &str> = candidates
         .iter()
         .filter_map(|(origin, units)| {
-            let mut it = units.as_ref()?.iter();
-            match (it.next(), it.next()) {
-                (Some(u), None) => Some((*origin, *u)),
-                _ => None,
-            }
+            let none_common = units.as_ref().is_some_and(BTreeSet::is_empty);
+            let u = unique(units.as_ref()).or_else(|| none_common.then(|| unique(own_candidates.get(origin).and_then(Option::as_ref))).flatten())?;
+            Some((*origin, u))
         })
         .collect();
     let mut files_of: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -4114,6 +4142,30 @@ mod tests {
         // a copy whose emitting unit the DWARF does not name has no stated frame
         let unknown = [SuSlot { emit: None, ..copy(0x50, geom_c) }, slot(0x80, "geom_area", geom_c)];
         assert_eq!(place_su(&inputs(&[geom_twice]), &unknown).get(&0x50), None);
+    }
+
+    /// Two C++ units call one header `inline` function; each unit's `.su`
+    /// records it, but the linker folds the COMDAT copies into one, which
+    /// the DWARF credits to a.cpp. b.su still describes `helper`, whose only
+    /// copy is a.cpp's, so its units did not intersect and b.cpp's own
+    /// functions lost their frames. An input whose functions name no common
+    /// unit belongs to the one unit that emits every function it defines in
+    /// its own files: b.su is b.cpp's. Its `helper` record still credits no
+    /// copy of a.cpp's.
+    #[test]
+    fn a_comdat_folded_header_inline_does_not_unseat_another_units_su() {
+        let (a_cpp, b_cpp, h) = ("/w/a.cpp", "/w/b.cpp", "/w/h.hpp");
+        let at = |addr, name, tu, unit| SuSlot { addr, dem: name, cov_name: name, tu, emit: Some(unit) };
+        let slots = [at(0x10, "helper(int)", h, a_cpp), at(0x20, "foo()", a_cpp, a_cpp), at(0x30, "bar()", b_cpp, b_cpp)];
+        let a_su = "h.hpp:2:helper(int)\t16\tstatic\na.cpp:3:foo()\t32\tstatic\n";
+        let b_su = "h.hpp:2:helper(int)\t16\tstatic\nb.cpp:3:bar()\t48\tstatic\n";
+        let placed = place_su(&inputs(&[a_su, b_su]), &slots);
+        assert_eq!(placed.get(&0x30), Some(&(48, false)), "b.cpp's own function keeps its frame");
+        assert_eq!(placed.get(&0x10), Some(&(16, false)), "the folded copy has a.cpp's record");
+        assert_eq!(placed.get(&0x20), Some(&(32, false)));
+        // without a.su, b.su's helper record does not cover a.cpp's copy
+        let placed = place_su(&inputs(&[b_su]), &slots);
+        assert_eq!((placed.get(&0x10), placed.get(&0x30)), (None, Some(&(48, false))));
     }
 
     /// A unity build: single.c includes util.c and main.c, so its one `.su`
