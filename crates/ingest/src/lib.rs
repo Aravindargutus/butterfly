@@ -544,7 +544,7 @@ struct SuSlot<'a> {
 /// A C++ header `inline` or template the linker COMDAT-folded has one copy,
 /// credited to the unit whose copy survived, though every unit that used it
 /// records it: an input whose records name no common unit belongs to the one
-/// unit that emits every function the input defines in its own files, and
+/// unit that emits every function it describes outside headers, and
 /// the folded copy takes the record of the unit that emitted it.
 ///
 /// A copy without its unit's record has no stated frame, which the
@@ -581,9 +581,10 @@ fn place_su(su: &SuByName, slots: &[SuSlot]) -> HashMap<u64, (u64, bool)> {
     // unit that used it records it in its own `.su`. Such a record names no
     // unit the input's other records name. So when the units do not
     // intersect, the input belongs to the one unit that emits every
-    // function it defines in that unit's own files; records of functions
-    // defined elsewhere (headers) do not decide it. Two units' records
-    // merged into one input still name two units there, and belong to none.
+    // function it describes that is not defined in a header; header
+    // functions do not decide it. Two units' records merged into one input
+    // -- a unity build's among them -- still name two units there, and
+    // belong to none (#15 review).
     let mut candidates: BTreeMap<usize, Option<BTreeSet<&str>>> = BTreeMap::new();
     let mut own_candidates: BTreeMap<usize, Option<BTreeSet<&str>>> = BTreeMap::new();
     fn narrow<'a>(slot: &mut Option<BTreeSet<&'a str>>, units: BTreeSet<&'a str>) {
@@ -601,10 +602,12 @@ fn place_su(su: &SuByName, slots: &[SuSlot]) -> HashMap<u64, (u64, bool)> {
                 // image): it says nothing about whose input this is
                 continue;
             }
-            narrow(candidates.entry(*origin).or_insert(None), emitters);
-            let own: BTreeSet<&str> = matched.iter().filter_map(|s| s.emit.filter(|u| same_tu(s.tu, u))).collect();
-            if !own.is_empty() {
-                narrow(own_candidates.entry(*origin).or_insert(None), own);
+            narrow(candidates.entry(*origin).or_insert(None), emitters.clone());
+            // header functions do not decide it; every other function the
+            // input describes -- its unit's own, or a file a unity build
+            // includes -- must be emitted by one unit
+            if !matched.iter().all(|s| is_header(s.tu)) {
+                narrow(own_candidates.entry(*origin).or_insert(None), emitters);
             }
         }
     }
@@ -662,6 +665,17 @@ fn place_su(su: &SuByName, slots: &[SuSlot]) -> HashMap<u64, (u64, bool)> {
         }
     }
     out
+}
+
+/// Whether `path` names a header: the file a C++ `inline` or template the
+/// linker may fold into another unit's copy is defined in. A file a unity
+/// build includes (`util.c`, `a.cpp`) is not one.
+fn is_header(path: &str) -> bool {
+    let name = base_name(path);
+    match name.rsplit_once('.') {
+        None => true,
+        Some((_, ext)) => matches!(ext.to_ascii_lowercase().as_str(), "h" | "hh" | "hpp" | "hxx" | "h++" | "inl" | "ipp" | "tpp" | "tcc" | "inc"),
+    }
 }
 
 /// Do two paths name the same translation unit?
@@ -4166,6 +4180,33 @@ mod tests {
         // without a.su, b.su's helper record does not cover a.cpp's copy
         let placed = place_su(&inputs(&[b_su]), &slots);
         assert_eq!((placed.get(&0x10), placed.get(&0x30)), (None, Some(&(48, false))));
+    }
+
+    /// #15 review: a merged input of a unity unit's records and another
+    /// unit's names two units outside headers, and belongs to neither; its
+    /// header record never covers the other unit's copy.
+    #[test]
+    fn a_unity_units_records_merged_with_anothers_belong_to_neither() {
+        let (single, main2, hh) = ("/w/src/single.c", "/w/src/main2.c", "/w/inc/h.h");
+        let at = |addr, name, tu, unit| SuSlot { addr, dem: name, cov_name: name, tu, emit: Some(unit) };
+        let slots = [at(0x10, "util_fn", "/w/src/util.c", single), at(0x30, "h", hh, single), at(0x40, "h", hh, main2), at(0x50, "m", main2, main2)];
+        let single_su = "src/util.c:1:util_fn\t16\tstatic\ninc/h.h:1:h\t8\tstatic\n";
+        let merged = "src/util.c:1:util_fn\t16\tstatic\ninc/h.h:1:h\t8\tstatic\nsrc/main2.c:1:m\t32\tstatic\n";
+        assert!(place_su(&inputs(&[merged]), &slots).is_empty());
+        assert_eq!(place_su(&inputs(&[single_su, merged]), &slots).get(&0x40), None, "single.c's record is not main2.c's");
+    }
+
+    /// #15 review: a C++ unity unit (single.cpp includes a.cpp) whose header
+    /// inline was folded into other.cpp's copy keeps its own frames.
+    #[test]
+    fn a_unity_unit_with_a_folded_header_inline_keeps_its_frames() {
+        let (single, other, hh) = ("/w/single.cpp", "/w/other.cpp", "/w/h.hpp");
+        let at = |addr, name, tu, unit| SuSlot { addr, dem: name, cov_name: name, tu, emit: Some(unit) };
+        let slots = [at(0x10, "helper(int)", hh, other), at(0x20, "a_fn()", "/w/a.cpp", single), at(0x30, "o()", other, other)];
+        let single_su = "h.hpp:2:helper(int)\t16\tstatic\na.cpp:3:a_fn()\t32\tstatic\n";
+        let other_su = "h.hpp:2:helper(int)\t16\tstatic\nother.cpp:1:o()\t8\tstatic\n";
+        let placed = place_su(&inputs(&[single_su, other_su]), &slots);
+        assert_eq!((placed.get(&0x10), placed.get(&0x20), placed.get(&0x30)), (Some(&(16, false)), Some(&(32, false)), Some(&(8, false))));
     }
 
     /// A unity build: single.c includes util.c and main.c, so its one `.su`
