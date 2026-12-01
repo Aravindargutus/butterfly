@@ -284,20 +284,10 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
             }
             let name = split_claim(t).map(|(_, s)| s).unwrap_or(t.as_str());
             let Some(&id) = test_by_name.get(name) else {
-                if bound.is_some_and(|m| m.find(t).is_some()) {
-                    // Monarch ran it; its verdict is checked below.
+                if bound.is_some_and(|m| m.find(t).is_some() || m.find_not_executed(t).is_some()) {
+                    // Monarch ran it, or registered it and did not run it:
+                    // 3m below says which.
                     continue;
-                }
-                if let Some(m) = bound {
-                    if let Some(n) = m.find_not_executed(t) {
-                        out.disagreements.push(Disagreement {
-                            kind: "test-not-in-run".into(),
-                            requirement: req.id.clone(),
-                            claimed: t.clone(),
-                            measured: format!("`{n}` is registered with Monarch but was not executed in the run"),
-                        });
-                        continue;
-                    }
                 }
                 if unbound.is_some_and(|m| m.find(t).is_some() || m.find_not_executed(t).is_some() || m.unverified_file(t).is_some()) {
                     out.not_checked.push(NotChecked {
@@ -379,6 +369,19 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
             let mut claimed_ids: BTreeSet<&str> = BTreeSet::new();
             for t in &req.claim.tests {
                 let Some(mt) = m.find(t) else {
+                    // Registered with Monarch but not run: a disagreement,
+                    // whatever per-test coverage of the same short name
+                    // shows, since the claim names Monarch's test.
+                    if let Some(n) = m.find_not_executed(t) {
+                        out.disagreements.push(Disagreement {
+                            kind: "test-not-in-run".into(),
+                            requirement: req.id.clone(),
+                            claimed: t.clone(),
+                            measured: format!("`{n}` is registered with Monarch but was not executed in the run"),
+                        });
+                        claimed_ids.insert(n);
+                        continue;
+                    }
                     // A claim not matched for its file is not checked, also
                     // when per-test coverage has a test of that name (#18
                     // review), and is not an omission of the test it may
