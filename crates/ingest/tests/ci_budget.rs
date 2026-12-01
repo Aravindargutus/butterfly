@@ -94,6 +94,21 @@ fn a_hosted_ci_run_can_be_started_by_hand() {
     assert!(!triggers(&ci)["workflow_dispatch"].is_badvalue(), "ci.yml must allow `workflow_dispatch`, for a deliberate hosted run on a draft");
 }
 
+/// The browser-check screenshots are for debugging a failed check; they are
+/// not a check. A refused upload -- the account's artifact storage quota
+/// full -- must not fail a test job whose checks all passed, and a week's
+/// retention keeps these artifacts from filling the quota.
+#[test]
+fn a_refused_browser_check_upload_does_not_fail_the_test_job() {
+    let (_, ci) = workflows().into_iter().find(|(n, _)| n == "ci.yml").expect("ci.yml");
+    let steps = ci["jobs"]["test"]["steps"].as_vec().expect("ci.yml: the test job's steps");
+    let upload = steps.iter().find(|s| s["name"].as_str() == Some("Keep the browser-check artifacts")).expect("the browser-check upload step");
+    assert!(upload["uses"].as_str().is_some_and(|u| u.starts_with("actions/upload-artifact@")), "it uploads an artifact");
+    assert_eq!(upload["if"].as_str(), Some("always()"), "it still runs when a check failed, which is when its screenshots matter");
+    assert_eq!(upload["continue-on-error"].as_bool(), Some(true), "a refused upload must not fail the job");
+    assert_eq!(upload["with"]["retention-days"].as_i64(), Some(7), "kept a week, not the default 90 days");
+}
+
 // ---- event transitions ------------------------------------------------------
 //
 // The policy is about what happens on real pull-request events, so it is
