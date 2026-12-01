@@ -3213,6 +3213,11 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     if let Some(tr) = &ev.test_results {
         let objects: Vec<&InputArtifact> = ev.provenance.inputs.iter().filter(|i| i.role == "object").collect();
         let b = butterfly_model::monarch::Binding::of(tr, &objects, ev.provenance.source_revision.as_ref());
+        // BF-MONARCH-002: results that do not belong to this build are a
+        // provenance caveat, not only a field of the binding (#19 review).
+        if let Some(c) = b.caveat(&tr.path) {
+            ev.provenance.caveats.push(c);
+        }
         if let Some(tr) = ev.test_results.as_mut() {
             tr.binding = Some(b);
         }
