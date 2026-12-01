@@ -273,6 +273,17 @@ fn a_su_record_that_cannot_be_the_units_own_does_not_cover_it() {
     assert!(e.contains("-fstack-usage") && e.contains("geom_clamp"), "names geom_clamp: {e}");
     let _ = fs::remove_dir_all(d);
 
+    // #14: the same, with geom.c's record duplicated so the count of
+    // records matches the count of copies. geom.c's two records are both
+    // geom.c's; neither is main.c's.
+    let d = butterfly_testsupport::scratch_dir("modes-su-duplicated-row");
+    copy_tree(&build, &d);
+    rewrite(&d, "src_main.su", &|l| (!l.contains("geom_clamp")).then(|| l.to_string()));
+    rewrite(&d, "src_geom.su", &|l| Some(if l.contains("geom_clamp") { format!("{l}\n{l}") } else { l.to_string() }));
+    let e = ingest(&root, &d).expect_err("accepted with main.c's geom_clamp record moved into geom.c's .su").to_string();
+    assert!(e.contains("-fstack-usage") && e.contains("geom_clamp"), "names geom_clamp: {e}");
+    let _ = fs::remove_dir_all(d);
+
     // GCC writes the path it was given, so a unit compiled from its own
     // directory names a bare `dup.c` -- which matches src/alpha/dup.c and
     // src/beta/dup.c alike. Records that cannot be told apart prove neither.
