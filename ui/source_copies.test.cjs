@@ -526,6 +526,10 @@ test('a file-local symbol that repeats is told apart by its file', () => {
   // changed: no credit, but still a/unit.cpp's
   const moved = `s2o:${name}|sym:${m}|a/unit.cpp|h:0000000000000000`;
   assert.deepEqual(JSON.parse(run(`JSON.stringify(s2oResolve(${JSON.stringify(moved)}))`)), { ids: [0], identified: true, nameOnly: false });
+  // #23 review: with b/unit.cpp gone, b's review is not a/unit.cpp's
+  const bKey = `s2o:${name}|sym:${m}|b/unit.cpp|h:76f9cbf65ea8b2bb`;
+  run('S.ev.functions.pop(); S.ev.files.pop(); _s2oOf = null;');
+  assert.equal(JSON.parse(run(`JSON.stringify(s2oResolve(${JSON.stringify(bKey)}))`)).identified, false);
 });
 
 // #22 review: a review is checked against the object code it was of. Lines

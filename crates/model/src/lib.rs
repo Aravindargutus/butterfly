@@ -1749,11 +1749,19 @@ pub fn object_fingerprint(f: &Function) -> Option<String> {
     let o = f.object.as_ref()?;
     let mut variants: Vec<(String, String)> = f.variants.iter().map(|v| (v.variant.clone().unwrap_or_default(), object_digest(v))).collect();
     variants.sort();
+    // every field length-prefixed, so no variant code can read as another
+    // field (#23 review)
     let mut h = Sha256::new();
-    h.update(b"body\t");
-    h.update(object_digest(o).as_bytes());
+    let mut field = |s: &str| {
+        h.update((s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    field("body");
+    field(&object_digest(o));
     for (code, d) in &variants {
-        h.update(format!("\nvariant\t{code}\t{d}").as_bytes());
+        field("variant");
+        field(code);
+        field(d);
     }
     Some(h.finalize().iter().map(|x| format!("{x:02x}")).collect())
 }
@@ -1798,6 +1806,14 @@ pub fn stable_symbol(m: &str) -> bool {
     !(rust_v0 || rust_legacy || numbered)
 }
 
+/// Whether a symbol is local to its file: an Itanium internal-linkage name
+/// (`_ZL…`), or a coverage name carrying its file (`unit.cpp:_ZL4stepi`).
+/// Another file can define the same symbol, so it names a function only
+/// together with its file (#23 review).
+pub fn file_local_symbol(m: &str) -> bool {
+    m.contains(':') || m.trim_start_matches('_').starts_with("ZL")
+}
+
 /// Where source-to-object traceability reviews are recorded, for one
 /// evidence file: each function's review key, and which functions a key
 /// belongs to. Built once, in one pass, and asked many times -- a report or
@@ -1834,6 +1850,8 @@ pub struct S2oIndex {
     /// code where the evidence omits it: what a change is detected with, so
     /// leaving the field out cannot hide one (#23 review).
     current: Vec<Option<String>>,
+    /// Each function's file as its key names it.
+    files: Vec<String>,
     owners: std::collections::HashMap<String, Vec<usize>>,
     /// Every function under `s2o:<name>`, the key an earlier Butterfly
     /// reviewed every function under, bounded as it was (`s2o:#<N>`).
@@ -1938,8 +1956,10 @@ impl S2oIndex {
             let mut files = vec![fl.display.as_str(), fl.path.as_str()];
             files.dedup();
             if let Some(m) = own_symbol(f).filter(|m| stable_symbol(m)) {
-                add(&mut by_symbol, format!("s2o:{}|sym:{m}", f.name), i);
-                add(&mut by_symbol, format!("{}-{}", h(&f.name), h(m)), i);
+                if !file_local_symbol(m) {
+                    add(&mut by_symbol, format!("s2o:{}|sym:{m}", f.name), i);
+                    add(&mut by_symbol, format!("{}-{}", h(&f.name), h(m)), i);
+                }
                 for file in &files {
                     add(&mut by_symbol, format!("s2o:{}|sym:{m}|{file}", f.name), i);
                     add(&mut by_symbol, format!("{}-{}-{}", h(&f.name), h(m), h(file)), i);
@@ -1957,7 +1977,8 @@ impl S2oIndex {
         }
         let fingerprints = ev.functions.iter().map(|f| f.object_fingerprint.clone()).collect();
         let current = ev.functions.iter().map(|f| f.object_fingerprint.clone().or_else(|| object_fingerprint(f))).collect();
-        S2oIndex { keys, fingerprints, current, owners, by_name_key, by_symbol, by_name, by_name_hash, by_draft_key }
+        let files = ev.functions.iter().map(|f| file_of(f.file_id).to_string()).collect();
+        S2oIndex { keys, fingerprints, current, files, owners, by_name_key, by_symbol, by_name, by_name_hash, by_draft_key }
     }
 
     /// The key function `id` is reviewed under.
@@ -2015,6 +2036,10 @@ impl S2oIndex {
         match self.resolve(&r.key) {
             S2oOwner::Identified(i) => now(i).filter(|n| *n != was).map(|_| vec![i]).unwrap_or_default(),
             S2oOwner::Unresolved(ids) => {
+                // A key that names its file was of a function in that file:
+                // a function of the name elsewhere is not the one reviewed
+                // (a deleted file's `static helper` is not another's).
+                let ids: Vec<usize> = ids.into_iter().filter(|&i| self.names_file(&r.key, i) != Some(false)).collect();
                 if ids.iter().any(|&i| now(i) == Some(was)) {
                     return Vec::new();
                 }
@@ -2022,6 +2047,24 @@ impl S2oIndex {
             }
             S2oOwner::Nothing => Vec::new(),
         }
+    }
+
+    /// Whether `key` names function `id`'s file; `None` when the key names
+    /// no file (an earlier Butterfly's `s2o:<name>`).
+    fn names_file(&self, key: &str, id: usize) -> Option<bool> {
+        let file = self.files.get(id)?;
+        if let Some(hs) = key.strip_prefix("s2o:#") {
+            let parts: Vec<&str> = hs.split('-').collect();
+            return match parts[..] {
+                [_, _, f, _] => Some(f == format!("{:016x}", fnv1a64(file.as_bytes()))),
+                _ => None,
+            };
+        }
+        let (head, at) = key.rsplit_once('|')?;
+        if !at.starts_with("h:") {
+            return None;
+        }
+        Some(head.ends_with(&format!("|{file}")))
     }
 
     /// Every function a `s2o:` key may be of, for staleness: `resolve`'s.
@@ -2071,8 +2114,9 @@ impl S2oIndex {
             // `#<N>-…`: `N` is the hash of the name
             return named(parts.first().filter(|_| parts.len() > 1).and_then(|n| self.by_name_hash.get(*n)).cloned().unwrap_or_default());
         }
-        // the symbol part of the key: what precedes any `|`
-        for (cut, _) in key.match_indices('|') {
+        // the symbol part of the key: what precedes a `|`, longest first, so
+        // symbol and file are tried before the symbol alone (#23 review)
+        for (cut, _) in key.rmatch_indices('|') {
             if let Some(i) = one(self.by_symbol.get(&key[..cut])) {
                 return S2oOwner::Identified(i);
             }
@@ -2270,6 +2314,14 @@ impl Evidence {
                         chk!(at("block.succs.to"), e.to, nb);
                     }
                     for ins in &b.instrs {
+                        // object_digest separates a mnemonic from its
+                        // operands with a tab and an instruction from the
+                        // next with a newline; ingest writes neither inside
+                        // them, so two different listings cannot digest
+                        // alike (#23 review)
+                        if ins.mnemonic.contains(['\t', '\n']) || ins.operands.contains('\n') {
+                            return Err(format!("{}: instruction at {:#x} has a mnemonic or operands with a separator in it", at("instr"), ins.addr));
+                        }
                         if let Some(x) = ins.file_id {
                             chk!(at("instr.fileId"), x, nf);
                         }

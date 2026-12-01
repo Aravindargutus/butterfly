@@ -167,6 +167,8 @@ function stableSymbol(m) {
   const rustLegacy = sym.length > 20 && /17h[0-9a-fA-F]{16}E$/.test(sym);
   return !(sym.startsWith('_R') || sym.startsWith('__R') || rustLegacy || sym.includes('Ul') || sym.includes('Ut') || sym.includes('$_'));
 }
+// `butterfly_model::file_local_symbol`: names a function only with its file.
+const fileLocalSymbol = m => m.includes(':') || m.replace(/^_+/, '').startsWith('ZL');
 let _s2o = null, _s2oOf = null;
 const ownSymbol = g => g.mangled && g.mangled !== g.name ? g.mangled : '';
 function s2oIndex() {
@@ -224,7 +226,7 @@ function s2oResolve(key) {
       const files = [...new Set([fl.display, fl.path].filter(x => x != null))];
       const m = ownSymbol(g);
       if (m && stableSymbol(m)) {
-        add(bySymbol, `s2o:${g.name}|sym:${m}`, i); add(bySymbol, `${h(g.name)}-${h(m)}`, i);
+        if (!fileLocalSymbol(m)) { add(bySymbol, `s2o:${g.name}|sym:${m}`, i); add(bySymbol, `${h(g.name)}-${h(m)}`, i); }
         for (const file of files) { add(bySymbol, `s2o:${g.name}|sym:${m}|${file}`, i); add(bySymbol, `${h(g.name)}-${h(m)}-${h(file)}`, i); }
       }
       for (const file of files) { const at = `s2o:${g.name}|${file}|L${g.lineStart}`; for (const k of [at, g.colStart != null ? `${at}C${g.colStart}` : '']) { const dk = draft(k); if (dk) byDraft.set(dk, g.name); } }
@@ -245,7 +247,8 @@ function s2oResolve(key) {
     if (M.byDraft.has(key)) return unresolved(M.byName.get(M.byDraft.get(key)));
     return unresolved(parts.length > 1 ? M.byNameHash.get(parts[0]) : []);
   }
-  for (let c = key.indexOf('|'); c >= 0; c = key.indexOf('|', c + 1)) { const i = one(M.bySymbol.get(key.slice(0, c))); if (i != null) return identified(i); }
+  // longest first: symbol and file before the symbol alone
+  for (let c = key.lastIndexOf('|'); c >= 0; c = c > 0 ? key.lastIndexOf('|', c - 1) : -1) { const i = one(M.bySymbol.get(key.slice(0, c))); if (i != null) return identified(i); }
   { const i = one(M.bySymbol.get(key)); if (i != null) return identified(i); }
   if (M.byNameKey.has(key)) return unresolved(M.byNameKey.get(key), true);
   const last = rest.lastIndexOf('|'); if (last < 0) return unresolved([]);

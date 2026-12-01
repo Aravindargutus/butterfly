@@ -44,6 +44,27 @@ pub(crate) fn fp_key(name: &str, file: &str, line_start: u32) -> String {
     format!("{name}\u{1f}{file}\u{1f}{line_start}")
 }
 
+/// Each function's key in `ev` (`None` without a file). Two declarations on
+/// one line can demangle alike (`step<int>(int)` twice, #22) and the evidence
+/// keeps them apart by column and symbol, so where name, file and start line
+/// do not tell functions apart the key adds both; elsewhere it is
+/// `fp_key`'s, as every baseline frozen before has it (#23 review).
+fn keys_of(ev: &Evidence) -> Vec<Option<String>> {
+    let base: Vec<Option<String>> = ev.functions.iter().map(|f| ev.files.get(f.file_id).map(|file| fp_key(&f.name, &file.path, f.line_start))).collect();
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    for k in base.iter().flatten() {
+        *seen.entry(k.as_str()).or_default() += 1;
+    }
+    ev.functions
+        .iter()
+        .zip(&base)
+        .map(|(f, k)| {
+            let k = k.as_ref()?;
+            Some(if seen[k.as_str()] > 1 { format!("{k}\u{1f}C{}\u{1f}{}", f.col_start.map(|c| c.to_string()).unwrap_or_default(), f.mangled) } else { k.clone() })
+        })
+        .collect()
+}
+
 /// A fingerprint's (name, file): what a moved function keeps.
 type NameFile = (String, String);
 /// Indices into the removed and the added side of one (name, file) group.
@@ -94,8 +115,7 @@ pub(crate) fn reconcile_moves(removed: &[NameFile], added: &[NameFile]) -> Moves
 /// missing one loses a retired requirement. A group that did not shrink is
 /// taken as moves (and `compare()` invalidates it), so no deletion is invented.
 pub(crate) fn gone<'a>(base: &'a Baseline, ev: &Evidence) -> Vec<&'a FnFingerprint> {
-    let live: Vec<(String, NameFile)> =
-        ev.functions.iter().filter_map(|f| ev.files.get(f.file_id).map(|file| (fp_key(&f.name, &file.path, f.line_start), (f.name.clone(), file.path.clone())))).collect();
+    let live: Vec<(String, NameFile)> = ev.functions.iter().zip(keys_of(ev)).filter_map(|(f, k)| Some((k?, (f.name.clone(), ev.files.get(f.file_id)?.path.clone())))).collect();
     let live_keys: BTreeSet<&str> = live.iter().map(|(k, _)| k.as_str()).collect();
     let removed: Vec<&FnFingerprint> = base.functions.iter().filter(|(k, _)| !live_keys.contains(k.as_str())).map(|(_, fp)| fp).collect();
     let added: Vec<NameFile> = live.iter().filter(|(k, _)| !base.functions.contains_key(k)).map(|(_, nf)| nf.clone()).collect();
@@ -117,7 +137,8 @@ pub(crate) fn gone<'a>(base: &'a Baseline, ev: &Evidence) -> Vec<&'a FnFingerpri
 pub fn from_evidence(ev: &Evidence) -> Baseline {
     let mut constructs = BTreeSet::new();
     let mut functions = BTreeMap::new();
-    for f in &ev.functions {
+    let keys = keys_of(ev);
+    for (f, key) in ev.functions.iter().zip(keys) {
         for k in f.constructs.keys() {
             constructs.insert(k.clone());
         }
@@ -131,7 +152,7 @@ pub fn from_evidence(ev: &Evidence) -> Baseline {
             }
         }
         functions.insert(
-            fp_key(&f.name, &file.path, f.line_start),
+            key.unwrap_or_else(|| fp_key(&f.name, &file.path, f.line_start)),
             FnFingerprint {
                 name: f.name.clone(),
                 source_sha256: h.finalize().iter().map(|b| format!("{b:02x}")).collect(),

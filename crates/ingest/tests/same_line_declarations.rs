@@ -48,6 +48,11 @@ fn two_same_line_declarations_that_demangle_alike_keep_their_own_counts() {
     assert_eq!(ran.own_lines.as_deref(), Some(&[Some(1)][..]));
     assert_eq!(never.own_lines.as_deref(), Some(&[Some(0)][..]), "the overload that never ran does not read as executed");
     assert_eq!((ran.lines_covered, never.lines_covered), (1, 0));
+    // #23 review: the baseline keeps both, and a change to either is found
+    let base = butterfly_ingest::baseline::from_evidence(&ev);
+    assert_eq!(base.functions.values().filter(|fp| fp.name == "step<int>(int)").count(), 2, "{:?}", base.functions.keys().collect::<Vec<_>>());
+    let same = butterfly_ingest::baseline::compare(&base, &ev, "b.json");
+    assert!(same.functions_source_changed.is_empty() && same.functions_object_changed.is_empty(), "{same:?}");
     let _ = fs::remove_dir_all(d);
 }
 

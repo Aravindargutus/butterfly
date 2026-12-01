@@ -413,6 +413,26 @@ fn i05g_a_file_local_symbol_that_repeats_is_told_apart_by_its_file() {
     assert_eq!(ix.resolve(&moved), S2oOwner::Identified(0));
     let imp = impact::compute(&e, &res(&[&moved])).unwrap();
     assert_eq!(of_kind(&imp, "stale-review").iter().map(|o| o.function_id).collect::<Vec<_>>(), vec![Some(0)], "a/unit.cpp's, not b/unit.cpp's");
+
+    // #23 review: b/unit.cpp deleted, a/unit.cpp untouched. b's review names
+    // its symbol and its file; the symbol is not a/unit.cpp's, and a's
+    // object code is not the code b's review was of: no blocker on a.
+    let b_review = butterfly_model::Resolution {
+        key: ix.key(1).into(),
+        category: "traceable".into(),
+        justification: "j".into(),
+        author: "a".into(),
+        date: "d".into(),
+        object: Some("b".repeat(64)),
+    };
+    let mut gone = ev(1, &[("ABC-4: delete b/unit.cpp", &["ABC-4"], &[])], true);
+    gone.files = vec![e.files[0].clone()];
+    gone.functions = vec![e.functions[0].clone()];
+    gone.functions[0].commits.clear();
+    gone.functions[0].object_fingerprint = Some("a".repeat(64));
+    assert!(!matches!(S2oIndex::new(&gone).resolve(&b_review.key), S2oOwner::Identified(_)), "b's symbol alone is not a's");
+    let r = Resolutions { schema: RESOLUTIONS_SCHEMA.into(), entries: vec![b_review] };
+    assert!(of_kind(&impact::compute(&gone, &r).unwrap(), "stale-review").is_empty(), "no false blocker on a/unit.cpp");
 }
 
 /// #22 review P1: reviewed while its display name was unique, then
