@@ -108,6 +108,9 @@ impl Disposition {
     /// disposition has no reviewer or date to check and earns none either.
     pub fn check(&self) -> Result<(), String> {
         if self.legacy {
+            if self.explanation.trim().is_empty() {
+                return Err("its explanation is blank".into());
+            }
             return Err("it was recorded before Butterfly kept a disposition's reviewer and date; re-ingest the Monarch results to credit it".into());
         }
         for (name, v) in [("explanation", Some(&self.explanation)), ("reviewer", Some(&self.reviewer)), ("problemReport", self.problem_report.as_ref())] {
@@ -430,8 +433,11 @@ impl TestResults {
             if t.test_cases.iter().any(|c| c.trim().is_empty()) {
                 return Err(format!("tests: {} cites a blank test case", t.id));
             }
-            if let Some(d) = t.disposition.as_ref().filter(|d| !d.legacy) {
-                d.check().map_err(|e| format!("tests: {}'s disposition: {e}", t.id))?;
+            match &t.disposition {
+                Some(d) if !d.legacy => d.check().map_err(|e| format!("tests: {}'s disposition: {e}", t.id))?,
+                // a legacy disposition earns no credit, but is still shown
+                Some(d) if d.explanation.trim().is_empty() => return Err(format!("tests: {}'s disposition: its explanation is blank", t.id)),
+                _ => {}
             }
         }
         match (&self.revision, self.revision_modified) {
@@ -443,6 +449,9 @@ impl TestResults {
         // Every registered test is accounted for exactly once: executed, or
         // listed as not executed.
         let mut skipped: Vec<&str> = self.not_executed.iter().map(String::as_str).collect();
+        if skipped.iter().any(|s| s.trim().is_empty()) {
+            return Err("notExecuted: contains a blank identity".into());
+        }
         skipped.sort_unstable();
         if let Some(w) = skipped.windows(2).find(|w| w[0] == w[1]) {
             return Err(format!("notExecuted: identity {:?} appears more than once", w[0]));

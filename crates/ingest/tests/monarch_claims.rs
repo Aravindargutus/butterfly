@@ -170,3 +170,15 @@ fn m11_a_test_monarch_did_not_run_is_reported_whatever_coverage_shares_its_name(
     assert!(kinds(&r).contains(&"test-not-in-run"), "{r:?}");
     assert!(r.agreed.is_empty(), "not agreed: {r:?}");
 }
+
+/// A disposition recorded before reviewers and dates were kept says so,
+/// rather than "explained by , :" (review of #19).
+#[test]
+fn m12_a_legacy_disposition_reads_as_one() {
+    let mut e = evidence(&[("t::failing", &["LLR-0"], TestStatus::Fail)], true);
+    e.test_results.as_mut().unwrap().tests[0].disposition =
+        Some(butterfly_model::monarch::Disposition { explanation: "known defect PR-12".into(), reviewer: String::new(), date: String::new(), problem_report: None, legacy: true });
+    let r = compare(&e, &claiming(&["t::failing"]));
+    let d = r.disagreements.iter().find(|d| d.kind == "test-did-not-pass").expect("{r:?}");
+    assert!(d.measured.contains("(explained, reviewer and date not kept: known defect PR-12)"), "{}", d.measured);
+}

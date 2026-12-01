@@ -597,11 +597,9 @@ fn i46_a_malformed_discharge_is_refused_on_load() {
     // the fixture's results have no provenance input; the impact is what is checked
     e.test_results = None;
     e.validate().unwrap();
-    let broken: [(&str, fn(&mut butterfly_model::Discharge)); 3] = [
-        ("functionId", |d| d.function_id = 99),
-        ("no passing test", |d| d.tests.clear()),
-        ("monarchSha256", |d| d.monarch_sha256 = "not-a-digest".into()),
-    ];
+    type Break = fn(&mut butterfly_model::Discharge);
+    let broken: [(&str, Break); 3] =
+        [("functionId", |d| d.function_id = 99), ("no passing test", |d| d.tests.clear()), ("monarchSha256", |d| d.monarch_sha256 = "not-a-digest".into())];
     for (why, f) in broken {
         let mut bad = e.clone();
         f(&mut bad.changes.as_mut().unwrap().impact.as_mut().unwrap().discharged[0]);
