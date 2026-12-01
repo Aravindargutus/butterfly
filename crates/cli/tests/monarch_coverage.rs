@@ -428,7 +428,7 @@ fn tampered_coverage_decisions_are_refused_on_load() {
     let (o, ev) = ingest(&root, &run, &dir, &[]);
     assert!(o.status.success(), "{}", err(&o));
     let original = evidence(&ev);
-    let tampers: [(&str, &str); 7] = [
+    let tampers: [(&str, &str); 11] = [
         ("testRun", "is attributed as test run"),
         ("sha256", "no monarch-profile input is its file"),
         // the reviewer's #20 probes
@@ -436,8 +436,17 @@ fn tampered_coverage_decisions_are_refused_on_load() {
         ("decision-removed", "carries no coverage decision"),
         ("binding-removed", "not recorded as bound"),
         ("run-unclaimed", "is attributed to no test"),
-        // the reviewer's second #20 probe: two whole profile records swapped
-        ("profiles-swapped", "is not in that test's own directory"),
+        // the reviewer's second #20 probe: two whole profile records swapped;
+        // each decision now names a profile outside its own test's directory,
+        // which the decision check (#21 review) refuses first
+        ("profiles-swapped", "is not the one its profile gives"),
+        // #21 review: a decision that contradicts its profile, a blank
+        // reason on a collected profile, no profile in the aggregate, and
+        // profile inputs with nothing else
+        ("decision-contradicts-profile", "is not the one its profile gives"),
+        ("blank-profile-reason", "has a reason exactly when it is unreadable"),
+        ("none-in-aggregate", "no test's profile is in the aggregate"),
+        ("orphaned-profile-inputs", "monarch-profile inputs, but no testResults"),
     ];
     for (what, why) in tampers {
         let mut v = original.clone();
@@ -458,6 +467,26 @@ fn tampered_coverage_decisions_are_refused_on_load() {
             }
             "run-unclaimed" => {
                 t["coverage"].as_object_mut().unwrap().remove("testRun");
+            }
+            "decision-contradicts-profile" => {
+                t["coverage"] = json!({"inAggregate": true, "eligible": false, "reason": "fork-free-not-established"});
+                v["tests"] = json!([]);
+                for t in v["testResults"]["tests"].as_array_mut().unwrap() {
+                    t["coverage"].as_object_mut().unwrap().remove("testRun");
+                }
+            }
+            "blank-profile-reason" => t["coverageProfile"]["reason"] = json!("   "),
+            "none-in-aggregate" => {
+                v["tests"] = json!([]);
+                for t in v["testResults"]["tests"].as_array_mut().unwrap() {
+                    t["coverage"] = json!({"inAggregate": false, "eligible": false, "reason": "wrong-path"});
+                }
+                v["provenance"]["inputs"].as_array_mut().unwrap().retain(|i| i["role"] != "monarch-profile");
+            }
+            "orphaned-profile-inputs" => {
+                v.as_object_mut().unwrap().remove("testResults");
+                v["tests"] = json!([]);
+                v["provenance"]["inputs"].as_array_mut().unwrap().retain(|i| i["role"] != "coverage-binary" && i["role"] != "monarch-results");
             }
             _ => {
                 let mine = t["coverageProfile"].clone();

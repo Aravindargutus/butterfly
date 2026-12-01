@@ -1666,11 +1666,14 @@ impl Evidence {
     fn validate_monarch_coverage(&self) -> Result<(), String> {
         let binaries: Vec<&InputArtifact> = self.provenance.inputs.iter().filter(|i| i.role == "coverage-binary").collect();
         let decided = self.test_results.as_ref().is_some_and(|r| r.tests.iter().any(|t| t.coverage.is_some()));
-        if binaries.is_empty() && !decided {
+        // A profile input without the rest is checked too, not passed over
+        // (#21 review).
+        let profile_inputs = self.provenance.inputs.iter().any(|i| i.role == "monarch-profile");
+        if binaries.is_empty() && !decided && !profile_inputs {
             return Ok(());
         }
         let fail = |why: String| Err(format!("testResults: coverage from Monarch profiles: {why}"));
-        let Some(r) = &self.test_results else { return fail("there is a coverage-binary input, but no testResults".into()) };
+        let Some(r) = &self.test_results else { return fail("there are coverage-binary or monarch-profile inputs, but no testResults".into()) };
         let [binary] = binaries.as_slice() else { return fail(format!("{} coverage-binary inputs, not one", binaries.len())) };
         if binary.sha256 != r.executable_sha256 {
             return fail(format!("the coverage binary read has sha256 {}, but Monarch's executable is {}", binary.sha256, r.executable_sha256));
@@ -1683,10 +1686,12 @@ impl Evidence {
         }
         let mut profiles: Vec<&InputArtifact> = self.provenance.inputs.iter().filter(|i| i.role == "monarch-profile").collect();
         let mut runs: Vec<Option<&str>> = vec![None; self.tests.len()];
+        let mut in_aggregate = 0usize;
         for t in &r.tests {
             let Some(c) = &t.coverage else { return fail(format!("{} carries no coverage decision", t.id)) };
             let p = t.coverage_profile.as_ref().ok_or_else(|| format!("testResults: {} has coverage but no profile", t.id))?;
             if c.in_aggregate {
+                in_aggregate += 1;
                 // the ingest rule again: the file is this row's own test's,
                 // so two rows' whole profile records swapped are refused
                 // even though each still matches an input (#20 review)
@@ -1713,6 +1718,11 @@ impl Evidence {
         }
         if let Some(extra) = profiles.first() {
             return fail(format!("the monarch-profile input {} is no test's profile in the aggregate", extra.path));
+        }
+        // ingest refuses a run with no usable profile, so evidence with none
+        // in the aggregate is not evidence it wrote
+        if in_aggregate == 0 {
+            return fail("no test's profile is in the aggregate".into());
         }
         if let Some(n) = runs.iter().position(Option::is_none) {
             return fail(format!("test run {n} ({:?}) is attributed to no test", self.tests[n].name));

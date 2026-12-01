@@ -443,6 +443,34 @@ pub(crate) fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+
+/// Whether a test's coverage decision is the one ingest gives its profile
+/// (#21 review): the reason follows from the profile's state, whether it
+/// exited, is in its own test's directory and is fork-free, so a decision
+/// edited to contradict them is refused on load. `wrong-path` is allowed
+/// for any collected profile, since a link in the coverage directory is
+/// found only when it is read.
+fn decision_fits(c: &TestCoverage, p: &CoverageProfile, id: &str) -> bool {
+    let reason = c.reason.as_deref();
+    match p.state.as_str() {
+        "absent" => !c.in_aggregate && !c.eligible && reason == Some("absent"),
+        "unreadable" => !c.in_aggregate && !c.eligible && reason == Some("unreadable"),
+        "collected" if c.in_aggregate => {
+            p.exited && names_its_test(&p.file, id) && if p.fork_free { c.eligible && reason.is_none() } else { !c.eligible && reason == Some("fork-free-not-established") }
+        }
+        "collected" => {
+            !c.eligible
+                && match reason {
+                    Some("wrong-path") => true,
+                    Some("not-exited") => names_its_test(&p.file, id) && !p.exited,
+                    Some("missing-file" | "digest-mismatch") => names_its_test(&p.file, id) && p.exited,
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
 impl TestResults {
     /// Internal consistency, as `Evidence::validate` requires of every
     /// section: what a reader of the evidence will rely on without checking.
@@ -644,26 +672,25 @@ impl TestResults {
                 .ok_or_else(|| format!("tests: {}'s profile state {:?} is not collected, absent or unreadable", t.id, p.state))?;
             counts[slot] += 1;
             let collected = p.state == "collected";
-            if collected != (p.bytes.is_some() && p.sha256.as_deref().is_some_and(is_sha256)) {
+            // Both ways: a profile that is not collected has neither, not
+            // only one of them (#21 review).
+            let digest_ok = if collected { p.bytes.is_some() && p.sha256.as_deref().is_some_and(is_sha256) } else { p.bytes.is_none() && p.sha256.is_none() };
+            if !digest_ok {
                 return Err(format!("tests: {}'s profile has bytes and a sha256 exactly when it is collected", t.id));
             }
-            if (p.state == "unreadable") != p.reason.as_deref().is_some_and(|r| !r.trim().is_empty()) {
+            let reason_ok = if p.state == "unreadable" { p.reason.as_deref().is_some_and(|r| !r.trim().is_empty()) } else { p.reason.is_none() };
+            if !reason_ok {
                 return Err(format!("tests: {}'s profile has a reason exactly when it is unreadable", t.id));
             }
             if let Some(c) = &t.coverage {
-                if c.eligible && !(c.in_aggregate && p.fork_free) {
-                    return Err(format!("tests: {} is eligible, but its profile is not in the aggregate or not fork-free", t.id));
-                }
-                if c.in_aggregate && !(collected && p.exited) {
-                    return Err(format!("tests: {} is in the aggregate, but its profile is not collected or did not exit", t.id));
-                }
-                match (&c.reason, c.eligible) {
-                    (None, true) => {}
-                    (Some(r), false) if PROFILE_REASONS.contains(&r.as_str()) => {}
-                    _ => return Err(format!("tests: {} has a coverage reason exactly when it is not eligible, one of {PROFILE_REASONS:?}", t.id)),
-                }
                 if c.test_run.is_some() && !c.eligible {
                     return Err(format!("tests: {} is attributed, but not eligible", t.id));
+                }
+                if !decision_fits(c, p, &t.id) {
+                    return Err(format!(
+                        "tests: {}'s coverage decision (in aggregate {}, eligible {}, reason {:?}) is not the one its profile gives (state {}, exited {}, fork-free {})",
+                        t.id, c.in_aggregate, c.eligible, c.reason, p.state, p.exited, p.fork_free
+                    ));
                 }
             }
         }

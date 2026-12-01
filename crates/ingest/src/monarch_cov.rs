@@ -72,7 +72,16 @@ fn private_dir() -> Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
     let base = std::path::absolute(std::env::temp_dir())?;
     for n in 0..64u32 {
-        let p = base.join(format!("butterfly-monarch-{}-{n}", std::process::id()));
+        // Not guessable: anyone who can write in the temporary directory
+        // could otherwise occupy every candidate name first (#21 review).
+        let mut h = Sha256::new();
+        h.update(std::process::id().to_le_bytes());
+        h.update(n.to_le_bytes());
+        h.update(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0).to_le_bytes());
+        let here = 0u8;
+        h.update((std::ptr::addr_of!(here) as usize).to_le_bytes());
+        let tag: String = h.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect();
+        let p = base.join(format!("butterfly-monarch-{tag}"));
         match std::fs::DirBuilder::new().mode(0o700).create(&p) {
             Ok(()) => return Ok(p),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -91,6 +100,9 @@ enum Unread {
     Elsewhere,
     /// The file is there but could not be read as a regular file.
     Unreadable,
+    /// Reading it would pass a size limit: the whole ingest stops, rather
+    /// than leaving the profile out of the aggregate (#21 review).
+    Limit(String),
 }
 
 /// Reads `<test dir>/<file>` in the coverage directory once, through
@@ -107,14 +119,26 @@ fn read_profile(cov: &crate::fsauth::HeldDir, file: &str, lim: &Limits) -> Resul
     let f = match held.open_file(OsStr::new(name)) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Unread::Missing),
+        // open_file refuses a symlink as `Other`: the profile is not the
+        // file its record names, but one somewhere else
+        Err(e) if e.kind() == std::io::ErrorKind::Other => return Err(Unread::Elsewhere),
         Err(_) => return Err(Unread::Unreadable),
     };
     let path = held.path().join(name);
-    match f.metadata() {
-        Ok(m) if m.is_file() => {}
-        _ => return Err(Unread::Unreadable),
+    {
+        use std::os::unix::fs::MetadataExt;
+        match f.metadata() {
+            Ok(m) if !m.is_file() => return Err(Unread::Unreadable),
+            // A hard link is another name for a file that may be outside the
+            // coverage directory; O_NOFOLLOW does not see it (#21 review).
+            Ok(m) if m.nlink() > 1 => return Err(Unread::Elsewhere),
+            Ok(_) => {}
+            Err(_) => return Err(Unread::Unreadable),
+        }
     }
-    limits::read_bounded_from(f, &path, Kind::Coverage, lim).map_err(|_| Unread::Unreadable)
+    // A regular file of one name, opened: what can still fail is a limit,
+    // or the read itself, and either stops the ingest.
+    limits::read_bounded_from(f, &path, Kind::Coverage, lim).map_err(Unread::Limit)
 }
 
 /// Runs one of the LLVM tools, failing with its own diagnostics.
@@ -200,6 +224,12 @@ pub fn prepare(results: &TestResults, dir: &Path, binaries: &[PathBuf], llvm_bin
             decide(Some("wrong-path"), false);
             continue;
         }
+        // Decided before the read: a test that did not exit is never in the
+        // aggregate, so its profile is not read or charged (#21 review).
+        if !p.exited {
+            decide(Some("not-exited"), false);
+            continue;
+        }
         let path = dir.join(&p.file);
         let bytes = match read_profile(&cov_dir, &p.file, lim) {
             Ok(b) => b,
@@ -215,13 +245,10 @@ pub fn prepare(results: &TestResults, dir: &Path, binaries: &[PathBuf], llvm_bin
                 decide(Some("digest-mismatch"), false);
                 continue;
             }
+            Err(Unread::Limit(e)) => bail!("{e}"),
         };
         if Some(bytes.len() as u64) != p.bytes || p.sha256.as_deref() != Some(sha_hex(&bytes).as_str()) {
             decide(Some("digest-mismatch"), false);
-            continue;
-        }
-        if !p.exited {
-            decide(Some("not-exited"), false);
             continue;
         }
         let copy = scratch.join(format!("{i}.profraw"));
@@ -305,5 +332,33 @@ mod tests {
         ] {
             assert!(!names_its_test(&bad, id), "{bad}");
         }
+    }
+
+    /// The reads a profile's record cannot vouch for (#21 review): a hard
+    /// link and a symlink are elsewhere, never read; a profile past a size
+    /// limit stops the ingest rather than leaving the aggregate short.
+    #[test]
+    fn a_linked_or_oversized_profile_is_not_read_as_one() {
+        let root = std::env::temp_dir().join(format!("bf-monarch-cov-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (cov, outside) = (root.join("cov"), root.join("outside"));
+        std::fs::create_dir_all(cov.join("t")).unwrap();
+        std::fs::write(&outside, b"secret").unwrap();
+        std::fs::write(cov.join("t/1.profraw"), b"profile").unwrap();
+        std::fs::hard_link(&outside, cov.join("t/2.profraw")).unwrap();
+        std::os::unix::fs::symlink(&outside, cov.join("t/3.profraw")).unwrap();
+        let held = crate::fsauth::HeldDir::open(&cov).unwrap();
+        let big = 1 << 30;
+        let roomy = Limits::new(big, big, big, big, big, big, big);
+        assert_eq!(read_profile(&held, "t/1.profraw", &roomy).ok(), Some(b"profile".to_vec()));
+        assert!(matches!(read_profile(&held, "t/2.profraw", &roomy), Err(Unread::Elsewhere)), "a hard link");
+        assert!(matches!(read_profile(&held, "t/3.profraw", &roomy), Err(Unread::Elsewhere)), "a symlink");
+        assert!(matches!(read_profile(&held, "t/4.profraw", &roomy), Err(Unread::Missing)));
+        let tight = Limits::new(3, big, big, big, big, big, big);
+        match read_profile(&held, "t/1.profraw", &tight) {
+            Err(Unread::Limit(e)) => assert!(e.contains("BUTTERFLY_MAX_COVERAGE_MB"), "{e}"),
+            _ => panic!("a profile past the limit stops the ingest"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
