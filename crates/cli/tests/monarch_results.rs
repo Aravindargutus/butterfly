@@ -226,6 +226,7 @@ fn results_bound_to_the_build_pass_the_gate() {
     assert_eq!(v["testResults"]["binding"]["executable"]["state"], "matches");
     if state.contains("clean") {
         assert_eq!(v["testResults"]["binding"]["revision"]["state"], "matches", "{state}");
+        assert!(!v["provenance"]["caveats"].to_string().contains("not bound to this build"));
         let o = check(&ev, &["--require-test-results"]);
         assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
         let o = report(&dir, &ev);
@@ -245,6 +246,8 @@ fn results_from_another_build_fail_the_gate() {
     let v: Value = serde_json::from_slice(&std::fs::read(&ev).unwrap()).unwrap();
     assert_eq!(v["testResults"]["binding"]["executable"]["state"], "differs");
     assert_eq!(v["testResults"]["binding"]["executable"]["monarch"], "b".repeat(64));
+    let caveats = v["provenance"]["caveats"].to_string();
+    assert!(caveats.contains("not bound to this build: the executable differs"), "a provenance caveat: {caveats}");
     let o = check(&ev, &["--require-test-results"]);
     assert_eq!(o.status.code(), Some(3));
     let out = String::from_utf8_lossy(&o.stderr);

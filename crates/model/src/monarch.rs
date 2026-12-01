@@ -216,6 +216,21 @@ impl Binding {
         self.executable == Bound::Matches && self.revision == Bound::Matches
     }
 
+    /// The provenance caveat for results not bound to the build: which
+    /// side differs or cannot be compared, and why. `None` when bound.
+    pub fn caveat(&self, path: &str) -> Option<String> {
+        if self.bound() {
+            return None;
+        }
+        let say = |what: &str, b: &Bound| match b {
+            Bound::Matches => None,
+            Bound::Differs { .. } => Some(format!("the {what} differs")),
+            Bound::Unknown { reason } => Some(format!("the {what} cannot be compared ({reason})")),
+        };
+        let why: Vec<String> = [say("executable", &self.executable), say("source revision", &self.revision)].into_iter().flatten().collect();
+        Some(format!("Monarch results {path} are not bound to this build: {}; their verdicts count towards no gate, retest or claim", why.join(", and ")))
+    }
+
     /// Compares what Monarch recorded with the objects Butterfly analysed
     /// (by digest) and the source revision it recorded.
     pub fn of(tr: &TestResults, objects: &[&crate::InputArtifact], revision: Option<&crate::revision::SourceRevision>) -> Binding {
@@ -230,6 +245,7 @@ impl Binding {
         let revision = match (&tr.revision, revision, tr.revision_modified) {
             (None, _, _) => Bound::Unknown { reason: "Monarch recorded no source revision".into() },
             (Some(_), _, Some(true)) => Bound::Unknown { reason: "Monarch ran from a working tree with uncommitted changes".into() },
+            (Some(_), _, None) => Bound::Unknown { reason: "Monarch did not record whether its working tree had uncommitted changes".into() },
             (Some(_), None, _) => Bound::Unknown { reason: "Butterfly recorded no source revision".into() },
             // Monarch records a Git commit; any other revision cannot name
             // the same thing (an SVN revision number is digits, which look
@@ -242,10 +258,12 @@ impl Binding {
                 (Some(_), SourceState::Modified) => Bound::Unknown { reason: "the analysed sources differ from their revision".into() },
                 (Some(_), SourceState::Unknown(why)) => Bound::Unknown { reason: why.clone() },
                 // One may record an abbreviated commit; a shared prefix of at
-                // least seven digits names the same commit.
+                // least seven digits names the same commit. Two full ids
+                // (a SHA-1 against a SHA-256 commit) are compared whole.
                 (Some(id), SourceState::Clean) => {
                     let (b, m) = (id.revision.as_str(), m.as_str());
-                    if b == m || (b.len().min(m.len()) >= 7 && (b.starts_with(m) || m.starts_with(b))) {
+                    let shorter = b.len().min(m.len());
+                    if b == m || ((7..40).contains(&shorter) && (b.starts_with(m) || m.starts_with(b))) {
                         Bound::Matches
                     } else {
                         Bound::Differs { butterfly: b.to_string(), monarch: m.to_string() }
@@ -586,6 +604,7 @@ mod tests {
         for (tr, s, why) in [
             (results(None, None), Some(&clean), "Monarch recorded no"),
             (results(Some(C), Some(true)), Some(&clean), "uncommitted"),
+            (results(Some(C), None), Some(&clean), "did not record whether"),
             (results(Some(C), Some(false)), None, "Butterfly recorded no"),
             (results(Some(C), Some(false)), Some(&rev(None, SourceState::Clean)), "Butterfly recorded no"),
             (results(Some(C), Some(false)), Some(&rev(Some(C), SourceState::Modified)), "differ from their revision"),
@@ -595,8 +614,15 @@ mod tests {
                 other => panic!("expected unknown ({why}), got {other:?}"),
             }
         }
+        // a full SHA-1 commit is not a prefix match for a SHA-256 one
+        let sha256_commit = format!("{C}{}", "0".repeat(24));
+        assert!(matches!(r(&results(Some(C), Some(false)), Some(&rev(Some(&sha256_commit), SourceState::Clean))), Bound::Differs { .. }));
         let b = Binding::of(&results(Some(C), Some(false)), &[&o], Some(&clean));
         assert!(b.bound());
+        assert_eq!(b.caveat("r.jsonl"), None);
+        let unbound = Binding::of(&results(Some(C), Some(true)), &[&object(&"b".repeat(64))], Some(&clean));
+        let c = unbound.caveat("r.jsonl").unwrap();
+        assert!(c.contains("r.jsonl are not bound") && c.contains("the executable differs") && c.contains("source revision cannot be compared"), "{c}");
         // An SVN revision number is digits, like a commit prefix; it is
         // never compared with a Git commit.
         let svn = SourceRevision { vcs: crate::revision::Vcs::Svn, ..rev(Some("1234567"), SourceState::Clean) };
