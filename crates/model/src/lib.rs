@@ -2253,9 +2253,14 @@ impl Evidence {
             if f.line_start == 0 || f.line_start > f.line_end || f.line_end as usize > n_lines {
                 return Err(format!("{}: source range {}..={} is not within the file's {n_lines} line(s)", at("lines"), f.line_start, f.line_end));
             }
-            // columns are 1-based, and an end before the start on one line is
-            // not a range
-            if f.col_start == Some(0) || f.col_end == Some(0) || (f.line_start == f.line_end && matches!((f.col_start, f.col_end), (Some(a), Some(b)) if a > b)) {
+            // columns are 1-based, given both or neither (they key the
+            // declaration, #23 review), and an end before the start on one
+            // line is not a range
+            if f.col_start == Some(0)
+                || f.col_end == Some(0)
+                || f.col_start.is_some() != f.col_end.is_some()
+                || (f.line_start == f.line_end && matches!((f.col_start, f.col_end), (Some(a), Some(b)) if a > b))
+            {
                 return Err(format!("{}: column range {:?}..{:?} is not a range on lines {}..={}", at("cols"), f.col_start, f.col_end, f.line_start, f.line_end));
             }
             if let Some(s) = f.symbol_id {

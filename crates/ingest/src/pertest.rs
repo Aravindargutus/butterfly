@@ -105,11 +105,14 @@ pub fn attribute(ev: &Evidence, id: usize, name: &str, path: &Path, text: &str) 
     // matches neither: an export that cannot be told which one ran is not
     // attributed. Keep a unique-name fallback for functions whose per-test
     // record lacks a body region.
-    let mut fn_by_place: BTreeMap<(&str, &str, u32, Option<u32>), Option<usize>> = BTreeMap::new();
+    // keyed as ingest keys a declaration (`DeclKey`): two on one line can
+    // share a start column's absence or a name, not every bound (#23 review)
+    type Place<'a> = (&'a str, &'a str, u32, Option<u32>, u32, Option<u32>);
+    let mut fn_by_place: BTreeMap<Place, Option<usize>> = BTreeMap::new();
     let mut fn_by_name: BTreeMap<&str, Option<usize>> = BTreeMap::new();
     for (i, f) in ev.functions.iter().enumerate() {
         let fpath = ev.files.get(f.file_id).map(|fl| fl.path.as_str()).unwrap_or("");
-        fn_by_place.entry((fpath, f.name.as_str(), f.line_start, f.col_start)).and_modify(|slot| *slot = None).or_insert(Some(i));
+        fn_by_place.entry((fpath, f.name.as_str(), f.line_start, f.col_start, f.line_end, f.col_end)).and_modify(|slot| *slot = None).or_insert(Some(i));
         fn_by_name.entry(f.name.as_str()).and_modify(|slot| *slot = None).or_insert(Some(i));
     }
 
@@ -174,11 +177,16 @@ pub fn attribute(ev: &Evidence, id: usize, name: &str, path: &Path, text: &str) 
             .find(|r| r.kind == coverage::KIND_CODE)
             .and_then(|body| {
                 let p = cfn.filenames.get(body.file_id)?;
+                // the span as ingest computes it
+                let code = |r: &&coverage::Region| r.file_id == body.file_id && r.kind == coverage::KIND_CODE;
+                let line_end = cfn.regions.iter().filter(code).map(|r| r.line_end).max().unwrap_or(body.line_end);
+                let col_end = cfn.regions.iter().filter(code).filter(|r| r.line_end == line_end).map(|r| r.col_end).max().unwrap_or(body.col_end);
+                let cols = body.col_start > 0 && col_end > 0;
                 // evidence made with columns is matched by them; evidence
-                // without (gcov's) by the line, as before
+                // without (gcov's) by the lines, as before
                 fn_by_place
-                    .get(&(p.as_str(), dem.as_str(), body.line_start, (body.col_start > 0).then_some(body.col_start)))
-                    .or_else(|| fn_by_place.get(&(p.as_str(), dem.as_str(), body.line_start, None)))
+                    .get(&(p.as_str(), dem.as_str(), body.line_start, cols.then_some(body.col_start), line_end, cols.then_some(col_end)))
+                    .or_else(|| fn_by_place.get(&(p.as_str(), dem.as_str(), body.line_start, None, line_end, None)))
                     .copied()
                     .flatten()
             })

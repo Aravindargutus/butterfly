@@ -88,18 +88,18 @@ test('a line outside the copy, such as its doc comment, has no count of its own'
 // angle brackets where a reader does not type them; each word must match.
 test('the function search ignores spaces and angle brackets, and needs every word', () => {
   const run = setup({
-    files: [{ display: 'crates/afdx-es/src/config.rs', lines: [], text: [] }],
+    files: [{ display: 'crates/demo/src/config.rs', lines: [], text: [] }],
     functions: [
-      { id: 0, name: '<afdx_es::config::EsConfig<1, 0>>::new::<8, 4>', fileId: 0 },
-      { id: 1, name: '<afdx_es::config::EsConfig<0, 0>>::new::<4, 4>', fileId: 0 },
+      { id: 0, name: '<demo::config::Buffer<1, 0>>::new::<8, 4>', fileId: 0 },
+      { id: 1, name: '<demo::config::Buffer<0, 0>>::new::<4, 4>', fileId: 0 },
     ],
   });
   const hits = q => JSON.parse(run(`JSON.stringify(S.ev.functions.filter(f => fnMatches(f, ${JSON.stringify(q)})).map(f => f.id))`));
-  assert.deepEqual(hits('EsConfig<1,0>::new::<8,4>'.toLowerCase()), [0]);
-  assert.deepEqual(hits('esconfig<1, 0> new'), [0]);
-  assert.deepEqual(hits('esconfig new'), [0, 1]);
+  assert.deepEqual(hits('Buffer<1,0>::new::<8,4>'.toLowerCase()), [0]);
+  assert.deepEqual(hits('buffer<1, 0> new'), [0]);
+  assert.deepEqual(hits('buffer new'), [0, 1]);
   assert.deepEqual(hits('config.rs <4,4>'), [1]);
-  assert.deepEqual(hits('esconfig nothere'), []);
+  assert.deepEqual(hits('buffer nothere'), []);
   assert.deepEqual(hits(''), [0, 1]);
 });
 
@@ -146,8 +146,8 @@ test('a line-level justification is not read for a line only this copy missed', 
 
 test('copies share a function identity, not only a source range, and the definition is not one', () => {
   const run = setup(review());
-  assert.equal(run("genericIdentity('<a::EsConfig<0, 0>>::new::<4, 4>')"), '<a::EsConfig<>>::new::<>');
-  assert.equal(run("genericIdentity('<a::EsConfig<_, _>>::new::<_, _>')"), '<a::EsConfig<>>::new::<>');
+  assert.equal(run("genericIdentity('<a::Buffer<0, 0>>::new::<4, 4>')"), '<a::Buffer<>>::new::<>');
+  assert.equal(run("genericIdentity('<a::Buffer<_, _>>::new::<_, _>')"), '<a::Buffer<>>::new::<>');
   assert.equal(run("genericIdentity('Foo::operator<')"), 'Foo::operator<');
   // every specialization, whether or not its object code was matched
   assert.deepEqual(JSON.parse(run('JSON.stringify(otherCopies(S.ev.functions[0]).map(g => g.id))')), [1, 3]);

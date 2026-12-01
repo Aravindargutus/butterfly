@@ -874,6 +874,11 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         if line_start == 0 || line_start > line_end || line_end as usize > n_lines {
             bail!("coverage export claims function `{}` spans lines {line_start}..={line_end} of {}, which has {n_lines} line(s)", demangle(&cfn.name), files[file_id].display);
         }
+        // the columns key the declaration (#22), so they must make a span
+        // (#23 review)
+        if line_start == line_end && col_start > 0 && col_end > 0 && col_start > col_end {
+            bail!("coverage export claims function `{}` spans line {line_start} from column {col_start} to {col_end} of {}", demangle(&cfn.name), files[file_id].display);
+        }
 
         // A branch inside a macro expansion is located by llvm-cov at the
         // `#define`, in a file id of its own. It is placed at the macro's use
@@ -999,8 +1004,9 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
             file_id,
             line_start,
             line_end,
-            col_start: (col_start > 0).then_some(col_start),
-            col_end: (col_end > 0).then_some(col_end),
+            // both or neither, so a declaration is keyed one way
+            col_start: (col_start > 0 && col_end > 0).then_some(col_start),
+            col_end: (col_start > 0 && col_end > 0).then_some(col_end),
             count: cfn.count,
             requirements,
             tests: Vec::new(),

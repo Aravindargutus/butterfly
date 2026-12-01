@@ -264,7 +264,7 @@ button.danger { border-color: var(--unc); color: var(--unc); background: transpa
   display: none; position: fixed; z-index: 60; max-width: 460px; min-width: 260px;
   background: var(--bg-2); border: 1px solid var(--line); border-radius: 6px;
   box-shadow: 0 8px 28px rgba(0,0,0,.45); padding: 10px 12px; font-size: 12px; line-height: 1.5;
-  /* a Monarch test identity or a results path is one long token with no
+  /* a test identity or a results path is one long token with no
      space: break it inside the panel rather than run past its edge */
   overflow-wrap: anywhere;
 }

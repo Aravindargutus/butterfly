@@ -83,7 +83,7 @@ const S = {
   hoverFn: localStorage.getItem('sl-hover-fn') === '1',   // hover a function row -> scroll source
   hoverReq: localStorage.getItem('sl-hover-req') === '1', // hover a requirement row -> scroll source
   fnHeaders: localStorage.getItem('sl-fnhdr') === '1',     // file view: sticky function headers (off = plain source)
-  copyCounts: localStorage.getItem('sl-copy') === 'all' ? 'all' : 'this',  // function source pane: counts of the selected compiled copy (default, so the source agrees with its object code), or the sum over every copy
+  copyCounts: (() => { try { return localStorage.getItem('sl-copy'); } catch { return null; } })() === 'all' ? 'all' : 'this',  // function source pane: counts of the selected compiled copy (default, so the source agrees with its object code), or the sum over every copy
   varMarks: readVarMarks(),   // source pane: mark a hovered variable's declaration and accesses (#53). On unless switched off.
   varMark: { hover: null, focus: null },  // which Variables row the pointer and the keyboard are on
 };
@@ -1302,8 +1302,8 @@ function visibleFnIds() {
 const collapsed = new Set();
 // Whether function `f` matches the search `q`. Spaces and angle brackets are
 // ignored: a compiler spells a generic name with them where a reader does not
-// type them, as `<afdx_es::config::EsConfig<1, 0>>::new::<8, 4>` for
-// `EsConfig<1,0>::new::<8,4>`. Each word of the search must appear in the
+// type them, as `<demo::config::Buffer<1, 0>>::new::<8, 4>` for
+// `Buffer<1,0>::new::<8,4>`. Each word of the search must appear in the
 // function's name or in its file's.
 function fnMatches(f, q) {
   if (!q) return true;
@@ -2354,8 +2354,8 @@ function genericArgLists(name) {
   return lists;
 }
 // A function's identity across its compiled copies: its name with the
-// generic arguments left out, so `<a::EsConfig<0, 0>>::new::<4, 4>` and
-// `<a::EsConfig<1, 0>>::new::<8, 4>` are both `<a::EsConfig<>>::new::<>`.
+// generic arguments left out, so `<a::Buffer<0, 0>>::new::<4, 4>` and
+// `<a::Buffer<1, 0>>::new::<8, 4>` are both `<a::Buffer<>>::new::<>`.
 //
 // Only a generic's name is normalised: one whose qualified name -- set apart
 // from a C++ return type and parameter list -- has generic arguments. Any
@@ -2423,7 +2423,7 @@ function genericIdentity(name) {
 }
 // Whether `f` is LLVM's coverage record of a generic definition no copy was
 // built from: every generic argument in its name is `_`, as in
-// `<a::EsConfig<_, _>>::new::<_, _>`. It is no compiled copy, has no object
+// `<a::Buffer<_, _>>::new::<_, _>`. It is no compiled copy, has no object
 // code, and its counts are those of code that never existed.
 function isDefinitionRecord(f) {
   const lists = genericArgLists(f.name);
@@ -2535,7 +2535,7 @@ function renderSource(pane, f) {
       ? `This function has ${concrete} copies, one per set of generic parameters. ${isDefinitionRecord(f) ? 'This is the definition\'s own record, which no copy was built from.' : f.object ? 'The object code shown is this copy\'s.' : 'This copy\'s object code was not matched.'} "File total" is the file's count for each line, over every copy, so a line one copy ran is green though this copy never ran it.`
       : 'Another function shares these source lines, and the file\'s line counts are the sum of both. "This function" shows this one\'s own counts, which its object code was projected from.' },
       'counts: ', h('select', { 'aria-label': 'whose line counts the source shows', onchange: e => {
-        S.copyCounts = e.target.value; localStorage.setItem('sl-copy', S.copyCounts);
+        S.copyCounts = e.target.value; try { localStorage.setItem('sl-copy', S.copyCounts); } catch { /* private window */ }
         S.ownForRecord = e.target.value === 'this' ? f.id : null;
         pane.innerHTML = ''; renderSource(pane, f);
       } },
@@ -4450,21 +4450,26 @@ function openReview(f) {
     return;
   }
   const key = s2oKey(f); const existing = resFor(key) || {};
+  // A review whose object code is no longer the code compiled credits
+  // nothing: its notes are shown to start from, but its reviewer and date
+  // are not carried onto a review of other code (#23 review).
+  const stale = !!existing.key && !s2oOf(f);
   const m = $('#modal'); m.innerHTML = ''; m.classList.remove('hidden');
   const sel = h('select', {}, Object.entries(S2O).map(([k, v]) => h('option', { value: k, selected: existing.category === k }, `${k} · ${v}`)));
   const ta = h('textarea', { placeholder: 'What was compared, which constructs/gaps were examined, and the conclusion. Reference the object listing addresses where useful.' }, existing.justification || '');
-  const author = h('input', { value: existing.author || localStorage.getItem('sl-author') || '', placeholder: 'reviewer' });
-  const date = h('input', { value: existing.date || new Date().toISOString().slice(0, 10) });
+  const author = h('input', { value: (stale ? '' : existing.author) || localStorage.getItem('sl-author') || '', placeholder: 'reviewer' });
+  const date = h('input', { value: (stale ? '' : existing.date) || new Date().toISOString().slice(0, 10) });
   const o = f.object; const unresolved = unresolvedGaps(f);
   const cons = Object.entries(f.constructs || {}).map(([k, v]) => `${k}×${v}`).join(', ');
   const dlg = h('div', { class: 'dialog' },
     h('h3', {}, readOnly() ? 'Source-to-object review' : existing.key ? 'Edit source-to-object review' : 'Source-to-object traceability review'),
     h('div', { class: 'ctx' }, f.name, h('br'), o ? `${o.instrTotal} instructions · ${fnGaps(f).length} gap(s), ${unresolved} unresolved · constructs: ${cons || 'none'}` : 'no object code', h('br'), h('span', { class: 'muted' }, 'key: ' + key)),
+    stale ? h('div', { class: 'hint', style: 'color:var(--jus)' }, 'This review no longer credits the function: the code it was of has changed since. Its notes are shown to start from; saving records a new review of the object code compiled now.') : null,
     unresolved ? h('div', { class: 'hint', style: 'color:var(--jus)' }, `${unresolved} gap(s) are still unresolved — "analysed" normally requires every gap to carry a resolution.`) : null,
     h('label', {}, 'Verdict (CAST-12 / DO-178C 6.4.4.2.b)'), sel,
     h('label', {}, 'Analysis notes'), ta,
     h('div', { class: 'row' }, h('div', {}, h('label', {}, 'Reviewer'), author), h('div', {}, h('label', {}, 'Date'), date)),
-    h('div', { class: 'hint' }, 'Stored in the resolutions sidecar keyed by function name, so it survives re-ingest and applies across variants of the same sources only if the compiler and options are unchanged (4.4.2.c).'),
+    h('div', { class: 'hint' }, 'Stored in the resolutions sidecar under the function\u2019s symbol, file and source text, with the object code reviewed: it credits the function only while that code is what is compiled, so a change of compiler, options or source asks for it again (4.4.2.c).'),
     readOnlyNotice(),
     h('div', { class: 'actions' },
       existing.key && !readOnly() ? h('button', { class: 'ghost danger', onclick: async () => {
