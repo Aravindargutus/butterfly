@@ -340,13 +340,11 @@ jobs:
             --min-lines 75 --min-outcomes 70 --max-unresolved-gaps 40 \
             --no-regression examples/c/build/evidence.json
 
-      # Upload after validation: a storage quota failure must not prevent
-      # the Rust suites or documented workflow from running. Keep upload
-      # failures visible, and retain diagnostics even when a test fails.
-      # The screenshots are for debugging a failed browser check; they are not
-      # a check. A refused upload -- the account's artifact storage quota full,
-      # as on #368 -- must not fail a job whose every check passed, and a week
-      # is long enough to debug a run while keeping the quota from filling.
+      # Upload after validation: the screenshots are for debugging a failed
+      # browser check, not a check themselves. Run even when a test fails
+      # (`if: always()`), do not fail a passing job when the upload is refused
+      # (for example when the artifact storage quota is full), and keep the
+      # artifacts for 7 days so they cannot fill the quota again.
       - name: Keep the browser-check artifacts
         if: always()
         continue-on-error: true
