@@ -53,6 +53,13 @@ fn two_same_line_declarations_that_demangle_alike_keep_their_own_counts() {
     assert_eq!(base.functions.values().filter(|fp| fp.name == "step<int>(int)").count(), 2, "{:?}", base.functions.keys().collect::<Vec<_>>());
     let same = butterfly_ingest::baseline::compare(&base, &ev, "b.json");
     assert!(same.functions_source_changed.is_empty() && same.functions_object_changed.is_empty(), "{same:?}");
+    // a change to one of them alone is found, not overwritten by the other
+    let mut changed = ev.clone();
+    let i = changed.functions.iter().position(|f| f.name == "step<int>(int)" && f.col_start == Some(132)).unwrap();
+    changed.functions[i].object =
+        Some(ObjectFn { blocks: vec![Block { instrs: vec![Instr { mnemonic: "ret".into(), ..Default::default() }], ..Default::default() }], ..Default::default() });
+    let c = butterfly_ingest::baseline::compare(&base, &changed, "b.json");
+    assert_eq!(c.functions_object_changed, vec!["step<int>(int)".to_string()], "{c:?}");
     let _ = fs::remove_dir_all(d);
 }
 

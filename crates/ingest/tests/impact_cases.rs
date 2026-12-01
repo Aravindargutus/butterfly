@@ -613,6 +613,82 @@ fn i05n_a_saved_impact_is_stale_when_the_files_change() {
     assert!(impact::staleness(&imp, &moved, &r).is_some());
 }
 
+/// #23 review: gcov names an anonymous-namespace function by its bare
+/// symbol (no `unit.cpp:` prefix, no `_ZL`). It is file-local all the same:
+/// with b/unit.cpp deleted, b's review is not a/unit.cpp's.
+#[test]
+fn i05o_an_anonymous_namespace_symbol_is_file_local() {
+    use butterfly_model::S2oIndex;
+    let (name, m) = ("(anonymous namespace)::helper(int)", "_ZN12_GLOBAL__N_16helperEi");
+    let mut e = ev(2, &[("ABC-3: x", &["ABC-3"], &[])], true);
+    let mut b = e.files[0].clone();
+    b.display = "b/unit.cpp".into();
+    b.path = "/w/b/unit.cpp".into();
+    b.text = vec!["namespace { int helper(int x) { return x * 2; } }".into()];
+    b.function_ids = vec![1];
+    e.files[0].display = "a/unit.cpp".into();
+    e.files[0].path = "/w/a/unit.cpp".into();
+    e.files[0].text = vec!["namespace { int helper(int x) { return x + 1; } }".into()];
+    e.files[0].function_ids = vec![0];
+    e.files.push(b);
+    for (i, f) in e.functions.iter_mut().enumerate() {
+        f.name = name.into();
+        f.mangled = m.into();
+        (f.file_id, f.line_start, f.line_end, f.col_start, f.col_end) = (i, 1, 1, None, None);
+    }
+    let ix = S2oIndex::new(&e);
+    let b_review = butterfly_model::Resolution {
+        key: ix.key(1).into(),
+        category: "traceable".into(),
+        justification: "j".into(),
+        author: "a".into(),
+        date: "d".into(),
+        object: Some("b".repeat(64)),
+    };
+    let mut gone = ev(1, &[("ABC-4: delete b/unit.cpp", &["ABC-4"], &[])], true);
+    gone.files = vec![e.files[0].clone()];
+    gone.functions = vec![e.functions[0].clone()];
+    gone.functions[0].commits.clear();
+    gone.functions[0].object_fingerprint = Some("a".repeat(64));
+    let r = Resolutions { schema: RESOLUTIONS_SCHEMA.into(), entries: vec![b_review] };
+    let st: Vec<_> = of_kind(&impact::compute(&gone, &r).unwrap(), "stale-review").iter().map(|o| o.function_id).collect();
+    assert!(st.is_empty(), "false blocker on untouched a/unit.cpp: {st:?}");
+}
+
+/// #23 review: a review keyed by the file's display still names the file
+/// once another file is displayed alike and the key uses the path.
+#[test]
+fn i05p_a_key_names_its_file_by_display_or_path() {
+    use butterfly_model::{Resolution, S2oIndex, S2oOwner};
+    let mut e = ev(1, &[("ABC-1: unrelated", &["ABC-1"], &[])], true);
+    e.files[0].display = "src/lib.rs".into();
+    e.files[0].path = "/w/a/src/lib.rs".into();
+    e.functions[0].name = "<demo::Alerter>::update".into();
+    e.functions[0].mangled = "_RNvMNtCs1_4demo7AlerterB2_6update".into();
+    e.functions[0].object_fingerprint = Some("a".repeat(64));
+    let review = Resolution {
+        key: S2oIndex::new(&e).key(0).into(),
+        category: "traceable".into(),
+        justification: "j".into(),
+        author: "a".into(),
+        date: "d".into(),
+        object: Some("a".repeat(64)),
+    };
+    let res = Resolutions { schema: RESOLUTIONS_SCHEMA.into(), entries: vec![review] };
+    // rebuild: another file displayed alike joins; symbol and code change
+    let mut other = e.files[0].clone();
+    other.id = 1;
+    other.path = "/w/b/src/lib.rs".into();
+    other.function_ids = vec![];
+    e.files.push(other);
+    e.functions[0].mangled = "_RNvMNtCs9_4demo7AlerterB2_6update".into();
+    e.functions[0].object_fingerprint = Some("b".repeat(64));
+    let ix = S2oIndex::new(&e);
+    assert!(matches!(ix.resolve(&res.entries[0].key), S2oOwner::Unresolved(_)));
+    let o: Vec<_> = of_kind(&impact::compute(&e, &res).unwrap(), "stale-review").iter().map(|o| o.function_id).collect();
+    assert_eq!(o, vec![Some(0)], "changed code of the reviewed function is not reported");
+}
+
 /// #22 review: a saved impact is bound to the resolutions it was derived
 /// from, and a review's object fingerprint decides whether it is stale. Two
 /// sidecars differing only in that fingerprint -- or in having one at all --

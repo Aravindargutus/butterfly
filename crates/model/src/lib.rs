@@ -1807,11 +1807,12 @@ pub fn stable_symbol(m: &str) -> bool {
 }
 
 /// Whether a symbol is local to its file: an Itanium internal-linkage name
-/// (`_ZL…`), or a coverage name carrying its file (`unit.cpp:_ZL4stepi`).
+/// (`_ZL…`), one in an anonymous namespace (`_ZN12_GLOBAL__N_1…`, as gcov
+/// names it), or a coverage name carrying its file (`unit.cpp:_ZL4stepi`).
 /// Another file can define the same symbol, so it names a function only
 /// together with its file (#23 review).
 pub fn file_local_symbol(m: &str) -> bool {
-    m.contains(':') || m.trim_start_matches('_').starts_with("ZL")
+    m.contains(':') || m.trim_start_matches('_').starts_with("ZL") || m.contains("_GLOBAL__N")
 }
 
 /// Where source-to-object traceability reviews are recorded, for one
@@ -1850,8 +1851,9 @@ pub struct S2oIndex {
     /// code where the evidence omits it: what a change is detected with, so
     /// leaving the field out cannot hide one (#23 review).
     current: Vec<Option<String>>,
-    /// Each function's file as its key names it.
-    files: Vec<String>,
+    /// Each function's file as a key may name it: as displayed, and by path
+    /// (which a key uses once another file is displayed alike).
+    files: Vec<(String, String)>,
     owners: std::collections::HashMap<String, Vec<usize>>,
     /// Every function under `s2o:<name>`, the key an earlier Butterfly
     /// reviewed every function under, bounded as it was (`s2o:#<N>`).
@@ -1977,7 +1979,7 @@ impl S2oIndex {
         }
         let fingerprints = ev.functions.iter().map(|f| f.object_fingerprint.clone()).collect();
         let current = ev.functions.iter().map(|f| f.object_fingerprint.clone().or_else(|| object_fingerprint(f))).collect();
-        let files = ev.functions.iter().map(|f| file_of(f.file_id).to_string()).collect();
+        let files = ev.functions.iter().map(|f| ev.files.get(f.file_id).map(|fl| (fl.display.clone(), fl.path.clone())).unwrap_or_default()).collect();
         S2oIndex { keys, fingerprints, current, files, owners, by_name_key, by_symbol, by_name, by_name_hash, by_draft_key }
     }
 
@@ -2052,11 +2054,12 @@ impl S2oIndex {
     /// Whether `key` names function `id`'s file; `None` when the key names
     /// no file (an earlier Butterfly's `s2o:<name>`).
     fn names_file(&self, key: &str, id: usize) -> Option<bool> {
-        let file = self.files.get(id)?;
+        let (display, path) = self.files.get(id)?;
+        let either = [display.as_str(), path.as_str()];
         if let Some(hs) = key.strip_prefix("s2o:#") {
             let parts: Vec<&str> = hs.split('-').collect();
             return match parts[..] {
-                [_, _, f, _] => Some(f == format!("{:016x}", fnv1a64(file.as_bytes()))),
+                [_, _, f, _] => Some(either.iter().any(|file| f == format!("{:016x}", fnv1a64(file.as_bytes())))),
                 _ => None,
             };
         }
@@ -2064,7 +2067,7 @@ impl S2oIndex {
         if !at.starts_with("h:") {
             return None;
         }
-        Some(head.ends_with(&format!("|{file}")))
+        Some(either.iter().any(|file| !file.is_empty() && head.ends_with(&format!("|{file}"))))
     }
 
     /// Every function a `s2o:` key may be of, for staleness: `resolve`'s.

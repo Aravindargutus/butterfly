@@ -168,7 +168,7 @@ function stableSymbol(m) {
   return !(sym.startsWith('_R') || sym.startsWith('__R') || rustLegacy || sym.includes('Ul') || sym.includes('Ut') || sym.includes('$_'));
 }
 // `butterfly_model::file_local_symbol`: names a function only with its file.
-const fileLocalSymbol = m => m.includes(':') || m.replace(/^_+/, '').startsWith('ZL');
+const fileLocalSymbol = m => m.includes(':') || m.replace(/^_+/, '').startsWith('ZL') || m.includes('_GLOBAL__N');
 let _s2o = null, _s2oOf = null;
 const ownSymbol = g => g.mangled && g.mangled !== g.name ? g.mangled : '';
 function s2oIndex() {
@@ -4453,7 +4453,9 @@ function openReview(f) {
   // A review whose object code is no longer the code compiled credits
   // nothing: its notes are shown to start from, but its reviewer and date
   // are not carried onto a review of other code (#23 review).
-  const stale = !!existing.key && !s2oOf(f);
+  // Only a review of other object code is stale; one saved without a
+  // fingerprint, or under a key another function shares, is not.
+  const stale = !!existing.object && s2oCredited(f) && existing.object !== f.objectFingerprint;
   const m = $('#modal'); m.innerHTML = ''; m.classList.remove('hidden');
   const sel = h('select', {}, Object.entries(S2O).map(([k, v]) => h('option', { value: k, selected: existing.category === k }, `${k} · ${v}`)));
   const ta = h('textarea', { placeholder: 'What was compared, which constructs/gaps were examined, and the conclusion. Reference the object listing addresses where useful.' }, existing.justification || '');
