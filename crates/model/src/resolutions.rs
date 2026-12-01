@@ -126,6 +126,16 @@ impl Resolution {
         if !is_valid_date(&self.date) {
             return Err(format!("date {:?} is not a real YYYY-MM-DD date", self.date));
         }
+        // The object code a review was of (#22): only a review has one, and
+        // it is a SHA-256 (#23 review).
+        if let Some(fp) = &self.object {
+            if !is_s2o_review_key(&self.key) {
+                return Err("an object fingerprint is recorded only on a source-to-object review".into());
+            }
+            if fp.len() != 64 || !fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err(format!("object fingerprint {fp:?} is not 64 lowercase hex digits"));
+            }
+        }
         Ok(())
     }
 }
@@ -305,6 +315,19 @@ mod tests {
     }
     fn res(entries: Vec<Resolution>) -> Resolutions {
         Resolutions { schema: RESOLUTIONS_SCHEMA.into(), entries }
+    }
+
+    /// #23 review: a review's object fingerprint is a SHA-256, and only a
+    /// review carries one.
+    #[test]
+    fn an_object_fingerprint_is_a_reviews_sha256() {
+        let review = |object: &str| Resolution { category: "traceable".into(), object: Some(object.into()), ..entry("s2o:f|a.c|h:0000000000000000") };
+        review(&"a".repeat(64)).validate_fields().unwrap();
+        for bad in ["", "abc", &"A".repeat(64), &"g".repeat(64)] {
+            assert!(review(bad).validate_fields().unwrap_err().contains("64 lowercase hex"), "{bad:?}");
+        }
+        let gap = Resolution { object: Some("a".repeat(64)), ..entry("f@line@1") };
+        assert!(gap.validate_fields().unwrap_err().contains("only on a source-to-object review"));
     }
 
     /// One function with one gap, one branch, one decision (one condition),

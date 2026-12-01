@@ -96,7 +96,7 @@ pub fn render(ev: &Evidence, res: &Resolutions, reqs: Option<&butterfly_model::r
 
 /// Why a saved source-to-object review credits no function.
 fn s2o_unmatched_why(s2o: &butterfly_model::S2oIndex, e: &Resolution) -> &'static str {
-    if s2o.object_changed(e).is_some() {
+    if !s2o.object_changed(e).is_empty() {
         "the object code has changed since it was reviewed"
     } else if s2o.owner(&e.key).is_some() && e.object.is_none() {
         "saved without a record of the object code reviewed, so it cannot be verified"

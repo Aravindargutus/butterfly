@@ -101,6 +101,10 @@ pub fn evidence_digest(ev: &Evidence) -> String {
     fold(serde_json::to_vec(&ev.image).unwrap_or_default());
     fold(serde_json::to_vec(&ev.baseline).unwrap_or_default());
     fold(serde_json::to_vec(&ev.requirements_universe).unwrap_or_default());
+    // compute() keys each review by its function's file, as displayed, and
+    // the hash of its source text: a re-ingest that changes either changes
+    // whose review is whose (#23 review).
+    fold(serde_json::to_vec(&ev.files).unwrap_or_default());
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -382,15 +386,20 @@ pub fn compute(ev: &Evidence, res: &Resolutions) -> Result<Impact, String> {
         // reviewed is stale whatever the change history says: a source move
         // changes `return __LINE__`'s instructions with no line of it
         // changed (#22 review). Once per function, if git names it too.
-        let recompiled = if butterfly_model::resolutions::is_s2o_review_key(&r.key) { s2o.object_changed(r) } else { None };
+        let review = butterfly_model::resolutions::is_s2o_review_key(&r.key);
+        let recompiled = if review { s2o.object_changed(r) } else { Vec::new() };
         let mut owners: Vec<usize> = key_owners(&r.key, ev, &gap_owner, &name_owners, &s2o).into_iter().filter(|o| is_changed.contains(o)).collect();
-        if let Some(i) = recompiled.filter(|i| !owners.contains(i)) {
-            owners.push(i);
+        for &i in &recompiled {
+            if !owners.contains(&i) {
+                owners.push(i);
+            }
         }
         for owner in owners {
-            if r.key.starts_with("s2o:") {
+            // the same test as above: a coverage-gap key of a C++ function
+            // in a namespace `s2o::` is a resolution, not a review (#23 review)
+            if review {
                 let detail = match s2o.resolve(&r.key) {
-                    _ if recompiled == Some(owner) => format!(
+                    _ if recompiled.contains(&owner) => format!(
                         "source-to-object review ({}, {}) is of object code this function no longer compiles to -- its instructions or control flow have changed since -- and must be redone",
                         r.category, r.author
                     ),

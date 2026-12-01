@@ -517,6 +517,82 @@ fn i05j_a_review_is_stale_when_its_object_code_changes_with_no_line_changed() {
     assert!(of_kind(&impact::compute(&e, &legacy).unwrap(), "stale-review").is_empty());
 }
 
+/// #23 review: a Rust function's symbol is numbered by declaration order,
+/// so it identifies nothing across builds. When its symbol and object code
+/// change with no line changed, the review's key names no function's key
+/// now and resolves only by name; the function's changed code is still a
+/// stale review. One that still compiles to the reviewed code is not.
+#[test]
+fn i05l_an_unresolved_review_is_stale_when_its_candidates_code_changed() {
+    use butterfly_model::{Resolution, S2oIndex, S2oOwner};
+    let mut e = ev(1, &[("ABC-1: unrelated", &["ABC-1"], &[])], true);
+    e.functions[0].name = "<demo::Alerter>::update".into();
+    e.functions[0].mangled = "_RNvMNtCs1_4demo7AlerterB2_6update".into();
+    e.functions[0].object_fingerprint = Some("a".repeat(64));
+    let review = Resolution {
+        key: S2oIndex::new(&e).key(0).into(),
+        category: "traceable".into(),
+        justification: "j".into(),
+        author: "a".into(),
+        date: "d".into(),
+        object: Some("a".repeat(64)),
+    };
+    let res = Resolutions { schema: RESOLUTIONS_SCHEMA.into(), entries: vec![review] };
+    // rebuilt: another crate disambiguator, other instructions
+    e.functions[0].mangled = "_RNvMNtCs9_4demo7AlerterB2_6update".into();
+    e.functions[0].object_fingerprint = Some("b".repeat(64));
+    assert!(matches!(S2oIndex::new(&e).resolve(&res.entries[0].key), S2oOwner::Unresolved(_)));
+    let o: Vec<_> = of_kind(&impact::compute(&e, &res).unwrap(), "stale-review").iter().map(|o| o.function_id).collect();
+    assert_eq!(o, vec![Some(0)], "the changed code is a stale review");
+    // the same code under the new symbol: nothing to redo
+    e.functions[0].object_fingerprint = Some("a".repeat(64));
+    assert!(of_kind(&impact::compute(&e, &res).unwrap(), "stale-review").is_empty());
+}
+
+/// #23 review: evidence that leaves out a function's objectFingerprint
+/// still has its object code, and a change to it is still found.
+#[test]
+fn i05m_an_omitted_fingerprint_does_not_hide_a_change() {
+    use butterfly_model::{Block, Instr, ObjectFn, Resolution, S2oIndex};
+    let mut e = ev(1, &[("ABC-1: unrelated", &["ABC-1"], &[])], true);
+    let code = |op: &str| ObjectFn {
+        blocks: vec![Block { instrs: vec![Instr { mnemonic: "mov".into(), operands: op.into(), ..Default::default() }], ..Default::default() }],
+        ..Default::default()
+    };
+    e.functions[0].object = Some(code("w0, #1"));
+    let was = butterfly_model::object_fingerprint(&e.functions[0]).unwrap();
+    let res = Resolutions {
+        schema: RESOLUTIONS_SCHEMA.into(),
+        entries: vec![Resolution {
+            key: S2oIndex::new(&e).key(0).into(),
+            category: "traceable".into(),
+            justification: "j".into(),
+            author: "a".into(),
+            date: "d".into(),
+            object: Some(was),
+        }],
+    };
+    e.functions[0].object = Some(code("w0, #2"));
+    e.functions[0].object_fingerprint = None;
+    e.validate().unwrap();
+    let o: Vec<_> = of_kind(&impact::compute(&e, &res).unwrap(), "stale-review").iter().map(|o| o.function_id).collect();
+    assert_eq!(o, vec![Some(0)]);
+}
+
+/// #23 review: whose review is whose depends on each function's file as
+/// displayed and its source text, so a saved impact is stale when they
+/// change.
+#[test]
+fn i05n_a_saved_impact_is_stale_when_the_files_change() {
+    let e = ev(1, ONE_TICKETED, true);
+    let r = res(&[]);
+    let imp = impact::compute(&e, &r).unwrap();
+    assert!(impact::staleness(&imp, &e, &r).is_none());
+    let mut moved = e.clone();
+    moved.files[0].display = "elsewhere/a.c".into();
+    assert!(impact::staleness(&imp, &moved, &r).is_some());
+}
+
 /// #22 review: a saved impact is bound to the resolutions it was derived
 /// from, and a review's object fingerprint decides whether it is stale. Two
 /// sidecars differing only in that fingerprint -- or in having one at all --

@@ -1827,8 +1827,13 @@ pub fn stable_symbol(m: &str) -> bool {
 /// resolutions validator all use this one index.
 pub struct S2oIndex {
     keys: Vec<String>,
-    /// Each function's `object_fingerprint`, as the evidence records it.
+    /// Each function's `object_fingerprint`, as the evidence records it:
+    /// what a review is credited against.
     fingerprints: Vec<Option<String>>,
+    /// Each function's fingerprint as recorded, or computed from its object
+    /// code where the evidence omits it: what a change is detected with, so
+    /// leaving the field out cannot hide one (#23 review).
+    current: Vec<Option<String>>,
     owners: std::collections::HashMap<String, Vec<usize>>,
     /// Every function under `s2o:<name>`, the key an earlier Butterfly
     /// reviewed every function under, bounded as it was (`s2o:#<N>`).
@@ -1951,7 +1956,8 @@ impl S2oIndex {
             }
         }
         let fingerprints = ev.functions.iter().map(|f| f.object_fingerprint.clone()).collect();
-        S2oIndex { keys, fingerprints, owners, by_name_key, by_symbol, by_name, by_name_hash, by_draft_key }
+        let current = ev.functions.iter().map(|f| f.object_fingerprint.clone().or_else(|| object_fingerprint(f))).collect();
+        S2oIndex { keys, fingerprints, current, owners, by_name_key, by_symbol, by_name, by_name_hash, by_draft_key }
     }
 
     /// The key function `id` is reviewed under.
@@ -1992,16 +1998,29 @@ impl S2oIndex {
         self.owner(&r.key).is_some_and(|i| r.object.is_some() && r.object.as_deref() == self.fingerprint(i))
     }
 
-    /// The function whose object code has changed since `r` reviewed it: the
-    /// one the review is identified as of, when both the review and the
-    /// evidence record a fingerprint and they differ. A source move can do
-    /// this with no line of the function changed (`return __LINE__`), so it
-    /// is a stale review whatever the change history says.
-    pub fn object_changed(&self, r: &Resolution) -> Option<usize> {
-        let S2oOwner::Identified(i) = self.resolve(&r.key) else { return None };
-        match (r.object.as_deref(), self.fingerprint(i)) {
-            (Some(was), Some(now)) if was != now => Some(i),
-            _ => None,
+    /// The functions whose object code has changed since `r` reviewed it. A
+    /// source move can do this with no line of the function changed
+    /// (`return __LINE__`), so it is a stale review whatever the change
+    /// history says.
+    ///
+    /// The one the review is identified as of, when its code is not the
+    /// code reviewed. Where the key no longer says which function it was of
+    /// -- a Rust symbol, a C++ lambda's, after its text or symbol changed --
+    /// every function it may have been of whose code differs, unless one of
+    /// them still compiles to the code reviewed (#23 review). The evidence's
+    /// fingerprint is computed where it omits one.
+    pub fn object_changed(&self, r: &Resolution) -> Vec<usize> {
+        let Some(was) = r.object.as_deref() else { return Vec::new() };
+        let now = |i: usize| self.current.get(i).and_then(|f| f.as_deref());
+        match self.resolve(&r.key) {
+            S2oOwner::Identified(i) => now(i).filter(|n| *n != was).map(|_| vec![i]).unwrap_or_default(),
+            S2oOwner::Unresolved(ids) => {
+                if ids.iter().any(|&i| now(i) == Some(was)) {
+                    return Vec::new();
+                }
+                ids.into_iter().filter(|&i| now(i).is_some()).collect()
+            }
+            S2oOwner::Nothing => Vec::new(),
         }
     }
 
