@@ -276,6 +276,8 @@ pub fn discover_artifacts(dir: &Path) -> Result<(IngestOptions, Option<PathBuf>)
     }
     opts.objects.sort();
     opts.stack_usage.sort();
+    // in a stable order, like the other discovered inputs (#21 review)
+    skipped.sort_by(|a, b| a.0.cmp(&b.0));
     opts.instrumented_skipped = skipped;
     opts.found_by_name = [opts.changes.clone(), opts.baseline.clone(), coverage.clone(), opts.build_info.clone(), opts.config.clone(), opts.trace.clone()]
         .into_iter()
@@ -715,6 +717,15 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         "Source coverage comes from an instrumented build; the object code shown is the non-instrumented build of the same sources.".to_string(),
     ];
 
+    let by_name = |p: &Path, flag: &'static str| opts.found_by_name.iter().any(|f| f == p).then_some(flag);
+    // build-info is read once, as any other input found by name (never
+    // through a link), and the same text serves the Monarch tools check and
+    // the build record below (#21 review).
+    let build_info_text: Option<String> = match &opts.build_info {
+        Some(bi) => Some(read_input(bi, limits::Kind::Auxiliary, &lim, by_name(bi, "--build-info"))?),
+        None => None,
+    };
+
     // --- a Monarch run's per-test profiles (#20) --------------------------
     // Read first: when given, they are the coverage, and the exports made
     // from them stand in for a coverage export and per-test exports below.
@@ -749,21 +760,14 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
                 // find_llvm_tool reads BUTTERFLY_LLVM_BIN itself
                 (None, Some(_), _) => None,
                 (None, None, Some(d)) => {
-                    if !d.join("llvm-profdata").is_file() {
-                        bail!(
-                            "LLVM_BIN names {}, which has no llvm-profdata. butterfly uses the tools you configured or none: it does not fall back to another copy.",
-                            d.display()
-                        );
+                    if let Some(missing) = ["llvm-profdata", "llvm-cov"].into_iter().find(|t| !d.join(t).is_file()) {
+                        bail!("LLVM_BIN names {}, which has no {missing}. butterfly uses the tools you configured or none: it does not fall back to another copy.", d.display());
                     }
                     Some(d)
                 }
                 (None, None, None) => None,
             };
-            let recorded = opts
-                .build_info
-                .as_ref()
-                .and_then(|bi| limits::read_bounded_string(bi, limits::Kind::Auxiliary, &lim).ok())
-                .and_then(|t| t.lines().find_map(|l| l.strip_prefix("llvm_bin=").map(|v| v.trim().to_string())).filter(|v| !v.is_empty()));
+            let recorded = build_info_text.as_deref().and_then(|t| t.lines().find_map(|l| l.strip_prefix("llvm_bin=").map(|v| v.trim().to_string())).filter(|v| !v.is_empty()));
             let prepared = monarch_cov::prepare(&r, dir, &binaries, tools_dir.as_deref(), &lim)?;
             if let (Some(rec), Some((tool, _))) = (&recorded, prepared.tools.first()) {
                 let ran = Path::new(&tool.path).parent().map(|p| p.display().to_string()).unwrap_or_default();
@@ -801,7 +805,6 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     // --- project configuration -----------------------------------------------
     // A config found beside the sources or the export is found by its name,
     // and read as such (#341).
-    let by_name = |p: &Path, flag: &'static str| opts.found_by_name.iter().any(|f| f == p).then_some(flag);
     let (cfg_path, cfg_by_name) = match opts.config.clone() {
         Some(p) => {
             let n = by_name(&p, "--config");
@@ -1350,8 +1353,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     if let (Some(p), Some(t)) = (&cfg_path, &cfg_text) {
         inputs.push(artifact("config", p, t.as_bytes()));
     }
-    if let Some(bi) = &opts.build_info {
-        let t = read_input(bi, limits::Kind::Auxiliary, &lim, by_name(bi, "--build-info"))?;
+    if let (Some(bi), Some(t)) = (&opts.build_info, &build_info_text) {
         inputs.push(artifact("build-info", bi, t.as_bytes()));
         for line in t.lines() {
             if let Some((k, v)) = line.split_once('=') {
@@ -3248,11 +3250,17 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
             let name = if *n == 1 { base } else { format!("{base} ({n})") };
             pertest::attribute(&ev, ev.tests.len(), &name, tp, &text).map(|(run, matches)| (run, matches, text))
         });
+        // A Monarch test's export lives in a private directory removed after
+        // the ingest, under a name that changes every run: it is named by
+        // its test instead, in the run and the provenance alike, so the
+        // evidence is the same from one ingest to the next (#21 review).
+        let label = opts.test_names.get(i).map(|id| format!("llvm-cov export of Monarch test {id}'s profile"));
         match outcome {
-            Ok((run, matches, text)) => {
+            Ok((mut run, matches, text)) => {
                 let mut a = artifact("coverage-per-test", tp, text.as_bytes());
-                if let Some(id) = opts.test_names.get(i) {
-                    a.path = format!("llvm-cov export of Monarch test {id}'s profile");
+                if let Some(l) = &label {
+                    a.path = l.clone();
+                    run.path = l.clone();
                 }
                 ev.provenance.inputs.push(a);
                 let id = run.id;
@@ -3263,7 +3271,11 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
                 // what makes that true (#48).
                 pertest::apply_vector_matches(&mut ev, id, &matches);
             }
-            Err(e) => test_caveats.push(format!("test `{}` ({}): {e}", pertest::name_for(tp), tp.display())),
+            Err(e) => {
+                let name = opts.test_names.get(i).cloned().unwrap_or_else(|| pertest::name_for(tp));
+                let place = label.unwrap_or_else(|| tp.display().to_string());
+                test_caveats.push(format!("test `{name}` ({place}): {e}"));
+            }
         }
     }
     // the reverse index the viewer and the requirements matrix both want

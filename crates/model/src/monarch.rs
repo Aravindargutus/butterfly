@@ -443,7 +443,6 @@ pub(crate) fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-
 /// Whether a test's coverage decision is the one ingest gives its profile
 /// (#21 review): the reason follows from the profile's state, whether it
 /// exited, is in its own test's directory and is fork-free, so a decision

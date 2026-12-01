@@ -168,7 +168,10 @@ pub fn prepare(results: &TestResults, dir: &Path, binaries: &[PathBuf], llvm_bin
     // every export reads (#20 review).
     let mut binary: Option<(Vec<u8>, InputArtifact)> = None;
     for b in binaries {
-        let bytes = limits::read_bounded(b, Kind::Object, lim).map_err(|e| anyhow::anyhow!("{e}"))?;
+        // found by discovery, so read as discovery reads: never through a
+        // symlink or hard link (#21 review)
+        let f = crate::fsauth::open_discovered(b).with_context(|| format!("{}: cannot be read as a single-name regular file", b.display()))?;
+        let bytes = limits::read_bounded_from(f, b, Kind::Object, lim).map_err(|e| anyhow::anyhow!("{e}"))?;
         if sha_hex(&bytes) == results.executable_sha256 {
             let input = InputArtifact { role: "coverage-binary".into(), path: b.display().to_string(), sha256: results.executable_sha256.clone(), bytes: bytes.len() as u64 };
             binary = Some((bytes, input));
@@ -286,6 +289,8 @@ pub fn prepare(results: &TestResults, dir: &Path, binaries: &[PathBuf], llvm_bin
         let text = run_tool(&cov, &[OsStr::new("export"), OsStr::new("-format=text"), OsStr::new(&instr), binary.as_os_str()], cap)?;
         std::fs::write(out, text).with_context(|| format!("cannot write {}", out.display()))
     };
+    // the binary as the build has it, not the private copy removed after
+    let built = prepared.inputs[0].path.clone();
     let merge = |inputs: &[&Path], out: &Path| -> Result<()> {
         let mut args: Vec<&OsStr> = vec![OsStr::new("merge"), OsStr::new("-sparse")];
         args.extend(inputs.iter().map(|p| p.as_os_str()));
@@ -294,7 +299,7 @@ pub fn prepare(results: &TestResults, dir: &Path, binaries: &[PathBuf], llvm_bin
             format!(
                 "llvm-profdata could not read the profiles; a raw profile's format version must be one this llvm-profdata ({}) reads, so it must come from the toolchain that built {}",
                 profdata.display(),
-                binary.display()
+                built
             )
         })
     };

@@ -1103,10 +1103,12 @@ fn profiles_section(o: &mut String, ev: &butterfly_model::Evidence, tr: &butterf
         esc(&run.directory),
         esc(&tr.path),
         esc(binary.map_or("?", |b| b.path.as_str())),
-        binary.map_or(String::new(), |b| b.sha256.chars().take(12).collect()),
+        esc(&binary.map_or(String::new(), |b| b.sha256.chars().take(12).collect())),
         if tools.is_empty() { "tools not recorded".to_string() } else { tools.join(" and ") }
     );
-    let not: Vec<&butterfly_model::monarch::TestResult> = tr.tests.iter().filter(|t| t.coverage.as_ref().is_some_and(|c| !c.eligible)).collect();
+    // Not attributed: ineligible, or eligible but its export was refused
+    // (said in the caveats) -- both are listed (#21 review).
+    let not: Vec<&butterfly_model::monarch::TestResult> = tr.tests.iter().filter(|t| t.coverage.as_ref().is_some_and(|c| c.test_run.is_none())).collect();
     if !not.is_empty() {
         let _ = write!(o, "<table><tr><th>test</th><th>in the aggregate</th><th>not attributed because</th></tr>");
         for t in not {
@@ -1116,7 +1118,7 @@ fn profiles_section(o: &mut String, ev: &butterfly_model::Evidence, tr: &butterf
                 "<tr><td><code>{}</code></td><td>{}</td><td>{}</td></tr>",
                 esc(&t.id),
                 if c.in_aggregate { "yes" } else { "no" },
-                esc(&profile_reason(c.reason.as_deref().unwrap_or("")))
+                if c.eligible { "eligible, but its export was not attributed (see the caveats)".to_string() } else { esc(&profile_reason(c.reason.as_deref().unwrap_or(""))) }
             );
         }
         let _ = write!(o, "</table>");
