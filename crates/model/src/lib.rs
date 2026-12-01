@@ -2039,6 +2039,18 @@ impl Evidence {
                         chk!(format!("changes.impact.byTicket[{i}].obligations"), *x, no);
                     }
                 }
+                // A discharge names the function, the run by its digest, and
+                // the passing tests; one without them discharges nothing
+                // anyone can check (#19 review).
+                for (i, d) in im.discharged.iter().enumerate() {
+                    chk!(format!("changes.impact.discharged[{i}].functionId"), d.function_id, nfn);
+                    if d.tests.is_empty() || d.tests.iter().any(|t| t.trim().is_empty()) {
+                        return Err(format!("changes.impact.discharged[{i}]: names no passing test, or a blank one"));
+                    }
+                    if !monarch::is_sha256(&d.monarch_sha256) {
+                        return Err(format!("changes.impact.discharged[{i}].monarchSha256: {:?} is not a SHA-256 digest", d.monarch_sha256));
+                    }
+                }
             }
         } else if let Some((i, f)) = self.functions.iter().enumerate().find(|(_, f)| !f.commits.is_empty()) {
             return Err(format!("functions[{i}] `{}` has commits but evidence has no `changes`", f.name));
