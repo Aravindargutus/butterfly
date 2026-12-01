@@ -413,7 +413,14 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
                             "`{}` cites it, and Monarch's verdict is {}{}",
                             mt.id,
                             mt.status.as_str(),
-                            mt.disposition.as_ref().map(|d| format!(" (explained by {}, {}: {})", d.reviewer, d.date, d.explanation)).unwrap_or_default()
+                            mt.disposition
+                                .as_ref()
+                                .map(|d| if d.legacy {
+                                    format!(" (explained, reviewer and date not kept: {})", d.explanation)
+                                } else {
+                                    format!(" (explained by {}, {}: {})", d.reviewer, d.date, d.explanation)
+                                })
+                                .unwrap_or_default()
                         ),
                     });
                 }
