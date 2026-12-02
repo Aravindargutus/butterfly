@@ -9,3 +9,7 @@ tests = ["ui/showcase_build.test.cjs"]
 [BF-DOCS-001]
 statement = "The README support-matrix table shall render every cell as written on GitHub: a pipe shall not end a cell early, and a backslash shall appear as itself both in prose and inside code spans, and nothing in a row's name shall change how the row's id renders in the same cell."
 tests = ["ui/matrix_docs.test.cjs"]
+
+[BF-CI-002]
+statement = "The CI test job's upload of the browser-check screenshots shall run whether or not a check failed, shall not fail the job when the upload is refused (for example when the account's artifact storage quota is full), and shall keep the uploaded artifacts for 7 days."
+tests = ["crates/ingest/tests/ci_budget.rs"]

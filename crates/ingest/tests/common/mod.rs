@@ -81,5 +81,60 @@ pub fn evidence(files: Vec<SourceFile>, functions: Vec<Function>) -> Evidence {
         ozone_report: None,
         baseline: None,
         changes: None,
+        test_results: None,
+    }
+}
+
+/// Monarch results for the phase 3 cases (#18): `tests` as
+/// `(id, requirements, status)`, bound to the build or not.
+#[allow(dead_code)]
+pub fn monarch(tests: &[(&str, &[&str], butterfly_model::monarch::TestStatus)], bound: bool) -> butterfly_model::monarch::TestResults {
+    use butterfly_model::monarch::*;
+    TestResults {
+        schema: MONARCH_SCHEMA.into(),
+        path: "r.jsonl".into(),
+        sha256: "d".repeat(64),
+        monarch_version: "0.1.0".into(),
+        mode: "development".into(),
+        executable_path: "/w/t".into(),
+        executable_sha256: "a".repeat(64),
+        execution: None,
+        config_id: None,
+        environment: None,
+        inputs: vec![],
+        registered_tests: tests.len() as u64 + 1,
+        target: "aarch64-apple-darwin".into(),
+        rustc_version: "rustc 1.97.1".into(),
+        revision: None,
+        revision_modified: None,
+        started_utc: String::new(),
+        finished_utc: String::new(),
+        tests: tests
+            .iter()
+            .enumerate()
+            .map(|(i, (id, reqs, status))| TestResult {
+                id: id.to_string(),
+                file: "tests/t.rs".into(),
+                line: i as u32 + 1,
+                requirements: reqs.iter().map(|r| r.to_string()).collect(),
+                test_cases: vec![],
+                test_type: "normal".into(),
+                method: "low_level".into(),
+                status: *status,
+                duration_ms: 1,
+                message: None,
+                disposition: None,
+            })
+            .collect(),
+        verdict: "pass".into(),
+        // a filtered run, with one registered test not executed
+        complete: false,
+        not_executed: vec!["t::skipped".into()],
+        unexplained: 0,
+        binding: Some(if bound {
+            Binding { executable: Bound::Matches, revision: Bound::Matches }
+        } else {
+            Binding { executable: Bound::Differs { butterfly: "b".repeat(64), monarch: "a".repeat(64) }, revision: Bound::Matches }
+        }),
     }
 }

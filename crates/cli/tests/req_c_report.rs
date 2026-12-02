@@ -134,15 +134,16 @@ fn the_report_defaults_to_butterfly_report_html_in_the_working_directory() {
     assert!(cwd.join("butterfly-report.html").is_file(), "{err}");
 }
 
-// Handbook "The report": "Thirteen sections, numbered in the order they appear: summary against table
-// A-7, requirements coverage, the analysis baseline, build and provenance with input hashes, functions,
+// Handbook "The report": "Up to fourteen sections, numbered in the order they appear: summary against
+// table A-7, requirements coverage, requirements-based test results from Monarch, the analysis baseline, build and provenance with input hashes, functions,
 // compiler-generated code, gaps and their resolutions, coverage justifications ..., source-to-object
 // traceability with CAST-12 sample adequacy, dead-code candidates and the image, stack usage, change
 // impact, and caveats."
 // README.md:541 "butterfly report ... # §2 of the report" is the requirements matrix.
 #[test]
-fn with_every_conditional_section_present_there_are_thirteen_in_the_documented_order() {
-    let Some((d, ev)) = evidence("thirteen", &[]) else { return };
+fn with_every_conditional_section_present_there_are_fourteen_in_the_documented_order() {
+    let results = monarch_results(&tmp("fourteen-results"));
+    let Some((d, ev)) = evidence("fourteen", &["--monarch-results", results.to_str().unwrap()]) else { return };
     let (code, _, err) = changes(&d, &ev);
     assert_eq!(code, 0, "changes: {err}");
     let (code, html, err) = report(&d, &ev, &["--resolutions", &write_empty_sidecar(&d)]);
@@ -151,6 +152,7 @@ fn with_every_conditional_section_present_there_are_thirteen_in_the_documented_o
     let want = [
         "Summary",
         "Requirements coverage",
+        "Requirements-based test results (Monarch)",
         "baseline",
         "provenance",
         "Functions",
@@ -163,7 +165,7 @@ fn with_every_conditional_section_present_there_are_thirteen_in_the_documented_o
         "Change impact",
         "Caveats",
     ];
-    assert_eq!(h.len(), 13, "{h:?}");
+    assert_eq!(h.len(), 14, "{h:?}");
     for (i, ((n, title), key)) in h.iter().zip(want).enumerate() {
         assert_eq!(*n, i + 1, "numbered in order: {h:?}");
         assert!(title.to_lowercase().contains(&key.to_lowercase()), "section {} is {key}: {title}", i + 1);
@@ -171,6 +173,19 @@ fn with_every_conditional_section_present_there_are_thirteen_in_the_documented_o
     // README.md:1357-1358 "provenance and input hashes"
     let prov = section(&html, "Build and provenance");
     assert!(prov.contains("sha256") || prov.chars().filter(|c| c.is_ascii_hexdigit()).count() > 64, "input hashes are listed");
+}
+
+/// A one-test Monarch results file, so the report carries its section.
+fn monarch_results(d: &Path) -> PathBuf {
+    std::fs::create_dir_all(d).unwrap();
+    let records = [
+        serde_json::json!({"record": "header", "schema": "monarch-result/1", "monarch_version": "0.1.0", "rustc_version": "rustc 1.97.1", "target": "aarch64-apple-darwin", "host_os": "macos", "mode": "development", "started_utc": "2026-11-27T10:00:00Z", "registered_tests": 1, "executable": {"path": "/work/t", "sha256": "a".repeat(64)}, "inputs": [], "operator": {"name": "engineer", "source": "option"}, "revision": {"available": false}}),
+        serde_json::json!({"record": "test", "id": "t::one", "file": "t.rs", "line": 1, "requirements": ["REQ-1"], "test_type": "normal", "method": "low_level", "coupling": [], "test_cases": [], "tags": [], "expect_crash": false, "timeout_ms": 1000, "status": "pass", "duration_ms": 1, "checks": [], "captures": [], "stdout": {"text": "", "truncated": false}, "stderr": {"text": "", "truncated": false}}),
+        serde_json::json!({"record": "summary", "executed": 1, "counts": {"pass": 1, "fail": 0, "panic": 0, "timeout": 0, "crash": 0}, "not_executed": [], "complete": true, "unexplained": 0, "unused_dispositions": [], "verdict": "pass", "finished_utc": "2026-11-27T10:00:01Z"}),
+    ];
+    let p = d.join("monarch.jsonl");
+    std::fs::write(&p, records.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+    p
 }
 
 fn write_empty_sidecar(d: &Path) -> String {

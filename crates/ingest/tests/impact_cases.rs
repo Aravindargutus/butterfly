@@ -1075,3 +1075,125 @@ fn a_changed_global_relationship_invalidates_the_cached_impact() {
     let reason = impact::staleness(&imp, &e2, &r).expect("a changed global reader with the same provenance/HEAD must invalidate the cache");
     assert!(reason.contains("evidence"), "{reason}");
 }
+
+// ============================================ Monarch discharges retests (#18)
+
+use butterfly_model::monarch::{Disposition, TestStatus};
+
+fn discharged(imp: &Impact) -> Vec<(usize, &str, Vec<String>)> {
+    imp.discharged.iter().map(|d| (d.function_id, d.requirement.as_str(), d.tests.clone())).collect()
+}
+
+/// `common::monarch`'s run with every registered test executed.
+fn complete(mut tr: butterfly_model::monarch::TestResults) -> butterfly_model::monarch::TestResults {
+    tr.registered_tests = tr.tests.len() as u64;
+    tr.not_executed.clear();
+    tr.complete = true;
+    tr
+}
+
+#[test]
+fn i40_bound_passing_results_discharge_the_retest() {
+    let mut e = ev(2, &[("ABC-1: change f0 f1", &["ABC-1"], &[0, 1])], true);
+    e.test_results = Some(complete(common::monarch(&[("t::a", &["LLR-0"], TestStatus::Pass), ("t::b", &["LLR-0"], TestStatus::Pass)], true)));
+    let imp = impact::compute(&e, &res(&[])).unwrap();
+    assert_eq!(discharged(&imp), vec![(0, "LLR-0", vec!["t::a".to_string(), "t::b".to_string()])]);
+    assert!(kinds(&imp, 0).is_empty(), "f0's retest is no longer open");
+    // f1's requirement has no Monarch test: still open, and says so
+    let o = of_kind(&imp, "retest-requirement");
+    assert_eq!(o.len(), 1);
+    assert_eq!(o[0].requirement.as_deref(), Some("LLR-1"));
+    assert!(o[0].detail.ends_with("no test in the Monarch run cites it"), "{}", o[0].detail);
+    assert_eq!(imp.by_kind.get("retest-requirement"), Some(&1), "only the open one is counted");
+    assert!(impact::fails(&imp, Level::Any), "f1 is still open");
+    assert_eq!(imp.discharged[0].monarch_sha256, "d".repeat(64));
+}
+
+/// A saved impact depends on the Monarch results that discharged its
+/// retests, so changing them -- another run, or its binding -- makes it
+/// stale (review of #19).
+#[test]
+fn i45_a_saved_impact_is_stale_when_the_monarch_results_change() {
+    let mut e = ev(1, ONE_TICKETED, true);
+    e.test_results = Some(complete(common::monarch(&[("t::a", &["LLR-0"], TestStatus::Pass)], true)));
+    let r = res(&[]);
+    let imp = impact::compute(&e, &r).unwrap();
+    assert!(impact::staleness(&imp, &e, &r).is_none());
+    let mut unbound = e.clone();
+    unbound.test_results = Some(complete(common::monarch(&[("t::a", &["LLR-0"], TestStatus::Pass)], false)));
+    assert!(impact::staleness(&imp, &unbound, &r).is_some(), "an unbound run discharges nothing: the saved impact is stale");
+    let mut failing = e.clone();
+    failing.test_results = Some(complete(common::monarch(&[("t::a", &["LLR-0"], TestStatus::Fail)], true)));
+    assert!(impact::staleness(&imp, &failing, &r).is_some());
+}
+
+/// A saved discharge is checked on load like the rest of the impact.
+#[test]
+fn i46_a_malformed_discharge_is_refused_on_load() {
+    let mut e = ev(1, ONE_TICKETED, true);
+    e.test_results = Some(complete(common::monarch(&[("t::a", &["LLR-0"], TestStatus::Pass)], true)));
+    let imp = impact::compute(&e, &res(&[])).unwrap();
+    assert_eq!(imp.discharged.len(), 1);
+    e.changes.as_mut().unwrap().impact = Some(imp);
+    // the fixture's results have no provenance input; the impact is what is checked
+    e.test_results = None;
+    e.validate().unwrap();
+    type Break = fn(&mut butterfly_model::Discharge);
+    let broken: [(&str, Break); 3] =
+        [("functionId", |d| d.function_id = 99), ("no passing test", |d| d.tests.clear()), ("monarchSha256", |d| d.monarch_sha256 = "not-a-digest".into())];
+    for (why, f) in broken {
+        let mut bad = e.clone();
+        f(&mut bad.changes.as_mut().unwrap().impact.as_mut().unwrap().discharged[0]);
+        let err = bad.validate().unwrap_err();
+        assert!(err.contains(why), "{why}: {err}");
+    }
+}
+
+#[test]
+fn i41_a_failure_keeps_the_retest_open_even_explained() {
+    let mut e = ev(1, ONE_TICKETED, true);
+    let mut tr = common::monarch(&[("t::a", &["LLR-0"], TestStatus::Pass), ("t::b", &["LLR-0"], TestStatus::Fail)], true);
+    tr.tests[1].disposition = Some(Disposition { explanation: "PR-9".into(), reviewer: "QA".into(), date: "2026-11-27".into(), problem_report: None, legacy: false });
+    e.test_results = Some(tr);
+    let imp = impact::compute(&e, &res(&[])).unwrap();
+    assert!(imp.discharged.is_empty());
+    let o = of_kind(&imp, "retest-requirement");
+    assert_eq!(o.len(), 1);
+    assert!(o[0].detail.ends_with("in the Monarch run, t::b did not pass"), "{}", o[0].detail);
+}
+
+#[test]
+fn i42_unbound_results_discharge_nothing() {
+    let mut e = ev(1, ONE_TICKETED, true);
+    e.test_results = Some(common::monarch(&[("t::a", &["LLR-0"], TestStatus::Pass)], false));
+    let imp = impact::compute(&e, &res(&[])).unwrap();
+    assert!(imp.discharged.is_empty());
+    let o = of_kind(&imp, "retest-requirement");
+    assert!(o[0].detail.contains("not bound to this build"), "{}", o[0].detail);
+}
+
+/// The reviewer's finding: a filtered run discharged a retest although a
+/// registered test it skipped may verify the requirement too.
+#[test]
+fn i44_a_filtered_run_discharges_nothing() {
+    let mut e = ev(1, ONE_TICKETED, true);
+    e.test_results = Some(common::monarch(&[("t::a", &["LLR-0"], TestStatus::Pass)], true));
+    let imp = impact::compute(&e, &res(&[])).unwrap();
+    assert!(imp.discharged.is_empty());
+    let o = of_kind(&imp, "retest-requirement");
+    assert_eq!(o.len(), 1);
+    assert!(o[0].detail.ends_with("the Monarch run did not execute 1 of its 2 registered test(s), any of which may also verify it"), "{}", o[0].detail);
+    // The same run, complete, discharges it.
+    e.test_results = Some(complete(common::monarch(&[("t::a", &["LLR-0"], TestStatus::Pass)], true)));
+    assert_eq!(discharged(&impact::compute(&e, &res(&[])).unwrap()), vec![(0, "LLR-0", vec!["t::a".to_string()])]);
+}
+
+#[test]
+fn i43_without_results_the_obligation_reads_as_before() {
+    let e = ev(1, ONE_TICKETED, true);
+    let imp = impact::compute(&e, &res(&[])).unwrap();
+    assert!(imp.discharged.is_empty());
+    assert_eq!(of_kind(&imp, "retest-requirement")[0].detail, "re-run the tests for LLR-0");
+    let v = serde_json::to_value(&imp).unwrap();
+    assert!(v.get("discharged").is_none(), "absent, so impacts without Monarch serialise as before");
+}

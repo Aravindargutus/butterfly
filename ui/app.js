@@ -504,11 +504,51 @@ async function showReq(chip, id) {
       e.target.replaceWith(full ? reqDetail(full) : h('div', { class: 'rp-none' }, 'could not load the rest'));
     } }, 'rationale, safety, claim…'));
   }
+  const verdicts = monarchVerdicts(id);
+  if (verdicts) el.append(verdicts);
   const b = chip.getBoundingClientRect();
   el.classList.add('on');
   const w = el.offsetWidth || 340;
   el.style.top = `${Math.round(Math.min(b.bottom + 6, window.innerHeight - el.offsetHeight - 8))}px`;
   el.style.left = `${Math.round(Math.min(Math.max(8, b.left), window.innerWidth - w - 8))}px`;
+}
+
+// Monarch's verdicts for one requirement (#16), from the results file the
+// evidence was ingested with. The statuses are Monarch's; the panel says so,
+// so a reader does not take them for something Butterfly measured.
+function monarchVerdicts(id) {
+  const tr = S.ev && S.ev.testResults;
+  if (!tr) return null;
+  const cited = tr.tests.filter(t => t.requirements.includes(id));
+  const wrap = h('div', { class: 'rp-detail monarch' });
+  const head = h('div', { class: 'rp-row' }, h('b', {}, 'Monarch '),
+    `${tr.mode} run, verdict ${tr.verdict}`);
+  wrap.append(head);
+  // Whether these verdicts are about the build on screen (#17).
+  const b = tr.binding;
+  const bound = b && b.executable.state === 'matches' && b.revision.state === 'matches';
+  if (!bound) {
+    wrap.append(h('div', { class: 'rp-none', style: 'color:var(--unc)' },
+      'not shown to belong to this build: ' + (!b ? 'no binding recorded' :
+        [['executable', b.executable], ['source revision', b.revision]]
+          .filter(([, x]) => x.state !== 'matches')
+          .map(([w, x]) => `${w} ${x.state === 'differs' ? 'differs' : 'cannot be compared (' + x.reason + ')'}`).join('; '))));
+  }
+  if (!cited.length) {
+    wrap.append(h('div', { class: 'rp-none', style: 'color:var(--unc)' }, 'no Monarch test cites this requirement'));
+    return wrap;
+  }
+  for (const t of cited) {
+    const ok = t.status === 'pass';
+    wrap.append(h('div', { class: 'rp-row' },
+      h('code', {}, t.id), ' ',
+      h('span', { class: ok ? 'ok' : '', style: ok ? '' : 'color:var(--unc)' }, t.status),
+      t.disposition ? h('span', { class: 'rp-tag', title: t.disposition.explanation },
+        t.disposition.legacy ? 'explained, reviewer and date not kept: re-ingest to credit it'
+          : `explained by ${t.disposition.reviewer}, ${t.disposition.date}`) : null));
+  }
+  wrap.append(h('div', { class: 'rp-none' }, 'statuses as Monarch recorded them, from ' + tr.path));
+  return wrap;
 }
 
 function reqDetail(r) {
@@ -1658,6 +1698,19 @@ function renderOverview() {
           }
           if (im.obligations.length > 200) ot.append(h('tr', {}, h('td', { colspan: 5, class: 'muted' }, `… ${im.obligations.length - 200} more — butterfly impact --json for all`)));
           o.append(ot);
+        }
+        // retests a Monarch run bound to this build already did (#18)
+        if ((im.discharged || []).length) {
+          o.append(h('div', { class: 'sub-h', style: 'margin-top:10px' }, `Discharged by Monarch (${im.discharged.length}) — every test citing the requirement passed, in a run bound to this build`));
+          const dt = h('table', { class: 'tbl' }, h('tr', {}, h('th', {}, 'function'), h('th', {}, 'requirement'), h('th', {}, 'passing tests')));
+          for (const d of im.discharged) {
+            const f = fn(d.functionId);
+            dt.append(h('tr', {},
+              h('td', {}, f ? h('a', { class: 'lnk', onclick: () => navigate(`#/fn/${f.id}`) }, f.name) : '—'),
+              h('td', {}, h('span', { class: 'req' }, d.requirement)),
+              h('td', {}, h('code', {}, d.tests.join(', ')))));
+          }
+          o.append(dt);
         }
         for (const x of im.caveats || []) o.append(h('div', { class: 'note' }, x));
       } else {

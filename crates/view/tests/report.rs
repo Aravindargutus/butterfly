@@ -93,6 +93,7 @@ fn minimal() -> Evidence {
         ozone_report: None,
         baseline: None,
         changes: None,
+        test_results: None,
     }
 }
 
@@ -207,10 +208,36 @@ fn report_sections_are_numbered_consecutively() {
     full.image = Some(Image::default());
     full.symbols = vec![Symbol::default()];
     full.changes = Some(Changes::default());
+    full.test_results = Some(butterfly_model::monarch::TestResults {
+        schema: butterfly_model::monarch::MONARCH_SCHEMA.into(),
+        path: "monarch.jsonl".into(),
+        sha256: "0".repeat(64),
+        monarch_version: "0.1.0".into(),
+        mode: "development".into(),
+        executable_path: "/work/t".into(),
+        executable_sha256: "a".repeat(64),
+        execution: None,
+        config_id: None,
+        environment: None,
+        inputs: vec![],
+        registered_tests: 0,
+        target: "aarch64-apple-darwin".into(),
+        rustc_version: "rustc 1.97.1".into(),
+        revision: None,
+        revision_modified: None,
+        started_utc: "2026-11-27T10:00:00Z".into(),
+        finished_utc: "2026-11-27T10:00:01Z".into(),
+        tests: vec![],
+        verdict: "fail".into(),
+        complete: true,
+        not_executed: vec![],
+        unexplained: 0,
+        binding: None,
+    });
     let mut no_image = full.clone();
     no_image.image = None;
 
-    for (what, ev, sections) in [("no optional section", &bare, 10), ("every section", &full, 13), ("no image", &no_image, 12)] {
+    for (what, ev, sections) in [("no optional section", &bare, 10), ("every section", &full, 14), ("no image", &no_image, 13)] {
         let html = butterfly_view::report::render(ev, &Resolutions::default(), None, None);
         let got = section_numbers(&html);
         assert_eq!(got, (1..=sections).collect::<Vec<_>>(), "{what}: section numbers must run 1..={sections} with no hole");

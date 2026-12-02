@@ -101,6 +101,17 @@ jobs:
         with:
           fetch-depth: 0
 
+      # The hosted runner's disk holds the examples' builds, the workspace's
+      # target/ and Playwright's Chromium, and ran out at the Chromium
+      # download (ENOSPC). The preinstalled .NET, Android,
+      # GHC and CodeQL toolchains are never used here; removing them frees
+      # roughly 25 GB. The df lines put the before and after in the log.
+      - name: Free runner disk
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - name: Toolchain (pinned by rust-toolchain.toml, with llvm-tools)
         run: rustup show
 
@@ -340,13 +351,17 @@ jobs:
             --min-lines 75 --min-outcomes 70 --max-unresolved-gaps 40 \
             --no-regression examples/c/build/evidence.json
 
-      # Upload after validation: a storage quota failure must not prevent
-      # the Rust suites or documented workflow from running. Keep upload
-      # failures visible, and retain diagnostics even when a test fails.
+      # Upload after validation: the screenshots are for debugging a failed
+      # browser check, not a check themselves. Run even when a test fails
+      # (`if: always()`), do not fail a passing job when the upload is refused
+      # (for example when the artifact storage quota is full), and keep the
+      # artifacts for 7 days so they cannot fill the quota again.
       - name: Keep the browser-check artifacts
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: browser-checks
           path: ${{ runner.temp }}/browser-checks
           if-no-files-found: ignore
+          retention-days: 7
