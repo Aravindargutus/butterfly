@@ -566,7 +566,30 @@ one line per breach on stderr and exits 3, the same convention `impact
 --fail-on` uses. `--json` emits the breaches in that document on stdout
 instead, with `"passed": false`.
 
-With no threshold at all — no floor, no `--max-unresolved-gaps` and no
+Three gates judge requirements-based test results from Monarch, ingested with
+`--monarch-results`. `--require-test-results` needs them present and bound to
+this build: Monarch's executable or target image has the SHA-256 of an object
+Butterfly analysed, and Monarch's commit is Butterfly's source revision, with
+neither side carrying uncommitted changes. `--max-requirements-without-passing-test N`
+bounds the requirements (tagged in code, or in the `--requirements` universe)
+that no passing Monarch test cites, and `--max-failed-requirements N` those
+cited by a test that did not pass and that no disposition explains (one with
+an explanation, a reviewer and a calendar date, as Monarch requires; evidence
+from before this version kept the explanation alone, which loads and is shown
+but explains nothing until the results are ingested again). Every
+one of the three is a gate on this build: each first requires the results
+bound to it, and with results from another build it reports why they are not
+bound and counts nothing. The source revision is compared only when Butterfly
+recorded a Git commit; any other revision cannot be compared. Each reads
+Monarch's verdicts as recorded; Butterfly does not re-judge a test. Without
+Monarch results any of the three is a breach, not a pass.
+
+```sh
+butterfly check evidence.json --require-test-results \
+    --max-requirements-without-passing-test 0 --max-failed-requirements 0
+```
+
+With no threshold at all — no floor, no `--max-unresolved-gaps`, no Monarch gate and no
 `--no-regression` — there is nothing to judge, and a pass would read like a
 gate that held. So `check` says so, in one line on stderr, whatever else it
 prints:
@@ -962,6 +985,24 @@ checkable. The kinds:
 | `tagged-not-claimed` | the source is tagged with it; the document's traceability does not say so |
 | `tag-not-in-document` | the source is tagged with an ID the requirements document does not hold — misspelt, retired, or never written down |
 | `implemented-no-code` | `status: implemented`, and nothing implements it |
+| `test-not-in-run` | the document says a Monarch test verifies it; the test is registered but Monarch did not execute it |
+| `test-does-not-cite` | the claimed test ran in Monarch but does not cite this requirement |
+| `test-did-not-pass` | the claimed test cites it, and Monarch's verdict is not `pass` (a disposition is shown, but does not make it a pass) |
+| `cited-not-claimed` | a Monarch test cites it that the document's test claims omit (only when the document claims tests for it) |
+
+The last four come from Monarch results ingested with `--monarch-results`,
+and only when they are bound to this build: another build's verdicts say
+nothing about this one, so with unbound results a claimed Monarch test is
+listed as not checked (`monarch-not-bound`). A claim names a Monarch test by
+its ID exactly (`lim::clamp`), or as `file::id` with a file path
+(`tests/lim.rs::lim::clamp`) that is the file Monarch recorded the test in:
+equal once `.` and `..` are resolved, and both relative or both absolute, as
+the evidence records no root to resolve one against the other; nothing
+looser matches. A `file::id` claim whose ID Monarch ran in another file, or
+names a test Monarch did not execute (for which it records no file), is
+listed as not checked (`monarch-file-unverified`). Monarch answers
+whether a test ran, cites the requirement and passed, not which lines it
+executed; that still needs per-test coverage.
 
 A tag is checked against the document as well as the document against the
 tags: code claiming a requirement nobody wrote down is as much a hole in the
@@ -1472,6 +1513,19 @@ artefact it invalidates:
 
 | `deleted` | **blocker** | a function the baseline certified no longer exists — its tests are obsolete and its callers changed |
 | `untraced-file` | major | the ticket changed a file holding no function in the evidence (a header, linker script or build file) — every includer's object code is suspect |
+
+With Monarch results bound to this build, a `retest-requirement` obligation is
+**discharged** when the run is complete (it executed every registered test),
+at least one Monarch test cites the requirement, and every test citing it
+passed: the retest has been done, on this build. A filtered run discharges
+nothing, since Monarch lists the tests it skipped without the requirements
+they cite, and any of them may verify this one. It leaves the
+obligations, and their counts and `--fail-on`, and is listed apart under
+*discharged*, with the passing tests and the Monarch run's digest. A failure
+keeps it open even with a disposition, since an explained failure is not a
+passing retest, and the obligation's detail says why it stays open: no
+Monarch test cites it, a test did not pass, the run did not execute every
+registered test, or the results are not bound to this build.
 
 Obligations are grouped per ticket — *"ABC-123: 4 functions, 2 blockers, 9
 obligations"* — on the Overview, in the report's *Change impact* section, and in

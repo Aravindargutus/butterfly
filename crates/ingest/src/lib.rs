@@ -22,6 +22,7 @@ pub mod got;
 pub mod helper;
 pub mod impact;
 pub mod jumptable;
+pub mod monarch;
 pub mod objectcode;
 pub mod ozone;
 pub mod pertest;
@@ -93,6 +94,9 @@ pub struct IngestOptions {
     /// allowed). Makes "a requirement with no code" knowable in the matrix;
     /// tags alone cannot prove absence (#42).
     pub requirements_list: Option<PathBuf>,
+    /// A Monarch results file (`monarch-result/1`): requirements-based test
+    /// verdicts to record beside the coverage (#16).
+    pub monarch_results: Option<PathBuf>,
     /// Per-test coverage exports: one `llvm-cov export` per test run, so the
     /// evidence can say which test exercised what (#41). The merged export in
     /// `coverage_json` stays the source of truth for every count; these only
@@ -3141,6 +3145,18 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         }
         None => Vec::new(),
     };
+    // Requirements-based test verdicts from Monarch (#16): read whole, and
+    // recorded in provenance with the digest the verdicts are attributed to.
+    let test_results = match &opts.monarch_results {
+        Some(p) => {
+            let bytes = limits::read_bounded(p, limits::Kind::Auxiliary, &lim).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let a = artifact("monarch-results", p, &bytes);
+            let r = monarch::parse(&bytes, &a.path, &a.sha256).map_err(|e| anyhow::anyhow!("{e}"))?;
+            inputs.push(a);
+            Some(r)
+        }
+        None => None,
+    };
     // --- the project's source revision (#300) ------------------------------
     // Judged over the files the build used, with the bytes read above for
     // the coverage files; never a failure, always a caveat when not clean.
@@ -3190,7 +3206,22 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         ozone_report,
         baseline: None,
         changes: None,
+        test_results,
     };
+    // Whether the Monarch results belong to this build: its objects, by
+    // digest, and its source revision (#17).
+    if let Some(tr) = &ev.test_results {
+        let objects: Vec<&InputArtifact> = ev.provenance.inputs.iter().filter(|i| i.role == "object").collect();
+        let b = butterfly_model::monarch::Binding::of(tr, &objects, ev.provenance.source_revision.as_ref());
+        // BF-MONARCH-002: results that do not belong to this build are a
+        // provenance caveat, not only a field of the binding (#19 review).
+        if let Some(c) = b.caveat(&tr.path) {
+            ev.provenance.caveats.push(c);
+        }
+        if let Some(tr) = ev.test_results.as_mut() {
+            tr.binding = Some(b);
+        }
+    }
 
     // --- per-test attribution (#41) --------------------------------------
     // After the ids are final, and on the finished evidence: attribution is
