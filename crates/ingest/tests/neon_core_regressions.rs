@@ -416,7 +416,7 @@ fn multi_decision_macro_gets_distinct_ordinals_in_ingest_gate_worklist_and_perte
     // Gate & worklist: justifying cond:0:4:#0:1 must NOT satisfy Decision #1's cond 1 (or #1's cond 0)
     let res = Resolutions {
         schema: RESOLUTIONS_SCHEMA.into(),
-        entries: vec![Resolution { key: "cond:0:4:#0:1".into(), category: "x".into(), justification: "j".into(), author: "a".into(), date: "2026-01-01".into() }],
+        entries: vec![Resolution { key: "cond:0:4:#0:1".into(), category: "x".into(), justification: "j".into(), author: "a".into(), date: "2026-01-01".into(), object: None }],
     };
     let th = gate::Thresholds { min_mcdc: Some(100.0), ..Default::default() };
     let breaches = gate::evaluate(&ev, &res, &th);
@@ -478,7 +478,14 @@ fn duplicate_static_twins_do_not_hide_stale_reviews_or_misattribute_tests() {
     });
     let res = Resolutions {
         schema: RESOLUTIONS_SCHEMA.into(),
-        entries: vec![Resolution { key: "s2o:dup.c:tally".into(), category: "ok".into(), justification: "reviewed".into(), author: "r".into(), date: "2026-01-01".into() }],
+        entries: vec![Resolution {
+            key: "s2o:dup.c:tally".into(),
+            category: "ok".into(),
+            justification: "reviewed".into(),
+            author: "r".into(),
+            date: "2026-01-01".into(),
+            object: None,
+        }],
     };
     let imp = impact::compute(&ev, &res).unwrap();
     assert!(imp.obligations.iter().any(|o| o.kind == "stale-review" && o.function_id == Some(0)), "stale review for changed twin must fire: {:?}", imp.obligations);

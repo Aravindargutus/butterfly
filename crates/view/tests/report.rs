@@ -58,12 +58,15 @@ fn minimal() -> Evidence {
         constructs: BTreeMap::from([("if".to_string(), 1)]),
         inlined: vec![],
         own_lines: None,
+        col_start: None,
+        col_end: None,
         folded_calls: vec![],
         indirect_calls: vec![],
         pointer_callers: vec![],
         commits: vec![],
         origin: None,
         unrecorded_within: None,
+        object_fingerprint: None,
     };
     Evidence {
         tests: Vec::new(),
@@ -96,12 +99,27 @@ fn minimal() -> Evidence {
 
 #[test]
 fn report_renders_sections_and_resolutions() {
-    let ev = minimal();
+    let mut ev = minimal();
+    ev.fill_object_fingerprints();
     let res = Resolutions {
         schema: RESOLUTIONS_SCHEMA.into(),
         entries: vec![
-            Resolution { key: "f@line-zero@1000".into(), category: "analysis".into(), justification: "prologue".into(), author: "r".into(), date: "2026-01-01".into() },
-            Resolution { key: "s2o:f".into(), category: "traceable".into(), justification: "compared".into(), author: "r".into(), date: "2026-01-01".into() },
+            Resolution {
+                key: "f@line-zero@1000".into(),
+                category: "analysis".into(),
+                justification: "prologue".into(),
+                author: "r".into(),
+                date: "2026-01-01".into(),
+                object: None,
+            },
+            Resolution {
+                key: S2oIndex::new(&ev).key(0).into(),
+                category: "traceable".into(),
+                justification: "compared".into(),
+                author: "r".into(),
+                date: "2026-01-01".into(),
+                object: ev.functions[0].object_fingerprint.clone(),
+            },
         ],
     };
     let html = butterfly_view::report::render(&ev, &res, None, Some("O0"));
@@ -153,10 +171,18 @@ fn report_names_the_tool_commit_and_tree_state() {
 /// not in the colour of a pass (#325 D5).
 #[test]
 fn a_not_traceable_review_is_recorded_and_flagged() {
-    let ev = minimal();
+    let mut ev = minimal();
+    ev.fill_object_fingerprints();
     let res = Resolutions {
         schema: RESOLUTIONS_SCHEMA.into(),
-        entries: vec![Resolution { key: "s2o:f".into(), category: "not-traceable".into(), justification: "spill code".into(), author: "r".into(), date: "2026-01-01".into() }],
+        entries: vec![Resolution {
+            key: S2oIndex::new(&ev).key(0).into(),
+            category: "not-traceable".into(),
+            justification: "spill code".into(),
+            author: "r".into(),
+            date: "2026-01-01".into(),
+            object: ev.functions[0].object_fingerprint.clone(),
+        }],
     };
     res.validate().expect("not-traceable is a valid review verdict");
     let html = butterfly_view::report::render(&ev, &res, None, None);
@@ -245,7 +271,14 @@ fn report_counts_and_lists_a_functions_variants() {
     ev.summary.gaps_total = 2;
     let res = Resolutions {
         schema: RESOLUTIONS_SCHEMA.into(),
-        entries: vec![Resolution { key: "f@line-zero@1000".into(), category: "analysis".into(), justification: "prologue".into(), author: "r".into(), date: "2026-01-01".into() }],
+        entries: vec![Resolution {
+            key: "f@line-zero@1000".into(),
+            category: "analysis".into(),
+            justification: "prologue".into(),
+            author: "r".into(),
+            date: "2026-01-01".into(),
+            object: None,
+        }],
     };
     let html = butterfly_view::report::render(&ev, &res, None, None);
     assert!(html.contains("<td>uncounted-variant</td><td>1</td>"), "the gap-kind table lacks the variant's gap");
@@ -291,7 +324,8 @@ fn a_stale_justification_is_labelled_and_closes_nothing() {
     }];
     // line 2 exists but is not instrumented
     ev.files[0].lines[1].count = None;
-    let e = |key: &str, why: &str| Resolution { key: key.into(), category: "analysis".into(), justification: why.into(), author: "r".into(), date: "2026-01-01".into() };
+    let e =
+        |key: &str, why: &str| Resolution { key: key.into(), category: "analysis".into(), justification: why.into(), author: "r".into(), date: "2026-01-01".into(), object: None };
     let res = Resolutions {
         schema: RESOLUTIONS_SCHEMA.into(),
         entries: vec![
@@ -416,11 +450,46 @@ fn ordinal_cond_key_renders_and_stale_requirement_warning_shows_banner() {
     }];
     let res = Resolutions {
         schema: RESOLUTIONS_SCHEMA.into(),
-        entries: vec![Resolution { key: "cond:0:1:#0:0".into(), category: "analysis".into(), justification: "ORD-COND".into(), author: "r".into(), date: "2026-01-01".into() }],
+        entries: vec![Resolution {
+            key: "cond:0:1:#0:0".into(),
+            category: "analysis".into(),
+            justification: "ORD-COND".into(),
+            author: "r".into(),
+            date: "2026-01-01".into(),
+            object: None,
+        }],
     };
     let html = butterfly_view::report::render_with_warnings(&ev, &res, None, None, &["docs/llr.md has changed".into()]);
     let row = justification_row(&html, "ORD-COND");
     assert!(!row.contains("stale"), "ordinal cond key is current: {row}");
     assert!(row.contains("decision at L1:#0, condition 0"), "{row}");
     assert!(html.contains("Requirement statements below may be STALE: docs/llr.md has changed."), "{html}");
+}
+
+/// #22 review: a review credits its function only while the object code is
+/// the code reviewed. Stamped with another fingerprint, or with none (saved
+/// before Butterfly recorded one), it is listed as crediting nothing, and why.
+#[test]
+fn a_review_of_other_object_code_credits_nothing_and_says_why() {
+    let mut ev = minimal();
+    ev.fill_object_fingerprints();
+    let review = |object: Option<String>| Resolutions {
+        schema: RESOLUTIONS_SCHEMA.into(),
+        entries: vec![Resolution {
+            key: S2oIndex::new(&ev).key(0).into(),
+            category: "traceable".into(),
+            justification: "compared".into(),
+            author: "r".into(),
+            date: "2026-01-01".into(),
+            object,
+        }],
+    };
+    let current = butterfly_view::report::render(&ev, &review(ev.functions[0].object_fingerprint.clone()), None, None);
+    assert!(current.contains("1 of 1 functions reviewed"), "the code reviewed is the code compiled");
+    let changed = butterfly_view::report::render(&ev, &review(Some("0".repeat(64))), None, None);
+    assert!(changed.contains("0 of 1 functions reviewed"));
+    assert!(changed.contains("the object code has changed since it was reviewed"), "listed, with why");
+    let unstamped = butterfly_view::report::render(&ev, &review(None), None, None);
+    assert!(unstamped.contains("0 of 1 functions reviewed"));
+    assert!(unstamped.contains("saved without a record of the object code reviewed"));
 }

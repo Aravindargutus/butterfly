@@ -11,7 +11,14 @@ use butterfly_model::tags::{Tag, Tags, TAGS_SCHEMA};
 use butterfly_model::*;
 
 fn entry(key: &str, category: &str) -> Resolution {
-    Resolution { key: key.into(), category: category.into(), justification: "requirements-based test TC-12 covers it".into(), author: "reviewer".into(), date: "2026-03-14".into() }
+    Resolution {
+        key: key.into(),
+        category: category.into(),
+        justification: "requirements-based test TC-12 covers it".into(),
+        author: "reviewer".into(),
+        date: "2026-03-14".into(),
+        object: None,
+    }
 }
 
 fn sidecar(entries: Vec<Resolution>) -> Resolutions {
@@ -148,7 +155,11 @@ fn r08_a_written_record_must_name_a_known_obligation() {
         ..Default::default()
     });
     ev.functions.push(Function { id: 0, name: "f".into(), line_start: 1, line_end: 3, ..Default::default() });
-    assert!(sidecar(vec![entry("s2o:f", "traceable")]).validate_for_write(&ev).is_ok());
+    // a review is keyed by what was compiled (#22); the name alone names
+    // no function for certain
+    let key = S2oIndex::new(&ev).key(0).to_string();
+    assert!(sidecar(vec![entry(&key, "traceable")]).validate_for_write(&ev).is_ok());
+    assert!(sidecar(vec![entry("s2o:f", "traceable")]).validate_for_write(&ev).is_err());
     assert!(sidecar(vec![entry("line:0:3", "a")]).validate_for_write(&ev).is_ok(), "an instrumented line");
     assert!(sidecar(vec![entry("fn:0", "a")]).validate_for_write(&ev).is_ok());
     for k in ["s2o:nosuch", "line:0:2", "line:0:0", "line:5:1", "fn:7", "dead:nosuch", "nokind"] {

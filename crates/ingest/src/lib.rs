@@ -46,6 +46,15 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+/// A function's declaration: its name, file, and the lines and columns its
+/// body spans. Records with the same key are instantiations of one source
+/// function and are merged; two declarations on one line differ in their
+/// columns even when their names demangle alike (#22).
+type DeclKey = (String, usize, u32, Option<u32>, u32, Option<u32>);
+fn decl_key(f: &Function) -> DeclKey {
+    (f.name.clone(), f.file_id, f.line_start, f.col_start, f.line_end, f.col_end)
+}
+
 pub const TOOL: &str = "butterfly";
 pub const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The commit of butterfly's own sources this binary was built from, or
@@ -959,7 +968,10 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     // The coverage records behind each function, under the key the merge
     // below uses, so a function's own line counts can be recovered from its
     // own regions when the file's are shared with another function.
-    let mut records_of: HashMap<(String, usize, u32, u32), Vec<&coverage::CovFunction>> = HashMap::new();
+    // Keyed by the declaration, columns included: two declarations on one
+    // line whose names demangle alike (`step<int>(int)` from `step(T)` and
+    // from `step(int)`) are two functions with records of their own (#22).
+    let mut records_of: HashMap<DeclKey, Vec<&coverage::CovFunction>> = HashMap::new();
     let mut unplaced_decisions: Vec<String> = Vec::new();
     for cfn in &cov.functions {
         let Some(body) = cfn.regions.iter().find(|r| r.kind == coverage::KIND_CODE) else { continue };
@@ -970,9 +982,20 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         };
         let line_start = body.line_start;
         let line_end = cfn.regions.iter().filter(|r| r.file_id == body.file_id && r.kind == coverage::KIND_CODE).map(|r| r.line_end).max().unwrap_or(body.line_end);
+        // The columns the body starts and ends at: two records at the same
+        // lines and columns are one declaration, two at different columns
+        // two, however alike their names (#22).
+        let col_start = body.col_start;
+        let col_end =
+            cfn.regions.iter().filter(|r| r.file_id == body.file_id && r.kind == coverage::KIND_CODE && r.line_end == line_end).map(|r| r.col_end).max().unwrap_or(body.col_end);
         let n_lines = files[file_id].text.len();
         if line_start == 0 || line_start > line_end || line_end as usize > n_lines {
             bail!("coverage export claims function `{}` spans lines {line_start}..={line_end} of {}, which has {n_lines} line(s)", demangle(&cfn.name), files[file_id].display);
+        }
+        // the columns key the declaration (#22), so they must make a span
+        // (#23 review)
+        if line_start == line_end && col_start > 0 && col_end > 0 && col_start > col_end {
+            bail!("coverage export claims function `{}` spans line {line_start} from column {col_start} to {col_end} of {}", demangle(&cfn.name), files[file_id].display);
         }
 
         // A branch inside a macro expansion is located by llvm-cov at the
@@ -1064,7 +1087,12 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         let requirements = tags.find(&file.text, line_start, line_end);
         let line_requirements = tags.find_lines(&file.text, line_start, line_end);
         let name = demangle(&cfn.name);
-        records_of.entry((name.clone(), file_id, line_start, line_end)).or_default().push(cfn);
+        // Both columns or neither, normalised once: the function is keyed by
+        // this pair and its records are filed under it, so a record with one
+        // endpoint missing still finds its own coverage rather than falling
+        // back to the file's summed counts (#23 review).
+        let cols = (col_start > 0 && col_end > 0).then_some((col_start, col_end));
+        records_of.entry((name.clone(), file_id, line_start, cols.map(|c| c.0), line_end, cols.map(|c| c.1))).or_default().push(cfn);
         let id = functions.len();
         fn_by_name.insert(cfn.name.clone(), id);
         fn_by_name.insert(name.clone(), id);
@@ -1099,6 +1127,8 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
             file_id,
             line_start,
             line_end,
+            col_start: cols.map(|c| c.0),
+            col_end: cols.map(|c| c.1),
             count: cfn.count,
             requirements,
             tests: Vec::new(),
@@ -1125,6 +1155,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
             origin: None,
             unrecorded_within: None,
             constructs: constructs::inventory(&file.text[construct_start..(line_end as usize).min(file.text.len())], constructs::Lang::from_path(&file.path)),
+            object_fingerprint: None,
         });
     }
     if !unplaced_decisions.is_empty() {
@@ -1152,9 +1183,11 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     // one entry claims the object code and its twin looks like it has none.
     {
         let mut merged: Vec<Function> = Vec::with_capacity(functions.len());
-        let mut index: HashMap<(String, usize, u32, u32), usize> = HashMap::new();
+        // the same declaration: name, file, lines and columns -- two
+        // declarations on one line are not one function's instantiations (#22)
+        let mut index: HashMap<DeclKey, usize> = HashMap::new();
         for f in functions.drain(..) {
-            let key = (f.name.clone(), f.file_id, f.line_start, f.line_end);
+            let key = decl_key(&f);
             match index.get(&key) {
                 None => {
                     index.insert(key, merged.len());
@@ -1267,7 +1300,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
             for &id in ids {
                 let f = &functions[id];
                 let file = &files[f.file_id];
-                let Some(recs) = records_of.get(&(f.name.clone(), f.file_id, f.line_start, f.line_end)) else { continue };
+                let Some(recs) = records_of.get(&decl_key(f)) else { continue };
                 let counts = coverage::records_line_counts(recs.iter().copied(), &file.path, file.text.len());
                 own.insert(id, counts);
             }
@@ -3316,6 +3349,9 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
             Err(e) => ev.provenance.caveats.push(format!("{}: change history NOT attached — {e}", cp.display())),
         }
     }
+    // what a source-to-object review records of the object code it saw,
+    // and is checked against (#22 review)
+    ev.fill_object_fingerprints();
     Ok(ev)
 }
 

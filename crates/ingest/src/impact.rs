@@ -25,8 +25,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 /// SHA-256 of the resolution set an impact was derived from. Entries are taken
 /// in their stored order (the viewer and CLI keep them sorted by key), and
 /// every field that a resolution asserts is folded in, so any edit -- a new
-/// record, a changed justification, a different author or date -- moves the
-/// digest.
+/// record, a changed justification, a different author or date, the object
+/// fingerprint a review was stamped with -- moves the digest. A review's
+/// fingerprint decides whether it is stale (#22 review), so an absent one and
+/// each present one digest apart: a presence byte, then the length-prefixed
+/// value.
 pub fn resolutions_digest(res: &Resolutions) -> String {
     let mut h = Sha256::new();
     h.update(res.schema.as_bytes());
@@ -34,6 +37,14 @@ pub fn resolutions_digest(res: &Resolutions) -> String {
         for field in [&e.key, &e.category, &e.justification, &e.author, &e.date] {
             h.update((field.len() as u64).to_le_bytes());
             h.update(field.as_bytes());
+        }
+        match &e.object {
+            None => h.update([0u8]),
+            Some(fp) => {
+                h.update([1u8]);
+                h.update((fp.len() as u64).to_le_bytes());
+                h.update(fp.as_bytes());
+            }
         }
     }
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
@@ -90,6 +101,10 @@ pub fn evidence_digest(ev: &Evidence) -> String {
     fold(serde_json::to_vec(&ev.image).unwrap_or_default());
     fold(serde_json::to_vec(&ev.baseline).unwrap_or_default());
     fold(serde_json::to_vec(&ev.requirements_universe).unwrap_or_default());
+    // compute() keys each review by its function's file, as displayed, and
+    // the hash of its source text: a re-ingest that changes either changes
+    // whose review is whose (#23 review).
+    fold(serde_json::to_vec(&ev.files).unwrap_or_default());
     // Monarch's results discharge retest obligations (#18): a re-ingest that
     // changes them -- another run, or its binding -- changes the impact.
     fold(serde_json::to_vec(&ev.test_results).unwrap_or_default());
@@ -161,13 +176,16 @@ pub fn fails(imp: &Impact, level: Level) -> bool {
 /// display name (e.g. same-basename static twins, #249), so a change to any
 /// twin flags the resolution stale rather than silently attributing it to an
 /// unchanged twin.
-fn key_owners(key: &str, ev: &Evidence, gap_owner: &HashMap<&str, usize>, name_owners: &HashMap<&str, Vec<usize>>) -> Vec<usize> {
+fn key_owners(key: &str, ev: &Evidence, gap_owner: &HashMap<&str, usize>, name_owners: &HashMap<&str, Vec<usize>>, s2o: &butterfly_model::S2oIndex) -> Vec<usize> {
     if let Some(i) = gap_owner.get(key) {
         return vec![*i];
     }
     let Some((kind, rest)) = key.split_once(':') else { return Vec::new() };
     match kind {
-        "s2o" | "dead" => name_owners.get(rest).cloned().unwrap_or_default(),
+        // the one function whose key it is; a name-only key that has become
+        // ambiguous belongs to every function of the name (#22)
+        "s2o" => s2o.owners(key),
+        "dead" => name_owners.get(rest).cloned().unwrap_or_default(),
         "fn" | "cond" | "branch" => rest.split(':').next().and_then(|s| s.parse::<usize>().ok()).filter(|&i| i < ev.functions.len()).into_iter().collect(),
         "line" => {
             let mut it = rest.split(':');
@@ -402,22 +420,37 @@ pub fn compute(ev: &Evidence, res: &Resolutions) -> Result<Impact, String> {
         }
     }
     // ---- blockers from the resolutions sidecar --------------------------
+    // indexed once: a review's owner is looked up for every saved review
+    let s2o = butterfly_model::S2oIndex::new(ev);
     for r in &res.entries {
-        for owner in key_owners(&r.key, ev, &gap_owner, &name_owners) {
-            if !is_changed.contains(&owner) {
-                continue;
+        // A review's function whose object code is no longer the code
+        // reviewed is stale whatever the change history says: a source move
+        // changes `return __LINE__`'s instructions with no line of it
+        // changed (#22 review). Once per function, if git names it too.
+        let review = butterfly_model::resolutions::is_s2o_review_key(&r.key);
+        let recompiled = if review { s2o.object_changed(r) } else { Vec::new() };
+        let mut owners: Vec<usize> = key_owners(&r.key, ev, &gap_owner, &name_owners, &s2o).into_iter().filter(|o| is_changed.contains(o)).collect();
+        for &i in &recompiled {
+            if !owners.contains(&i) {
+                owners.push(i);
             }
-            if r.key.starts_with("s2o:") {
-                add(
-                    "blocker",
-                    "stale-review",
-                    owner,
-                    None,
-                    Some(r.key.clone()),
-                    None,
-                    None,
-                    format!("source-to-object review ({}, {}) predates the change and must be redone", r.category, r.author),
-                );
+        }
+        for owner in owners {
+            // the same test as above: a coverage-gap key of a C++ function
+            // in a namespace `s2o::` is a resolution, not a review (#23 review)
+            if review {
+                let detail = match s2o.resolve(&r.key) {
+                    _ if recompiled.contains(&owner) => format!(
+                        "source-to-object review ({}, {}) is of object code this function no longer compiles to -- its instructions or control flow have changed since -- and must be redone",
+                        r.category, r.author
+                    ),
+                    butterfly_model::S2oOwner::Unresolved(_) => format!(
+                        "source-to-object review ({}, {}) predates the change, and which function it was of cannot be established from its key: re-review this one",
+                        r.category, r.author
+                    ),
+                    _ => format!("source-to-object review ({}, {}) predates the change and must be redone", r.category, r.author),
+                };
+                add("blocker", "stale-review", owner, None, Some(r.key.clone()), None, None, detail);
             } else {
                 add(
                     "blocker",

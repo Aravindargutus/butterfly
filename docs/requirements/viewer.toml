@@ -1,0 +1,15 @@
+[BF-VIEW-001]
+statement = "The viewer treats the functions that share a generic's name identity, lines and columns as compiled copies of one declaration, excluding LLVM's record of the generic definition itself. A copy's header names it as one of the copies, lists the lines it did not run and, for each, the copies that ran it, each opening that copy at the line. The source pane shows the open copy's own line counts and branch outcomes by default, or the file's total when the reader chooses it, and says whose counts are shown. Without columns no copies are claimed. The function search ignores spaces and angle brackets and requires every word to match."
+tests = ["ui/source_copies.test.cjs"]
+
+[BF-EVIDENCE-001]
+statement = "Ingest records each function's body columns from its coverage records, and keeps two declarations apart when their names, file and lines agree but their columns differ: each keeps its own record, counts, per-test attribution and review key. Evidence without columns still loads, and a function's columns, when present, must form a valid range."
+tests = ["crates/ingest/tests/same_line_declarations.rs", "crates/ingest/tests/rust_constructs.rs"]
+
+[BF-S2O-001]
+statement = "A source-to-object review is keyed by the function's name, compiled symbol (when it has one of its own), file and the FNV-1a 64 of its source lines; a key past the stored-key limit is a fixed-length hash that keeps the name, symbol and file. The server stamps a written review with its function's object-code fingerprint (SHA-256 over the normalised body and its variants, checked against the object code on load) from its own evidence, and refuses a review of a function with no object code. A review credits a function only while its key is that function's alone and its fingerprint is the function's current one, so neither a sibling that takes its place, nor a replacement of the same display name, nor code whose instructions changed inherits it. A review that credits nothing is shown as unmatched, with why, in the viewer and the report, identified with its function by a symbol that does not depend on declaration order or else unresolved among the functions of its name, and can be removed."
+tests = ["crates/cli/tests/review_ownership_e2e.rs", "crates/cli/tests/resolutions_api_validation.rs", "crates/cli/tests/resolutions_loading.rs", "crates/model/tests/req_d_resolutions.rs", "crates/view/tests/report.rs", "ui/source_copies.test.cjs"]
+
+[BF-S2O-002]
+statement = "butterfly impact raises one stale-review blocker for each changed function a saved review may be of, and one for a function the review is identified with whose object fingerprint differs from the one it was stamped with, also when git names no change; it says when the review's owner cannot be established. A saved impact is bound to every field of the resolutions it was derived from, including each review's fingerprint, and the HTML report recomputes the change impact from the evidence and resolutions it is exporting when the saved one is out of date."
+tests = ["crates/ingest/tests/impact_cases.rs", "crates/cli/tests/req_c_report.rs", "crates/cli/tests/review_ownership_e2e.rs"]

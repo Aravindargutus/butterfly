@@ -204,6 +204,7 @@ dependencies = [
  "butterfly-testsupport",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

@@ -9,82 +9,6 @@ use butterfly_model::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Canonicalise one instruction's operands for the fingerprint: load
-/// addresses removed, so the same code compares equal wherever it was
-/// linked, while everything semantic survives.
-///
-/// The default is to keep every number exactly as objdump printed it. An
-/// immediate is part of what the code does, and treating one as an address
-/// makes two different constants fingerprint alike -- which is how AArch64's
-/// signed `#-0x1` and RISC-V's bare `lui a0, 0xdeadc` were being lost
-/// (review of #12). A value is rewritten only when something positively
-/// identifies it as an address:
-///
-///   * it lands inside this function, so it is a reference to its own code:
-///     it becomes an offset from the entry, which is stable under
-///     relocation and still tells one target from another; or
-///   * objdump printed a `<symbol>` annotation beside it -- it does that for
-///     addresses and nothing else. The raw value becomes a placeholder
-///     because the annotation carries the identity and is hashed with it, so
-///     `bl 0x2000 <alpha>` and `bl 0x2000 <beta>` differ while the same
-///     callee relocated elsewhere does not.
-///
-/// An external target objdump could not name keeps its raw value: nothing
-/// else distinguishes it, and for a baseline a spurious "changed" is safe
-/// where a missed change is not.
-///
-/// The rule needs no architecture: it reads the operand's own shape, so a
-/// bare hexadecimal immediate is kept on every target that writes one.
-fn normalize_operands(ops: &str, base: u64, size: u64) -> String {
-    let b = ops.as_bytes();
-    let mut out = String::with_capacity(ops.len());
-    let mut i = 0;
-    while i < b.len() {
-        if !(b[i] == b'0' && i + 1 < b.len() && (b[i + 1] | 32) == b'x') {
-            out.push(b[i] as char);
-            i += 1;
-            continue;
-        }
-        // `#0x1`, `$0x1`, `#-0x1`: an immediate, whatever the architecture
-        let prev = ops[..i].trim_end_matches(['-', '+']);
-        let is_immediate = prev.ends_with('#') || prev.ends_with('$');
-        let mut j = i + 2;
-        while j < b.len() && (b[j] as char).is_ascii_hexdigit() {
-            j += 1;
-        }
-        let annotated = ops[j..].trim_start().starts_with('<');
-        match u64::from_str_radix(&ops[i + 2..j], 16) {
-            Ok(v) if !is_immediate && v >= base && v < base.saturating_add(size) => out.push_str(&format!("@+{:x}", v - base)),
-            Ok(_) if !is_immediate && annotated => out.push_str("@ext"),
-            _ => out.push_str(&ops[i..j]),
-        }
-        i = j;
-    }
-    out
-}
-
-/// SHA-256 over a function's normalised object code and control flow.
-///
-/// Instruction and block counts are not a fingerprint: an opcode, an
-/// immediate or a branch target can change while both stay equal, and the
-/// baseline would report the object code unchanged.
-fn object_digest(o: &ObjectFn) -> String {
-    let mut h = Sha256::new();
-    for (bi, b) in o.blocks.iter().enumerate() {
-        h.update(format!("b{bi}\n").as_bytes());
-        for ins in &b.instrs {
-            h.update(ins.mnemonic.as_bytes());
-            h.update(b"\t");
-            h.update(normalize_operands(&ins.operands, o.address, o.size).as_bytes());
-            h.update(b"\n");
-        }
-        for e in &b.succs {
-            h.update(format!(">{}:{:?}\n", e.to, e.kind).as_bytes());
-        }
-    }
-    h.finalize().iter().map(|x| format!("{x:02x}")).collect()
-}
-
 /// [`object_digest`] of each variant of a constructor or destructor, keyed by
 /// its variant code (#280). A code seen twice keeps both, the second as
 /// `<code>#2`, so neither body is dropped from the fingerprint.
@@ -118,6 +42,27 @@ fn object_differs(a: &FnFingerprint, b: &FnFingerprint) -> bool {
 /// name or a path, so the parts stay unambiguous.
 pub(crate) fn fp_key(name: &str, file: &str, line_start: u32) -> String {
     format!("{name}\u{1f}{file}\u{1f}{line_start}")
+}
+
+/// Each function's key in `ev` (`None` without a file). Two declarations on
+/// one line can demangle alike (`step<int>(int)` twice, #22) and the evidence
+/// keeps them apart by column and symbol, so where name, file and start line
+/// do not tell functions apart the key adds both; elsewhere it is
+/// `fp_key`'s, as every baseline frozen before has it (#23 review).
+fn keys_of(ev: &Evidence) -> Vec<Option<String>> {
+    let base: Vec<Option<String>> = ev.functions.iter().map(|f| ev.files.get(f.file_id).map(|file| fp_key(&f.name, &file.path, f.line_start))).collect();
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    for k in base.iter().flatten() {
+        *seen.entry(k.as_str()).or_default() += 1;
+    }
+    ev.functions
+        .iter()
+        .zip(&base)
+        .map(|(f, k)| {
+            let k = k.as_ref()?;
+            Some(if seen[k.as_str()] > 1 { format!("{k}\u{1f}C{}\u{1f}{}", f.col_start.map(|c| c.to_string()).unwrap_or_default(), f.mangled) } else { k.clone() })
+        })
+        .collect()
 }
 
 /// A fingerprint's (name, file): what a moved function keeps.
@@ -170,8 +115,7 @@ pub(crate) fn reconcile_moves(removed: &[NameFile], added: &[NameFile]) -> Moves
 /// missing one loses a retired requirement. A group that did not shrink is
 /// taken as moves (and `compare()` invalidates it), so no deletion is invented.
 pub(crate) fn gone<'a>(base: &'a Baseline, ev: &Evidence) -> Vec<&'a FnFingerprint> {
-    let live: Vec<(String, NameFile)> =
-        ev.functions.iter().filter_map(|f| ev.files.get(f.file_id).map(|file| (fp_key(&f.name, &file.path, f.line_start), (f.name.clone(), file.path.clone())))).collect();
+    let live: Vec<(String, NameFile)> = ev.functions.iter().zip(keys_of(ev)).filter_map(|(f, k)| Some((k?, (f.name.clone(), ev.files.get(f.file_id)?.path.clone())))).collect();
     let live_keys: BTreeSet<&str> = live.iter().map(|(k, _)| k.as_str()).collect();
     let removed: Vec<&FnFingerprint> = base.functions.iter().filter(|(k, _)| !live_keys.contains(k.as_str())).map(|(_, fp)| fp).collect();
     let added: Vec<NameFile> = live.iter().filter(|(k, _)| !base.functions.contains_key(k)).map(|(_, nf)| nf.clone()).collect();
@@ -193,7 +137,8 @@ pub(crate) fn gone<'a>(base: &'a Baseline, ev: &Evidence) -> Vec<&'a FnFingerpri
 pub fn from_evidence(ev: &Evidence) -> Baseline {
     let mut constructs = BTreeSet::new();
     let mut functions = BTreeMap::new();
-    for f in &ev.functions {
+    let keys = keys_of(ev);
+    for (f, key) in ev.functions.iter().zip(keys) {
         for k in f.constructs.keys() {
             constructs.insert(k.clone());
         }
@@ -207,7 +152,7 @@ pub fn from_evidence(ev: &Evidence) -> Baseline {
             }
         }
         functions.insert(
-            fp_key(&f.name, &file.path, f.line_start),
+            key.unwrap_or_else(|| fp_key(&f.name, &file.path, f.line_start)),
             FnFingerprint {
                 name: f.name.clone(),
                 source_sha256: h.finalize().iter().map(|b| format!("{b:02x}")).collect(),

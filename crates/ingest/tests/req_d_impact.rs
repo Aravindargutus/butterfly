@@ -98,7 +98,10 @@ fn ev(n: usize, commits: &[C]) -> Evidence {
 fn res(keys: &[&str]) -> Resolutions {
     Resolutions {
         schema: RESOLUTIONS_SCHEMA.into(),
-        entries: keys.iter().map(|k| Resolution { key: k.to_string(), category: "a".into(), justification: "j".into(), author: "a".into(), date: "2026-01-01".into() }).collect(),
+        entries: keys
+            .iter()
+            .map(|k| Resolution { key: k.to_string(), category: "a".into(), justification: "j".into(), author: "a".into(), date: "2026-01-01".into(), object: None })
+            .collect(),
     }
 }
 
