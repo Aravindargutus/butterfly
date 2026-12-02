@@ -4449,7 +4449,7 @@ function openReview(f) {
     m.onclick = e => { if (e.target === m) closeModal(); };
     return;
   }
-  const key = s2oKey(f); const existing = resFor(key) || {};
+  const key = s2oKey(f); const existing = resFor(key) || {}; const shown = f.objectFingerprint;
   // A review whose object code is no longer the code compiled credits
   // nothing: its notes are shown to start from, but its reviewer and date
   // are not carried onto a review of other code (#23 review).
@@ -4484,7 +4484,9 @@ function openReview(f) {
         if (variantGen !== target.gen || S.variant !== target.variant) { closeModal(); return; }
         localStorage.setItem('sl-author', author.value);
         // close only if it actually persisted, or a failed save loses the draft
-        if (await api('/api/resolutions', { key, category: sel.value, justification: ta.value.trim(), author: author.value, date: date.value }, true, target)) closeModal();
+        // `object` is the listing this form showed: the server refuses the
+        // save if what it holds now is other code (#23 review)
+        if (await api('/api/resolutions', { key, category: sel.value, justification: ta.value.trim(), author: author.value, date: date.value, object: shown }, true, target)) closeModal();
       } }, 'Save')));
   m.append(dlg); m.onclick = e => { if (e.target === m) closeModal(); };
   ta.focus();

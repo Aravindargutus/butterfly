@@ -174,7 +174,9 @@ fn a_review_stays_with_its_compiled_function_when_overloads_swap() {
     // saved through the write path the viewer uses
     fs::copy(dir.join("ev1.json"), dir.join("evidence.json")).unwrap();
     let mut srv = common::serve(Command::new(env!("CARGO_BIN_EXE_butterfly")).arg("serve").arg(dir.join("evidence.json")).current_dir(&dir));
-    let body = serde_json::json!({"key": key, "category": "traceable", "justification": "object listing compared", "author": "me", "date": "2026-11-30"}).to_string();
+    let body =
+        serde_json::json!({"key": key, "category": "traceable", "justification": "object listing compared", "author": "me", "date": "2026-11-30", "object": r1.object_fingerprint})
+            .to_string();
     let (status, reply) = common::request(&mut srv, "POST", "/api/resolutions", &[("Content-Type", "application/json")], &body);
     srv.stop();
     assert_eq!(status, 200, "{reply}");
@@ -248,8 +250,8 @@ fn a_review_is_withdrawn_when_a_move_changes_the_object_code_reviewed() {
     let keys: Vec<String> = [LINE, FIXED].iter().map(|s| ix.key(by_symbol(&ev1, s).id).to_string()).collect();
     fs::copy(dir.join("ev1.json"), dir.join("evidence.json")).unwrap();
     let mut srv = common::serve(Command::new(env!("CARGO_BIN_EXE_butterfly")).arg("serve").arg(dir.join("evidence.json")).current_dir(&dir));
-    for k in &keys {
-        let body = serde_json::json!({"key": k, "category": "traceable", "justification": "object listing compared", "author": "me", "date": "2026-11-30"}).to_string();
+    for (k, s) in keys.iter().zip([LINE, FIXED]) {
+        let body = serde_json::json!({"key": k, "category": "traceable", "justification": "object listing compared", "author": "me", "date": "2026-11-30", "object": by_symbol(&ev1, s).object_fingerprint}).to_string();
         let (status, reply) = common::request(&mut srv, "POST", "/api/resolutions", &[("Content-Type", "application/json")], &body);
         assert_eq!(status, 200, "{reply}");
     }

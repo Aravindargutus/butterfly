@@ -103,3 +103,43 @@ fn per_test_coverage_credits_each_same_line_declaration_to_its_own_test() {
     assert_eq!(ran("runs_second"), vec![second], "the second test ran the declaration at column 132");
     let _ = fs::remove_dir_all(d);
 }
+
+/// #23 review: a record that gives one column endpoint and not the other is
+/// keyed with neither, for its function and for its own records alike, so it
+/// still finds its own coverage. Its function is filed under no columns while
+/// its records were filed under the one endpoint present, so the lookup
+/// missed, and a function that never ran read as executed from the line's
+/// total, which another declaration on that line had run.
+#[test]
+fn a_record_missing_one_column_endpoint_keeps_its_own_line_counts() {
+    let d = butterfly_testsupport::scratch_dir("same-line-decls-partial").canonicalize().unwrap();
+    let mut line = format!("{:<150}", "template <class T> void step(T v)");
+    line.replace_range(51..61, "{ v = 1; }");
+    line.replace_range(100..117, "void step(int v)");
+    line.replace_range(131..141, "{ v = 2; }");
+    fs::write(d.join("s.cpp"), format!("{line}\n")).unwrap();
+    let path = d.join("s.cpp").display().to_string();
+    // the first body never ran, the second ran once
+    let segments = "[[1,52,0,true,true,false],[1,63,0,false,false,false],[1,132,1,true,true,false],[1,143,0,false,false,false]]";
+    let record = |count: u64, c0: u32, c1: u32| {
+        format!(r#"{{"name":"step<int>(int)","count":{count},"regions":[[1,{c0},1,{c1},{count},0,0,0]],"branches":[],"mcdc_records":[],"filenames":[{path:?}]}}"#)
+    };
+    let cov = format!(
+        r#"{{"version":"2.0.1","type":"llvm.coverage.json.export","data":[{{"files":[{{"filename":{path:?},"segments":{segments},"branches":[],"summary":{{}}}}],"functions":[{},{}],"totals":{{}}}}]}}"#,
+        // no start column: a partial pair
+        record(0, 0, 63),
+        record(1, 132, 143)
+    );
+    fs::write(d.join("coverage.json"), cov).unwrap();
+    let ev = butterfly_ingest::ingest(&IngestOptions { coverage_json: d.join("coverage.json"), source_root: Some(d.clone()), ..Default::default() }).expect("ingest");
+
+    let steps: Vec<&Function> = ev.functions.iter().filter(|f| f.name == "step<int>(int)").collect();
+    assert_eq!(steps.len(), 2, "{:?}", steps.iter().map(|f| (f.col_start, f.col_end, f.count)).collect::<Vec<_>>());
+    let partial = steps.iter().find(|f| f.count == 0).expect("the one that never ran");
+    assert_eq!((partial.col_start, partial.col_end), (None, None), "a partial pair is keyed with neither column");
+    assert_eq!(partial.own_lines.as_deref(), Some(&[Some(0)][..]), "its own records' counts, not the line's total");
+    assert_eq!(partial.lines_covered, 0, "the declaration that never ran does not read as executed");
+    let ran = steps.iter().find(|f| f.count == 1).unwrap();
+    assert_eq!(ran.own_lines.as_deref(), Some(&[Some(1)][..]));
+    let _ = fs::remove_dir_all(d);
+}

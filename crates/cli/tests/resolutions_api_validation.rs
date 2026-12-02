@@ -301,13 +301,15 @@ fn a_shared_name_is_reviewed_per_declaration_over_http() {
     std::fs::write(dir.join("evidence.json"), serde_json::to_vec(&v).unwrap()).unwrap();
     let mut srv = start(dir);
 
-    let post = |srv: &mut Server, key: &str| {
-        let body = serde_json::json!({"key": key, "category": "traceable", "justification": "compared", "author": "me", "date": "2026-11-30"}).to_string();
-        request(srv, "POST", "/api/resolutions", &body)
-    };
     // each declaration's key, as the viewer computes it (`s2oKey`)
     let parsed: butterfly_model::Evidence = serde_json::from_value(v).unwrap();
     let ix = butterfly_model::S2oIndex::new(&parsed);
+    // with the fingerprint of the listing the form showed, as the viewer sends it
+    let shown = parsed.functions[0].object_fingerprint.clone();
+    let post = |srv: &mut Server, key: &str| {
+        let body = serde_json::json!({"key": key, "category": "traceable", "justification": "compared", "author": "me", "date": "2026-11-30", "object": shown}).to_string();
+        request(srv, "POST", "/api/resolutions", &body)
+    };
     let keys: Vec<String> = [0, id].iter().map(|&i| ix.key(i).to_string()).collect();
     for k in &keys {
         assert!(k.starts_with(&format!("s2o:{name}")) && k.contains(&format!("|{file}|h:")), "{k}");
@@ -328,4 +330,44 @@ fn a_shared_name_is_reviewed_per_declaration_over_http() {
     assert_eq!(status, 400, "no function has that symbol: {body}");
     let (status, body) = post(&mut srv, &format!("s2o:{name}|{file}|L{line}C1"));
     assert_eq!(status, 400, "a position alone names no function for certain: {body}");
+}
+
+/// #23 review: a review form sends the fingerprint of the object listing it
+/// displayed, and the server saves only if that is the code it holds now. A
+/// form opened on one build and saved after the server restarted on another
+/// build of the same declaration -- same key, other instructions -- is
+/// refused, and nothing reaches the sidecar; so is a save that does not say
+/// which listing it showed. The stored stamp stays the server's own.
+#[test]
+fn a_review_form_for_another_build_of_the_function_is_refused() {
+    let Some(ev) = evidence() else { return };
+    let dir = butterfly_testsupport::scratch_dir("res-api-stale-form");
+    let mut filled: butterfly_model::Evidence = serde_json::from_str(&std::fs::read_to_string(&ev).unwrap()).unwrap();
+    filled.fill_object_fingerprints();
+    let i = filled.functions.iter().position(|f| f.object_fingerprint.is_some()).expect("a function with object code");
+    let key = butterfly_model::S2oIndex::new(&filled).key(i).to_string();
+    let now = filled.functions[i].object_fingerprint.clone().unwrap();
+    std::fs::write(dir.join("evidence.json"), serde_json::to_vec(&filled).unwrap()).unwrap();
+    let mut srv = start(dir);
+
+    let post = |srv: &mut Server, object: serde_json::Value| {
+        let body = serde_json::json!({"key": key, "category": "traceable", "justification": "compared", "author": "me", "date": "2026-11-30", "object": object}).to_string();
+        request(srv, "POST", "/api/resolutions", &body)
+    };
+    // the listing of the build before the restart: same declaration, other code
+    let before = format!("{}{}", &now[..now.len() - 1], if now.ends_with('0') { '1' } else { '0' });
+    assert_ne!(before, now);
+    let (status, body) = post(&mut srv, before.into());
+    assert_eq!(status, 409, "a form showing other object code must not save: {body}");
+    assert!(body.contains("Reload"), "and says what to do: {body}");
+    let (status, body) = post(&mut srv, serde_json::Value::Null);
+    assert_eq!(status, 409, "nor one that does not say which listing it showed: {body}");
+    let (_, saved) = request(&mut srv, "GET", "/api/resolutions", "");
+    assert!(!saved.contains(&key), "nothing was recorded: {saved}");
+    assert!(!srv.dir.join("resolutions.json").exists() || !std::fs::read_to_string(srv.dir.join("resolutions.json")).unwrap().contains(&key), "nor written");
+
+    let (status, body) = post(&mut srv, now.clone().into());
+    assert_eq!(status, 200, "the form for the code held now saves: {body}");
+    let (_, saved) = request(&mut srv, "GET", "/api/resolutions", "");
+    assert!(saved.contains(&now), "stamped with the object code reviewed: {saved}");
 }

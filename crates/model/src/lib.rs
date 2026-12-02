@@ -1607,8 +1607,11 @@ pub struct Resolution {
     pub date: String,
     /// For a source-to-object review, the `object_fingerprint` of the
     /// object code reviewed, stamped by the server when the review is
-    /// written -- never taken from the client. The review credits its
-    /// function only while the function's fingerprint still matches.
+    /// written -- never taken from the client. A client sends the
+    /// fingerprint its form displayed here only as a precondition: the
+    /// server refuses the save unless it is the one it holds. The review
+    /// credits its function only while the function's fingerprint still
+    /// matches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object: Option<String>,
 }

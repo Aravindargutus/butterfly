@@ -969,7 +969,12 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         let requirements = tags.find(&file.text, line_start, line_end);
         let line_requirements = tags.find_lines(&file.text, line_start, line_end);
         let name = demangle(&cfn.name);
-        records_of.entry((name.clone(), file_id, line_start, (col_start > 0).then_some(col_start), line_end, (col_end > 0).then_some(col_end))).or_default().push(cfn);
+        // Both columns or neither, normalised once: the function is keyed by
+        // this pair and its records are filed under it, so a record with one
+        // endpoint missing still finds its own coverage rather than falling
+        // back to the file's summed counts (#23 review).
+        let cols = (col_start > 0 && col_end > 0).then_some((col_start, col_end));
+        records_of.entry((name.clone(), file_id, line_start, cols.map(|c| c.0), line_end, cols.map(|c| c.1))).or_default().push(cfn);
         let id = functions.len();
         fn_by_name.insert(cfn.name.clone(), id);
         fn_by_name.insert(name.clone(), id);
@@ -1004,9 +1009,8 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
             file_id,
             line_start,
             line_end,
-            // both or neither, so a declaration is keyed one way
-            col_start: (col_start > 0 && col_end > 0).then_some(col_start),
-            col_end: (col_start > 0 && col_end > 0).then_some(col_end),
+            col_start: cols.map(|c| c.0),
+            col_end: cols.map(|c| c.1),
             count: cfn.count,
             requirements,
             tests: Vec::new(),
