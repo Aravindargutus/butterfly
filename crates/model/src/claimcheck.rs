@@ -282,8 +282,52 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
                 // checked (#18 review).
                 continue;
             }
-            let name = split_claim(t).map(|(_, s)| s).unwrap_or(t.as_str());
+            // The test run a claim names: the claim exactly, then the Monarch
+            // identity it resolves to (its file qualifier, if any, checked),
+            // and only then a `file::name` split. A Monarch identity has `::`
+            // of its own, so splitting it first named the wrong run, missed,
+            // and left a test that reached nothing agreeing (#20 review).
+            //
+            // A claim Monarch knows as a test it did not execute names that
+            // test, and is never split into another one that ran; and where
+            // the test runs are Monarch's own (coverage from its profiles),
+            // only a file qualifier Monarch validated is ever stripped
+            // (#20 review).
+            let from_profiles = ev.test_results.as_ref().is_some_and(|r| r.tests.iter().any(|x| x.coverage.is_some()));
+            let name: &str = if test_by_name.contains_key(t.as_str()) {
+                t.as_str()
+            } else if let Some(mt) = bound.and_then(|m| m.find(t)) {
+                mt.id.as_str()
+            } else if from_profiles || bound.is_some_and(|m| m.find_not_executed(t).is_some()) {
+                t.as_str()
+            } else {
+                split_claim(t).map(|(_, s)| s).unwrap_or(t.as_str())
+            };
             let Some(&id) = test_by_name.get(name) else {
+                // Monarch ran it, and the evidence has per-test coverage, but
+                // none of it is this test's: its profile was missing or not
+                // attributable. Its verdict is still judged in 3m; whether it
+                // reached this requirement's lines was not checked, and a
+                // passing verdict alone must not make the requirement agree,
+                // nor may the coverage other tests have hide that (review of
+                // 7515f80).
+                if let Some(mt) = bound.and_then(|m| m.find(t)).filter(|_| per_test) {
+                    let why = match mt.coverage.as_ref() {
+                        Some(c) if !c.eligible => format!("its coverage profile was not attributed to it ({})", c.reason.as_deref().unwrap_or("not eligible")),
+                        _ if mt.coverage_profile.is_none() && from_profiles => "Monarch recorded no coverage profile for it".to_string(),
+                        _ => "this evidence has no coverage run of that test".to_string(),
+                    };
+                    out.not_checked.push(NotChecked {
+                        kind: "test-reach-not-checked".into(),
+                        requirement: req.id.clone(),
+                        claimed: t.clone(),
+                        reason: format!(
+                            "Monarch ran `{}`, but {why}, so whether it executed any line this requirement claims was not checked; its verdict is checked as usual",
+                            mt.id
+                        ),
+                    });
+                    continue;
+                }
                 if bound.is_some_and(|m| m.find(t).is_some() || m.find_not_executed(t).is_some()) {
                     // Monarch ran it, or registered it and did not run it:
                     // 3m below says which.

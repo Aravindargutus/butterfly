@@ -20,6 +20,15 @@ fn scratch(tag: &str) -> PathBuf {
     d.canonicalize().unwrap()
 }
 
+/// Held for the whole of each test. The tests write a script and then run
+/// it; on Linux, a process another test forks while that script is still
+/// open for writing keeps it open, and running it fails with "Text file
+/// busy" (ETXTBSY). One test at a time, no write overlaps a fork.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// A script that prints `version` for `--version` and otherwise runs `body`.
 fn fake_ctags(dir: &Path, version: &str, body: &str) -> PathBuf {
     let p = dir.join("fake-ctags");
@@ -46,6 +55,7 @@ fn evidence(root: &Path) -> butterfly_model::Evidence {
 /// choice that does not exist is not swapped for another one.
 #[test]
 fn g01_only_universal_ctags_is_accepted() {
+    let _serial = serial();
     let d = scratch("find");
     let bsd = fake_ctags(&d, "ctags: illegal option -- -", "exit 1");
     assert!(tags::find_ctags(Some(&bsd)).is_none(), "BSD ctags will not do");
@@ -62,6 +72,7 @@ fn g01_only_universal_ctags_is_accepted() {
 /// ignored.
 #[test]
 fn g02_analysed_functions_link_back_and_header_definitions_are_marked() {
+    let _serial = serial();
     let d = scratch("produce");
     let src = d.join("src");
     fs::create_dir_all(&src).unwrap();
@@ -92,6 +103,7 @@ fn g02_analysed_functions_link_back_and_header_definitions_are_marked() {
 /// is an error that says so, never an empty index passed off as complete.
 #[test]
 fn g03_a_failing_ctags_is_an_error() {
+    let _serial = serial();
     let d = scratch("fail");
     let src = d.join("src");
     fs::create_dir_all(&src).unwrap();

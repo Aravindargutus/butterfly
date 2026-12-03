@@ -649,6 +649,57 @@ test; and functions carrying no requirement tag at all — the §6.4.4.3.c
 question. `examples/c-per-test` demonstrates all three, one of each, by
 design.
 
+### Per-test coverage from a Monarch run
+
+```sh
+butterfly ingest build --source-root . \
+  --monarch-results monarch.jsonl --monarch-profiles coverage-profiles
+```
+
+A Monarch run made with `--coverage-profiles DIR` keeps each test's LLVM profile in
+a directory of its own and records it in the results file with its size,
+SHA-256, and whether it can be trusted; Monarch measures nothing. Given that
+directory (or a copy of it), Butterfly makes the coverage itself, with the
+`llvm-profdata` and `llvm-cov` the operator chooses: `--llvm-bin`, then
+`BUTTERFLY_LLVM_BIN`, then `LLVM_BIN`, then the local toolchains Butterfly
+discovers. They must be those of the compiler that wrote the profiles, as
+llvm-profdata refuses a raw profile of another format version. The
+`llvm_bin` a build's build-info records is data from the build under
+analysis: compared with the tools run and noted when it differs, never run.
+The tools are recorded with their version and SHA-256, with every profile,
+in provenance:
+
+- **The aggregate** is the merge of every profile that was collected, whose
+  process exited, and that is the file the record names. It is the coverage
+  every count in the evidence comes from, so the build directory supplies no
+  coverage export, and `--tests` is not given. The profiles are given to
+  `llvm-profdata` in a list file, so a large run is not limited by the
+  host's command-line length.
+- **Each test's own coverage** comes from its profile alone, attributed as a
+  test run named by the Monarch test's identity, when the profile is also
+  fork-free: a process created by `fork` keeps the test's profile name and
+  can write into it. Every such test is credited whatever its verdict; the
+  requirements matrix and the report show the verdict beside it.
+- **A profile belongs to its test** only when its path is exactly
+  `<sha256 of the test's identity>/<pid>.profraw` inside DIR, opened through
+  DIR and the test's directory with no link followed at either, read once,
+  and checked against the recorded size and digest before the tools see
+  those same bytes. The coverage binary is likewise exported from the
+  snapshot whose digest binds the run. One that is not used keeps its reason:
+  `absent`, `unreadable`, `not-exited`, `fork-free-not-established` (Monarch
+  did not establish that no fork occurred), `digest-mismatch`,
+  `missing-file`, or `wrong-path`.
+- **Bound to this build.** A coverage run's executable is the instrumented
+  binary its coverage is exported from, which Butterfly never analyses as
+  object code; so the run is bound when Monarch's executable is that
+  coverage binary (in the build directory, by SHA-256) and its commit is the
+  source revision.
+
+Refused, naming why: a run that recorded no profiles, one with no usable
+profile (with each test's reason; no evidence is written), one not bound to
+the build, profile records that disagree with each other, and the
+combination with `--tests` or a build coverage export.
+
 ## What to test next
 
 `summary` ends with a worklist, and the Overview page carries the same list:
@@ -1002,7 +1053,13 @@ looser matches. A `file::id` claim whose ID Monarch ran in another file, or
 names a test Monarch did not execute (for which it records no file), is
 listed as not checked (`monarch-file-unverified`). Monarch answers
 whether a test ran, cites the requirement and passed, not which lines it
-executed; that still needs per-test coverage.
+executed; that needs per-test coverage, which a Monarch run made with
+`--coverage-profiles` supplies through `--monarch-profiles` (see
+*Per-test coverage from a Monarch run*). Where the evidence has per-test
+coverage but none for a claimed test that Monarch ran, as when its profile
+was not attributed, the test's verdict is still checked and its reach is
+listed as not checked (`test-reach-not-checked`, with the profile's
+reason): a passing verdict alone does not make the requirement agree.
 
 A tag is checked against the document as well as the document against the
 tags: code claiming a requirement nobody wrote down is as much a hole in the

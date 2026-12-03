@@ -57,6 +57,7 @@ code,.mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}.mut
 .banner{border-left:4px solid #9a6700;background:#fff8e1;padding:8px 12px;margin:10px 0}.banner.bad{border-color:#cf222e;background:#fdecec}
 tr.reqtext td{border-top:none;padding-top:0;color:#333;font-size:12px;line-height:1.5}
 .warn-tag{display:inline-block;margin-left:6px;padding:1px 6px;border:1px solid #9a6700;border-radius:3px;color:#9a6700;font-size:11px}
+.ok-tag{display:inline-block;margin-left:6px;padding:1px 6px;border:1px solid #1a7f37;border-radius:3px;color:#1a7f37;font-size:11px}
 .src-tag{display:inline-block;margin-left:6px;font-family:ui-monospace,Menlo,monospace;font-size:11px;color:#555}
 @media print{body{margin:0}h2{page-break-after:avoid}tr{page-break-inside:avoid}}
 "#;
@@ -240,7 +241,22 @@ pub fn render_with_warnings(ev: &Evidence, res: &Resolutions, reqs: Option<&butt
                 } else if r.tests.is_empty() {
                     "<b class=bad>none — implemented, unverified</b>".to_string()
                 } else {
-                    r.tests.iter().map(|&t| esc(&ev.tests[t].name)).collect::<Vec<_>>().join(", ")
+                    r.tests
+                        .iter()
+                        .map(|&t| {
+                            let name = &ev.tests[t].name;
+                            // a Monarch test's coverage is credited whatever its
+                            // verdict, so the verdict is shown with it (#20)
+                            match ev.test_results.as_ref().and_then(|tr| tr.tests.iter().find(|m| m.coverage.as_ref().and_then(|c| c.test_run) == Some(t))) {
+                                Some(m) => {
+                                    let cls = if m.status == butterfly_model::monarch::TestStatus::Pass { "ok" } else { "bad" };
+                                    format!("{} <span class={cls}>({})</span>", esc(name), m.status.as_str())
+                                }
+                                None => esc(name),
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 };
                 let cls = if r.lines_covered == r.lines_total { "ok" } else { "bad" };
                 let _ = write!(o, "<tr><td><code>{}</code></td><td>{fns}</td><td>{tests}</td><td class={cls}>{}/{}</td></tr>", esc(&r.requirement), r.lines_covered, r.lines_total);
@@ -433,7 +449,12 @@ pub fn render_with_warnings(ev: &Evidence, res: &Resolutions, reqs: Option<&butt
                                 Some(d) => format!(" <span class=warn-tag title=\"{}\">explained by {}, {}</span>", esc(&d.explanation), esc(&d.reviewer), esc(&d.date)),
                                 None => String::new(),
                             };
-                            format!("<code>{}</code> <span class={cls}>{}</span>{note}", esc(&t.id), t.status.as_str())
+                            format!(
+                                "<code>{}</code> <span class={cls}>{}</span>{note}{}",
+                                esc(&t.id),
+                                t.status.as_str(),
+                                coverage_note(t, m.rows.iter().find(|r| r.requirement == *req))
+                            )
                         })
                         .collect::<Vec<_>>()
                         .join("<br>")
@@ -448,6 +469,7 @@ pub fn render_with_warnings(ev: &Evidence, res: &Resolutions, reqs: Option<&butt
                 );
             }
             let _ = write!(o, "</table>");
+            profiles_section(&mut o, ev, tr);
             let list = |v: &[String]| v.iter().map(|r| format!("<code>{}</code>", esc(r))).collect::<Vec<_>>().join(", ");
             if !m.requirements_without_passing_test.is_empty() {
                 let _ = write!(
@@ -1071,6 +1093,95 @@ fn unix(t: u64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
     let y = yoe + era * 400 + i64::from(m <= 2);
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// What one Monarch test's profile gave for one requirement, beside its
+/// status (#20): how many of the requirement's lines, in the matrix's own
+/// scope, its own coverage reached, with none said as none (#20 review).
+fn coverage_note(t: &butterfly_model::monarch::TestResult, row: Option<&butterfly_model::reqmatrix::ReqRow>) -> String {
+    match &t.coverage {
+        None => String::new(),
+        Some(c) => match (c.test_run, row) {
+            (Some(run), Some(row)) => {
+                let reached = row.test_reach.get(&run).copied().unwrap_or(0);
+                let cls = if reached == 0 { "warn-tag" } else { "ok-tag" };
+                format!(" <span class={cls}>its coverage reached {reached} of {} line(s) this requirement claims</span>", row.lines_total)
+            }
+            (Some(_), None) => " <span class=warn-tag>coverage attributed; no code here is tagged with this requirement, so there is nothing to reach</span>".into(),
+            (None, _) if c.eligible => " <span class=warn-tag>coverage eligible, but its export was not attributed (see caveats)</span>".into(),
+            (None, _) => format!(" <span class=warn-tag>coverage not attributed: {}</span>", esc(&profile_reason(c.reason.as_deref().unwrap_or("")))),
+        },
+    }
+}
+
+/// A reason in words. `fork-free-not-established` says what Monarch did not
+/// establish, never that a fork happened: an attempt, an unregistered
+/// handler and a missing child report give it too (Monarch TOR-MON-303).
+fn profile_reason(r: &str) -> String {
+    match r {
+        "absent" => "no profile was written (an uninstrumented build, or the process ended without writing one)".into(),
+        "unreadable" => "Monarch could not read the profile".into(),
+        "not-exited" => "the test's process was ended by a signal, so its profile may be incomplete".into(),
+        "fork-free-not-established" => "Monarch did not establish that no fork occurred, so another process may have written into the profile".into(),
+        "digest-mismatch" => "the file is not the one Monarch recorded (size or SHA-256 differs)".into(),
+        "missing-file" => "the profile file is not in the coverage directory".into(),
+        "wrong-path" => "the recorded path does not name this test's own directory".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Where a coverage run's coverage came from: the counts, the coverage
+/// binary, the tools, and every profile not attributed, with its reason.
+fn profiles_section(o: &mut String, ev: &butterfly_model::Evidence, tr: &butterfly_model::monarch::TestResults) {
+    let Some(run) = &tr.coverage_profiles else { return };
+    if !tr.tests.iter().any(|t| t.coverage.is_some()) {
+        let _ = write!(
+            o,
+            "<p class=muted>This Monarch run recorded coverage profiles in <code>{}</code> ({} collected, {} absent, {} unreadable); they were not ingested (no <code>--monarch-profiles</code>).</p>",
+            esc(&run.directory),
+            run.collected,
+            run.absent,
+            run.unreadable
+        );
+        return;
+    }
+    let attributed = tr.tests.iter().filter(|t| t.coverage.as_ref().is_some_and(|c| c.test_run.is_some())).count();
+    let merged = tr.tests.iter().filter(|t| t.coverage.as_ref().is_some_and(|c| c.in_aggregate)).count();
+    let binary = ev.provenance.inputs.iter().find(|i| i.role == "coverage-binary");
+    let tools: Vec<String> = ev
+        .provenance
+        .external_tools
+        .iter()
+        .filter(|t| t.name == "llvm-profdata" || t.name == "llvm-cov")
+        .map(|t| format!("<code>{}</code> {} <span class=muted>{}</span>", esc(&t.name), esc(&t.version), esc(&t.path)))
+        .collect();
+    let _ = write!(
+        o,
+        "<h3>Coverage from the run's profiles</h3><p>The coverage in this report is Butterfly's merge of {merged} of the run's {} profile(s), read from <code>{}</code> as recorded in <code>{}</code>; {attributed} test(s)' own profiles are attributed to them. Exported from the coverage binary <code>{}</code> <span class=muted>{}</span> with {}.</p>",
+        tr.tests.len(),
+        esc(&run.directory),
+        esc(&tr.path),
+        esc(binary.map_or("?", |b| b.path.as_str())),
+        esc(&binary.map_or(String::new(), |b| b.sha256.chars().take(12).collect())),
+        if tools.is_empty() { "tools not recorded".to_string() } else { tools.join(" and ") }
+    );
+    // Not attributed: ineligible, or eligible but its export was refused
+    // (said in the caveats) -- both are listed (#21 review).
+    let not: Vec<&butterfly_model::monarch::TestResult> = tr.tests.iter().filter(|t| t.coverage.as_ref().is_some_and(|c| c.test_run.is_none())).collect();
+    if !not.is_empty() {
+        let _ = write!(o, "<table><tr><th>test</th><th>in the aggregate</th><th>not attributed because</th></tr>");
+        for t in not {
+            let c = t.coverage.as_ref().expect("filtered");
+            let _ = write!(
+                o,
+                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td></tr>",
+                esc(&t.id),
+                if c.in_aggregate { "yes" } else { "no" },
+                if c.eligible { "eligible, but its export was not attributed (see the caveats)".to_string() } else { esc(&profile_reason(c.reason.as_deref().unwrap_or(""))) }
+            );
+        }
+        let _ = write!(o, "</table>");
+    }
 }
 
 #[cfg(test)]
