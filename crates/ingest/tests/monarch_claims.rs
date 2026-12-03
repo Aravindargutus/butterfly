@@ -157,6 +157,40 @@ fn m08_an_unverified_claim_is_not_judged_by_coverage_either() {
     assert!(r.disagreements.iter().any(|d| d.kind == "test-does-not-reach"), "{r:?}");
 }
 
+/// The reviewer's #20 probe: a Monarch identity with `::` of its own, whose
+/// coverage reached none of the requirement's code. Bare or file-qualified,
+/// the claim names the same test run and the same verdict: it does not
+/// reach.
+#[test]
+fn m09_a_namespaced_identity_is_judged_by_its_own_coverage() {
+    let run: &[(&str, &[&str], TestStatus)] = &[("suite::t_clamp", &["LLR-0"], TestStatus::Pass)];
+    let mut e = evidence(run, true);
+    e.tests = vec![butterfly_model::TestRun { id: 0, name: "suite::t_clamp".into(), path: "t.json".into(), functions: vec![], lines: Default::default() }];
+    for claim in ["suite::t_clamp", "tests/t.rs::suite::t_clamp"] {
+        let r = compare(&e, &claiming(&[claim]));
+        assert!(r.agreed.is_empty(), "{claim}: {r:?}");
+        assert_eq!(kinds(&r), ["test-does-not-reach"], "{claim}: {r:?}");
+    }
+}
+
+/// The reviewer's second #20 probe: `t_clamp` ran, and `suite::t_clamp` is
+/// a registered test Monarch did not execute. A claim of the skipped one
+/// names it, is not split into the one that ran, and is not in the run.
+#[test]
+fn m10_a_test_monarch_did_not_execute_is_never_credited_as_another() {
+    let mut e = evidence(&[("t_clamp", &["LLR-0"], TestStatus::Pass)], true);
+    let tr = e.test_results.as_mut().unwrap();
+    tr.not_executed = vec!["suite::t_clamp".into()];
+    let mut lines = std::collections::BTreeMap::new();
+    lines.insert(0usize, vec![(1u32, 3u32)]);
+    e.functions[0].tests = vec![0];
+    e.tests = vec![butterfly_model::TestRun { id: 0, name: "t_clamp".into(), path: "t.json".into(), functions: vec![0], lines }];
+    let r = compare(&e, &claiming(&["t_clamp", "suite::t_clamp"]));
+    assert!(r.agreed.is_empty(), "{r:?}");
+    assert!(kinds(&r).contains(&"test-not-in-run"), "{r:?}");
+    assert!(r.disagreements.iter().any(|d| d.claimed == "suite::t_clamp" && d.kind == "test-not-in-run"), "{r:?}");
+}
+
 /// A claimed test that Monarch registered but did not run is not agreement,
 /// also when per-test coverage has a run of the same short name that reaches
 /// the requirement's code: the claim names Monarch's test, and Monarch says
@@ -181,4 +215,57 @@ fn m12_a_legacy_disposition_reads_as_one() {
     let r = compare(&e, &claiming(&["t::failing"]));
     let d = r.disagreements.iter().find(|d| d.kind == "test-did-not-pass").expect("{r:?}");
     assert!(d.measured.contains("(explained, reviewer and date not kept: known defect PR-12)"), "{}", d.measured);
+}
+
+/// The review of 7515f80: in one run, one test's profile was attributed and
+/// reached the requirement's code, and a second passing test's was not. The
+/// second claim is not agreement: its verdict is checked, its reach is listed
+/// as not checked, whatever coverage the first test has.
+#[test]
+fn m13_a_passing_test_without_attributed_coverage_is_not_agreement() {
+    use butterfly_model::monarch::{CoverageProfile, TestCoverage};
+    let run: &[(&str, &[&str], TestStatus)] = &[("t::covered", &["LLR-0"], TestStatus::Pass), ("t::uncovered", &["LLR-0"], TestStatus::Pass)];
+    let profile =
+        |state: &str| CoverageProfile { file: "x/1.profraw".into(), state: state.into(), exited: true, other_files: 0, fork_free: true, bytes: None, sha256: None, reason: None };
+    let mixed = |second: Option<TestCoverage>, status: TestStatus| {
+        let mut e = evidence(run, true);
+        let tr = e.test_results.as_mut().unwrap();
+        tr.tests[0].coverage_profile = Some(profile("collected"));
+        tr.tests[0].coverage = Some(TestCoverage { in_aggregate: true, eligible: true, reason: None, test_run: Some(0) });
+        tr.tests[1].coverage_profile = Some(profile("absent"));
+        tr.tests[1].coverage = second;
+        tr.tests[1].status = status;
+        let lines: std::collections::BTreeMap<usize, Vec<(u32, u32)>> = [(0usize, vec![(1u32, 3u32)])].into_iter().collect();
+        e.functions[0].tests = vec![0];
+        e.tests = vec![butterfly_model::TestRun { id: 0, name: "t::covered".into(), path: "covered.json".into(), functions: vec![0], lines }];
+        e
+    };
+    let absent = Some(TestCoverage { in_aggregate: false, eligible: false, reason: Some("absent".into()), test_run: None });
+
+    // control: with the second test citing another requirement, the covered
+    // test alone is claimed and agrees
+    let mut e = mixed(absent.clone(), TestStatus::Pass);
+    e.test_results.as_mut().unwrap().tests[1].requirements = vec!["LLR-9".into()];
+    let r = compare(&e, &claiming(&["t::covered"]));
+    assert!(r.disagreements.is_empty() && r.not_checked.is_empty(), "{r:?}");
+    assert_eq!(r.agreed, vec!["LLR-0"]);
+
+    // the reviewer's case: both claimed, both pass
+    let r = compare(&mixed(absent.clone(), TestStatus::Pass), &claiming(&["t::covered", "t::uncovered"]));
+    assert!(r.disagreements.is_empty(), "{r:?}");
+    assert!(r.agreed.is_empty(), "a passing verdict alone is not agreement: {r:?}");
+    assert_eq!(r.not_checked.iter().map(|n| (n.kind.as_str(), n.claimed.as_str())).collect::<Vec<_>>(), [("test-reach-not-checked", "t::uncovered")], "{r:?}");
+    assert!(r.not_checked[0].reason.contains("not attributed to it (absent)"), "{}", r.not_checked[0].reason);
+
+    // the verdict is still judged
+    let r = compare(&mixed(absent, TestStatus::Fail), &claiming(&["t::covered", "t::uncovered"]));
+    assert_eq!(kinds(&r), ["test-did-not-pass"], "{r:?}");
+    assert_eq!(r.not_checked.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>(), ["test-reach-not-checked"], "{r:?}");
+
+    // a test with no coverage decision at all says so
+    let mut e = mixed(None, TestStatus::Pass);
+    e.test_results.as_mut().unwrap().tests[1].coverage_profile = None;
+    let r = compare(&e, &claiming(&["t::covered", "t::uncovered"]));
+    assert!(r.agreed.is_empty(), "{r:?}");
+    assert!(r.not_checked[0].reason.contains("Monarch recorded no coverage profile"), "{}", r.not_checked[0].reason);
 }

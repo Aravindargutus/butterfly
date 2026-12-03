@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Run with: node --test ui/monarch_coverage.test.cjs
+//
+// A Monarch test's reach in the viewer's requirement panel (#20, #20
+// review): scoped as the requirements matrix scopes a requirement, a
+// function-level tag the function's instrumented lines, a line-level tag only
+// its own lines, and none said as none.
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+class Element {
+  constructor(tag, text = '') { this.tag = tag; this.children = []; this.attrs = {}; this.text = text; this.style = {}; }
+  append(...c) { this.children.push(...c); }
+  setAttribute(k, v) { this.attrs[k] = v; }
+  addEventListener() {}
+  get textContent() { return this.text + this.children.map(c => c.textContent).join(''); }
+}
+
+function setup(ev) {
+  const context = vm.createContext({
+    console: { error() {} }, URL, setTimeout, clearTimeout,
+    localStorage: { getItem: () => null },
+    document: { addEventListener() {}, getElementById: () => null, createElement: t => new Element(t), createTextNode: t => new Element('#text', t) },
+  });
+  const source = fs.readFileSync(`${__dirname}/app.js`, 'utf8');
+  vm.runInContext(source.slice(0, source.lastIndexOf('\ninit().catch')), context);
+  context.EV = ev;
+  vm.runInContext('S.ev = EV;', context);
+  return code => vm.runInContext(code, context);
+}
+
+// One file of 10 lines, all instrumented; f0 spans 1-5 and is tagged R1 as a
+// whole; f1 spans 6-10 with only line 8 tagged R2.
+const line = { count: 1 };
+const ev = tests => ({
+  files: [{ lines: Array(10).fill(line), text: Array(10).fill('x') }],
+  functions: [
+    { id: 0, fileId: 0, lineStart: 1, lineEnd: 5, requirements: ['R1'], lineRequirements: {} },
+    { id: 1, fileId: 0, lineStart: 6, lineEnd: 10, requirements: [], lineRequirements: { 8: ['R2'] } },
+  ],
+  tests,
+});
+const tag = (run, id, coverage) => run(`coverageTag(${JSON.stringify({ coverage })}, ${JSON.stringify(id)})`);
+
+test('a function-level tag: the test reached some of the function', () => {
+  const run = setup(ev([{ id: 0, name: 't', functions: [0], lines: { 0: [[1, 2]] } }]));
+  assert.match(tag(run, 'R1', { eligible: true, inAggregate: true, testRun: 0 }).textContent, /reached 2 of 5 line/);
+});
+
+test('a line-level tag: only its own line counts, not the whole function', () => {
+  const run = setup(ev([{ id: 0, name: 't', functions: [1], lines: { 0: [[6, 7], [9, 10]] } }]));
+  assert.match(tag(run, 'R2', { eligible: true, inAggregate: true, testRun: 0 }).textContent, /reached 0 of 1 line/);
+  const hit = setup(ev([{ id: 0, name: 't', functions: [1], lines: { 0: [[8, 8]] } }]));
+  assert.match(tag(hit, 'R2', { eligible: true, inAggregate: true, testRun: 0 }).textContent, /reached 1 of 1 line/);
+});
+
+test('no reach is said as none, never as attributed', () => {
+  const run = setup(ev([{ id: 0, name: 't', functions: [], lines: {} }]));
+  const t = tag(run, 'R1', { eligible: true, inAggregate: true, testRun: 0 }).textContent;
+  assert.match(t, /reached 0 of 5 line/);
+  assert.doesNotMatch(t, /coverage attributed/);
+});
+
+test('a profile not attributed says why, in what Monarch established', () => {
+  const run = setup(ev([]));
+  const t = tag(run, 'R1', { eligible: false, inAggregate: true, reason: 'fork-free-not-established' }).textContent;
+  assert.match(t, /did not establish that no fork occurred/);
+  assert.doesNotMatch(t, /forked/);
+});

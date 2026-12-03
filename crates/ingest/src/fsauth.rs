@@ -253,6 +253,27 @@ impl HeldDir {
         Ok(HeldDir { file: open_dir_nofollow(None, path)?, path: path.to_path_buf() })
     }
 
+    /// The directory `name` in this one, opened through this one's
+    /// descriptor and refusing a symlink there (#20 review).
+    pub fn subdir(&self, name: &std::ffi::OsStr) -> std::io::Result<HeldDir> {
+        Ok(HeldDir { file: open_dir_nofollow(Some(&self.file), Path::new(name))?, path: self.path.join(name) })
+    }
+
+    /// The file `name` in this one, opened for reading through this one's
+    /// descriptor, refusing a symlink there and not blocking on a fifo; the
+    /// caller's `fstat` rejects anything that is not a regular file.
+    pub fn open_file(&self, name: &std::ffi::OsStr) -> std::io::Result<File> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let c = cstr(name)?;
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let fd = unsafe { libc::openat(self.file.as_raw_fd(), c.as_ptr(), flags) };
+        if fd < 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(if e.raw_os_error() == Some(libc::ELOOP) { std::io::Error::other("it is a symlink") } else { e });
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
     /// The name it was opened by -- for messages, and for the commands that
     /// can only be given a path. What the build itself removes or recreates
     /// goes through the descriptor, never through this.

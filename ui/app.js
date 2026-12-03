@@ -513,6 +513,67 @@ async function showReq(chip, id) {
   el.style.left = `${Math.round(Math.min(Math.max(8, b.left), window.innerWidth - w - 8))}px`;
 }
 
+// What a Monarch test's own profile gave (#20), in the report's words.
+// `fork-free-not-established` says what Monarch did not establish, never that
+// a fork happened.
+const PROFILE_REASON = {
+  'absent': 'no profile was written',
+  'unreadable': 'Monarch could not read the profile',
+  'not-exited': 'the process was ended by a signal, so its profile may be incomplete',
+  'fork-free-not-established': 'Monarch did not establish that no fork occurred',
+  'digest-mismatch': 'the file is not the one Monarch recorded',
+  'missing-file': 'the profile file is not in the coverage directory',
+  'wrong-path': 'the recorded path does not name this test\'s own directory',
+};
+
+// The lines requirement `id` claims, as the requirements matrix scopes them
+// (crates/model/src/reqmatrix.rs, scoped_lines): a function-level tag claims
+// the function's instrumented lines, a line-level tag only its own lines in
+// the function; one source line shared by two functions counts once.
+function reqScope(id) {
+  const lines = new Map();
+  for (const f of S.ev.functions) {
+    const whole = (f.requirements || []).includes(id);
+    const tagged = Object.entries(f.lineRequirements || {}).filter(([, rs]) => rs.includes(id)).map(([l]) => +l);
+    if (!whole && !tagged.length) continue;
+    const file = S.ev.files[f.fileId];
+    const instrumented = ln => {
+      if (ln < 1) return false;
+      if (f.ownLines) { const c = f.ownLines[ln - f.lineStart]; return ln >= f.lineStart && c !== undefined && c !== null; }
+      const l = file.lines[ln - 1];
+      return !!l && l.count !== null && l.count !== undefined;
+    };
+    const set = lines.get(f.fileId) || new Set();
+    const end = Math.min(f.lineEnd, file.text.length);
+    if (whole) { for (let ln = Math.max(1, f.lineStart); ln <= end; ln++) if (instrumented(ln)) set.add(ln); }
+    for (const ln of tagged) if (ln >= f.lineStart && ln <= f.lineEnd && instrumented(ln)) set.add(ln);
+    lines.set(f.fileId, set);
+  }
+  return lines;
+}
+
+// A Monarch test's coverage beside its status: how many of the lines
+// requirement `id` claims its own profile reached (none said as none), or
+// why it has no attributed coverage (#20, #20 review).
+function coverageTag(t, id) {
+  const c = t.coverage;
+  if (!c) return null;
+  if (c.testRun == null) {
+    if (c.eligible) return h('span', { class: 'rp-tag' }, 'coverage eligible, not attributed (see caveats)');
+    return h('span', { class: 'rp-tag', style: 'color:var(--unc)' }, 'coverage not attributed: ' + (PROFILE_REASON[c.reason] || c.reason));
+  }
+  const run = S.ev.tests[c.testRun];
+  const scope = reqScope(id);
+  let total = 0, reached = 0;
+  for (const [fid, set] of scope) {
+    const ranges = (run && run.lines && run.lines[fid]) || [];
+    for (const ln of set) { total++; if (ranges.some(([a, b]) => a <= ln && ln <= b)) reached++; }
+  }
+  if (!total) return h('span', { class: 'rp-tag' }, 'coverage attributed; no code here claims this requirement');
+  return h('span', { class: 'rp-tag ' + (reached === total ? 'ok' : ''), style: reached ? '' : 'color:var(--unc)' },
+    `its coverage reached ${reached} of ${total} line(s) this requirement claims`);
+}
+
 // Monarch's verdicts for one requirement (#16), from the results file the
 // evidence was ingested with. The statuses are Monarch's; the panel says so,
 // so a reader does not take them for something Butterfly measured.
@@ -545,7 +606,8 @@ function monarchVerdicts(id) {
       h('span', { class: ok ? 'ok' : '', style: ok ? '' : 'color:var(--unc)' }, t.status),
       t.disposition ? h('span', { class: 'rp-tag', title: t.disposition.explanation },
         t.disposition.legacy ? 'explained, reviewer and date not kept: re-ingest to credit it'
-          : `explained by ${t.disposition.reviewer}, ${t.disposition.date}`) : null));
+          : `explained by ${t.disposition.reviewer}, ${t.disposition.date}`) : null,
+      coverageTag(t, id)));
   }
   wrap.append(h('div', { class: 'rp-none' }, 'statuses as Monarch recorded them, from ' + tr.path));
   return wrap;

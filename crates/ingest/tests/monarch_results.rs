@@ -420,6 +420,12 @@ fn n07_a_null_execution_is_absent() {
     r[0]["execution"] = json!({"kind": "host", "host_executable": null});
     let e = parse(&lines(&r), "r.jsonl", DIGEST).unwrap().execution.unwrap();
     assert_eq!(e.host_executable_path, None);
+    // coverage_profiles null on both sides is a run without profiles
+    let mut r = run();
+    let last = r.len() - 1;
+    r[0]["coverage_profiles"] = Value::Null;
+    r[last]["coverage_profiles"] = Value::Null;
+    assert!(parse(&lines(&r), "r.jsonl", DIGEST).unwrap().coverage_profiles.is_none());
 }
 
 #[test]
