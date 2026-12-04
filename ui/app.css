@@ -821,3 +821,21 @@ button.badge { font-family: var(--font); cursor: pointer; }
 .bf-node text.go { font-size: 13px; fill: var(--fg-2); cursor: pointer; }
 .bf-node text.go:hover { fill: var(--accent); }
 .bf-node text.capped { font-family: var(--mono); font-size: 9.5px; fill: var(--fg-2); }
+
+/* Object-code MC/DC (object-mcdc-cli-and-viewer.md §9). A conditionally
+   witnessed condition is never drawn in the colour of a proven one: amber,
+   dashed, and labelled "not counted". */
+.cw, td.cw, .st.cw { color: var(--jus); }
+.st.cw, td.om-res.cw { border: 1px dashed var(--jus); }
+.cw-beside { color: var(--jus); font-size: 11px; margin-left: 6px; }
+.om-label { color: var(--fg-1); font-size: 12px; margin: 4px 0 8px; }
+.om-label.bad, .om-error { color: var(--unc); }
+.om-error { border-left: 3px solid var(--unc); background: var(--unc-bg); padding: 6px 10px; margin: 6px 0; }
+.om-deciding.cov b, .om-tile.cov .v { color: var(--cov); }
+.om-deciding.unc b, .om-tile.unc .v { color: var(--unc); }
+.om-excl { border-left: 3px solid var(--jus); background: var(--jus-bg); padding: 6px 10px; margin: 6px 0; font-size: 12px; }
+.om-mark { color: var(--accent-2); cursor: pointer; }
+.om-copies { margin: 6px 0; }
+.om-points { font-size: 11px; color: var(--fg-1); margin-bottom: 6px; }
+.om-pair { font-size: 11px; cursor: default; }
+.om-h { margin-top: 6px; }

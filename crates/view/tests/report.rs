@@ -50,6 +50,7 @@ fn minimal() -> Evidence {
             outcome_edges_measured: None,
             unreachable_blocks: vec![],
             compiler_generated: BTreeMap::new(),
+            object_sha256: None,
         }),
         variants: vec![],
         symbol_id: None,

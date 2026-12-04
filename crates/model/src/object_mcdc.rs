@@ -326,6 +326,16 @@ pub struct ObjectMcdc {
     pub caveats: Vec<String>,
 }
 
+/// One summary category of BF-OMCDC-071 (§9.4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Category {
+    pub name: &'static str,
+    /// None: not available in this milestone, and `note` says why.
+    pub count: Option<usize>,
+    pub note: String,
+}
+
 /// A saved policy is one this version can decide under.
 pub fn check_policy(p: &Policy) -> Result<(), String> {
     if !matches!(p.source.as_str(), "llvm" | "object-trace") {
@@ -468,6 +478,52 @@ impl ObjectMcdc {
             None
         };
         Deciding { numerator: count(Outcome::Proven), denominator, conditionally_witnessed: count(Outcome::ConditionallyWitnessed), unknown }
+    }
+
+    /// The summary categories of BF-OMCDC-071 under `form`, as this
+    /// milestone delivers them (object-mcdc-cli-and-viewer.md §9.4): each
+    /// is a count or, where this version cannot establish it, none with the
+    /// reason, never a zero standing for "not measured". The report and the
+    /// viewer show this list as it is.
+    pub fn categories(&self, form: &str) -> Vec<Category> {
+        let n = self.decisions.len();
+        let refused_input = self.refused_input.is_some();
+        let code = |c: &str| self.decisions.iter().filter(|d| d.refused.as_ref().is_some_and(|r| r.code == c)).count();
+        let accepted: Vec<&Decision> = if refused_input { Vec::new() } else { self.decisions.iter().filter(|d| d.refused.is_none()).collect() };
+        let mut by_reason: BTreeMap<&str, usize> = BTreeMap::new();
+        for d in &self.decisions {
+            if let Some(r) = &d.refused {
+                *by_reason.entry(r.code.as_str()).or_default() += 1;
+            }
+        }
+        let refused_note = match &self.refused_input {
+            Some(why) => format!("every declared decision: the object-trace input was refused ({why})"),
+            None if by_reason.is_empty() => "none".into(),
+            None => by_reason.iter().map(|(c, k)| format!("{c} {k}")).collect::<Vec<_>>().join(" · "),
+        };
+        // Mapped and accepted, but no copy ran in any start; or refused as
+        // not traced.
+        let never_ran = accepted.iter().filter(|d| !d.copies.iter().any(|c| c.boots.iter().any(|b| b.executed))).count();
+        let results = |o: Outcome| self.decisions.iter().flat_map(|d| d.results.iter()).filter(|r| r.form == form && r.result == o).count();
+        let cat = |name: &'static str, count: Option<usize>, note: String| Category { name, count, note };
+        vec![
+            cat("inventoried", Some(n), "declared in the decision file, not reconciled against the build".into()),
+            cat("accepted", Some(accepted.len()), "mapped and bound to the campaign".into()),
+            cat("refused", Some(if refused_input { n } else { by_reason.values().sum() }), refused_note),
+            cat("absent", Some(code("absent-in-object")), "absent-in-object: mapping found no code in the flight ELF".into()),
+            cat("not traced", Some(never_ran + code("not-traced")), "accepted, but no compiled copy ran in any test's start".into()),
+            cat("outcome-check-dependent", Some(code("outcome-check-dependent")), "an outcome-shared condition without operand recomputation: no credit".into()),
+            cat("conditions proven", Some(results(Outcome::Proven)), "counted in the deciding form's fraction".into()),
+            cat(
+                "conditions conditionally witnessed",
+                Some(results(Outcome::ConditionallyWitnessed)),
+                "every copy has a pair, but the inventory rests on an exclusion: shown, never counted".into(),
+            ),
+            cat("conditions unproven", Some(results(Outcome::Unproven)), "no valid pair in every compiled copy, or the decision or input refused".into()),
+            cat("justified", Some(0), "0 by policy: the saved policy allows no justification categories (justifications = [])".into()),
+            cat("not analysed", None, "not available in this milestone: there is no compiler-side inventory to compare the declared set with".into()),
+            cat("not flight code", None, "not available in this milestone".into()),
+        ]
     }
 
     /// Load-time validation (§7.3): every pair re-checked against its form's
