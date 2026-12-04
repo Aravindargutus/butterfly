@@ -515,3 +515,133 @@ fn an_unreadable_directory_under_a_required_glob_is_an_error_even_beside_a_match
     // and what it did find is not read as if it were all of it
     assert!(r.records.is_empty(), "{:?}", r.records.iter().map(|x| &x.id).collect::<Vec<_>>());
 }
+
+/// Run `body` with `dir` made unreadable (mode 000), restoring it after.
+/// `None` when this machine can read it anyway (running as root): the
+/// premise of the test cannot be set up, which is a skip, never a pass.
+#[cfg(unix)]
+fn with_locked<T>(dir: &Path, body: impl FnOnce() -> T) -> Option<T> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(dir).is_ok() {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        butterfly_testsupport::not_applicable("a directory with mode 000 is still readable here (running as root?)");
+        return None;
+    }
+    let out = body();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    Some(out)
+}
+
+/// The glob's own finding, and that the glob contributed no file at all.
+fn walk_error<'a>(r: &'a butterfly_trace::check::Report, glob: &str) -> &'a butterfly_trace::finding::Finding {
+    let m = r.files.iter().find(|m| m.glob == glob).expect("the glob is reported");
+    assert!(m.files.is_empty(), "no partial file list for {glob}: {:?}", m.files);
+    assert_eq!(r.exit, 3, "{}", check::render(r));
+    r.findings.iter().find(|f| f.code == "TR-I-09" && f.severity == Severity::Error).unwrap_or_else(|| panic!("{}", check::render(r)))
+}
+
+#[cfg(unix)]
+#[test]
+fn a_literal_name_after_a_wildcard_in_an_unreadable_directory_is_an_error_beside_a_match() {
+    // the review of 17278ba: req/*/requirements.yaml, one readable, one not
+    let d = project(
+        "[trace]\nlevel = \"C\"\n[trace.files]\nrequirements = [\"req/*/requirements.yaml\"]\n",
+        &[("req/a/requirements.yaml", &reqs(&[sys("SYS-1")])), ("req/locked/requirements.yaml", &reqs(&[sys("SYS-2")]))],
+    );
+    let Some(r) = with_locked(&d.join("req/locked"), || run(&d, Profile::Development)) else { return };
+    let f = walk_error(&r, "req/*/requirements.yaml");
+    assert!(f.message.contains("cannot read") && f.message.contains("req/locked/requirements.yaml"), "{}", f.message);
+    assert!(r.records.is_empty(), "the readable sibling is not read as if it were all of it");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_literal_directory_after_a_wildcard_in_an_unreadable_directory_is_an_error() {
+    let d = project(
+        "[trace]\nlevel = \"C\"\n[trace.files]\nrequirements = [\"req/*/sub/r.yaml\"]\n",
+        &[("req/a/sub/r.yaml", &reqs(&[sys("SYS-1")])), ("req/locked/sub/r.yaml", &reqs(&[sys("SYS-2")]))],
+    );
+    let Some(r) = with_locked(&d.join("req/locked"), || run(&d, Profile::Development)) else { return };
+    assert!(walk_error(&r, "req/*/sub/r.yaml").message.contains("req/locked/sub"));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_path_is_an_error_even_for_an_optional_glob_with_no_wildcard() {
+    let d = project(
+        "[trace]\nlevel = \"C\"\n[trace.files]\nrequirements = [\"r.yaml\"]\nmore = { globs = [\"locked/m.yaml\"], required = false }\n",
+        &[("r.yaml", &reqs(&[sys("SYS-1")])), ("locked/m.yaml", &reqs(&[sys("SYS-2")]))],
+    );
+    let Some(r) = with_locked(&d.join("locked"), || run(&d, Profile::Development)) else { return };
+    assert!(walk_error(&r, "locked/m.yaml").message.contains("locked/m.yaml"));
+}
+
+#[test]
+fn a_genuinely_missing_path_is_still_an_empty_match() {
+    // optional globs that match nothing, by every route that means "absent"
+    let d = project(
+        "[trace]\nlevel = \"C\"\n[trace.files]\nrequirements = [\"r.yaml\"]\n\
+         more = { globs = [\"nowhere/*.yaml\", \"*/nothing.yaml\", \"r.yaml/x.yaml\", \"missing.yaml\", \"*/x/y.yaml\"], required = false }\n",
+        &[("r.yaml", &reqs(&[sys("SYS-1")])), ("sub/other.txt", "x")],
+    );
+    let r = run(&d, Profile::Development);
+    assert!(r.findings.is_empty(), "{}", check::render(&r));
+    assert_eq!(r.records.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_a_glob_would_go_through_is_an_error_and_a_named_one_is_followed() {
+    use std::os::unix::fs::symlink;
+    // a linked directory under **
+    let d = project(
+        "[trace]\nlevel = \"C\"\n[trace.files]\nrequirements = [\"req/**/*.yaml\"]\n",
+        &[("req/a.yaml", &reqs(&[sys("SYS-1")])), ("elsewhere/b.yaml", &reqs(&[sys("SYS-2")]))],
+    );
+    symlink(d.join("elsewhere"), d.join("req/linked")).unwrap();
+    let r = run(&d, Profile::Development);
+    let f = walk_error(&r, "req/**/*.yaml");
+    assert!(f.message.contains("req/linked") && f.message.contains("symbolic link to a directory"), "{}", f.message);
+    // a linked file a wildcard matches
+    let d = project(
+        "[trace]\nlevel = \"C\"\n[trace.files]\nrequirements = [\"req/*.yaml\"]\n",
+        &[("req/a.yaml", &reqs(&[sys("SYS-1")])), ("elsewhere/b.yaml", &reqs(&[sys("SYS-2")]))],
+    );
+    symlink(d.join("elsewhere/b.yaml"), d.join("req/b.yaml")).unwrap();
+    let r = run(&d, Profile::Development);
+    assert!(walk_error(&r, "req/*.yaml").message.contains("req/b.yaml"));
+    // the same file named whole by the operator is followed, as ingest does (#341)
+    std::fs::write(d.join("butterfly.toml"), "[trace]\nlevel = \"C\"\n[trace.files]\nrequirements = [\"req/a.yaml\", \"req/b.yaml\"]\n").unwrap();
+    let r = run(&d, Profile::Development);
+    assert!(r.findings.is_empty(), "{}", check::render(&r));
+    assert_eq!(r.records.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), vec!["SYS-1", "SYS-2"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hard_linked_file_a_glob_finds_is_refused_and_a_named_one_is_read() {
+    let d =
+        project("[trace]\nlevel = \"C\"\n[trace.files]\nrequirements = [\"req/*.yaml\"]\n", &[("req/a.yaml", &reqs(&[sys("SYS-1")])), ("outside.yaml", &reqs(&[sys("SYS-2")]))]);
+    std::fs::hard_link(d.join("outside.yaml"), d.join("req/b.yaml")).unwrap();
+    let r = run(&d, Profile::Development);
+    let f = r.findings.iter().find(|f| f.code == "TR-I-12").unwrap_or_else(|| panic!("{}", check::render(&r)));
+    assert!(f.message.contains("req/b.yaml") && f.message.contains("hard links"), "{}", f.message);
+    assert_eq!(r.exit, 3);
+    std::fs::write(d.join("butterfly.toml"), "[trace]\nlevel = \"C\"\n[trace.files]\nrequirements = [\"req/b.yaml\"]\n").unwrap();
+    let r = run(&d, Profile::Development);
+    assert!(r.findings.is_empty(), "{}", check::render(&r));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_a_glob_finds_is_an_error_and_does_not_hang_the_check() {
+    let d = project("[trace]\nlevel = \"C\"\n[trace.files]\nrequirements = [\"req/*.yaml\"]\n", &[("req/a.yaml", &reqs(&[sys("SYS-1")]))]);
+    let made = std::process::Command::new("mkfifo").arg(d.join("req/pipe.yaml")).status();
+    if !made.is_ok_and(|s| s.success()) {
+        butterfly_testsupport::not_applicable("mkfifo is not available here");
+        return;
+    }
+    let r = run(&d, Profile::Development);
+    assert!(walk_error(&r, "req/*.yaml").message.contains("req/pipe.yaml") && walk_error(&r, "req/*.yaml").message.contains("not a regular file"));
+}

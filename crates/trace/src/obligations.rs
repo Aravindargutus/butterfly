@@ -311,7 +311,7 @@ pub fn evaluate(cfg: &Config, profile: Profile, set: &Set, evidence: &dyn Eviden
                 if !others.is_empty() {
                     push(Obligation::ReqOther, r, id, &|| match &rec.verified_by {
                         Some(v) => (Outcome::Declared, format!("{} by {v}", others.join(", "))),
-                        None => (Outcome::Gap, format!("{} named, with no verified_by", others.join(", "))),
+                        None => (Outcome::Gap, format!("{} named, with no verified_by naming a document and its version", others.join(", "))),
                     });
                 }
             }

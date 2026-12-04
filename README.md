@@ -1081,8 +1081,12 @@ butterfly trace check --json
 ```
 
 Each finding has a code (`TR-I-*` for records, `TR-L-*` for links, `TR-S-*`
-for the profile), a file and a line. A directory a glob cannot read is
-an error, never an empty match. Every obligation gets exactly one
+for the profile), a file and a line. Only a path that does not exist is an
+empty match. A directory a glob cannot read is an error naming it. So is a
+symbolic link a wildcard would have to go through: like ingest (#341),
+trace reads what a wildcard finds only as the file at that name. A path you
+write out in full, or the part of a pattern before its first wildcard,
+follows links as written. Every obligation gets exactly one
 outcome: *satisfied*, *declared*, *gap*, *not checked* or *not applicable*.
 "Not checked" is never counted as a pass. The summary always gives the count
 of each outcome, so a passing check states what it did not look at:
@@ -1091,6 +1095,10 @@ of each outcome, so a passing check states what it did not look at:
 35 satisfied · 0 declared · 0 gaps · 22 not checked (no evidence given; no results given) · 5 not applicable
 ```
 
+- **`verified_by`** names the document and version that verify a
+  requirement by analysis or review. Write it on one line as
+  `SVR-12 rev C`, or as `{ doc: SVR-12, version: C }`. Anything else, such
+  as free text or a document with no version, gives no credit.
 - **Only an active record discharges.** Statuses are classed as active
   (`approved`, `accepted`, `implemented`, `verified`), planned, draft
   (`proposed`, `in-work`) or retired (`deleted`, `rejected`, `obsolete`). A

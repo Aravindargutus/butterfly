@@ -128,3 +128,59 @@ fn an_unreadable_directory_fails_the_check_from_the_command_line() {
     assert_eq!(code, Some(3), "{out}");
     assert!(out.contains("TR-I-09") && out.contains("cannot read directory"), "{out}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_literal_name_after_a_wildcard_in_an_unreadable_directory_fails_the_check() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = butterfly_testsupport::scratch_dir("trace-cli");
+    std::fs::write(d.join("butterfly.toml"), "[trace]\nlevel = \"D\"\n[trace.files]\nrequirements = [\"req/*/requirements.yaml\"]\n").unwrap();
+    for sub in ["a", "locked"] {
+        std::fs::create_dir_all(d.join("req").join(sub)).unwrap();
+        std::fs::write(
+            d.join("req").join(sub).join("requirements.yaml"),
+            "requirements:\n  - id: SYS-1\n    type: system\n    status: approved\n    text: The system shall work.\n",
+        )
+        .unwrap();
+    }
+    let locked = d.join("req/locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_ok() {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        butterfly_testsupport::not_applicable("a directory with mode 000 is still readable here (running as root?)");
+        return;
+    }
+    let (code, out, _) = bf_in(&d, &["trace", "check"]);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(code, Some(3), "{out}");
+    assert!(out.contains("TR-I-09") && out.contains("req/locked/requirements.yaml"), "{out}");
+}
+
+#[test]
+fn a_verified_by_with_no_version_fails_the_check_and_a_whole_one_passes() {
+    let d = butterfly_testsupport::scratch_dir("trace-cli");
+    std::fs::write(d.join("butterfly.toml"), "[trace]\nlevel = \"D\"\n[trace.files]\nrequirements = [\"r.yaml\"]\n").unwrap();
+    let write = |vb: &str| {
+        std::fs::write(
+            d.join("r.yaml"),
+            format!(
+                "requirements:\n  - id: SYS-1\n    type: system\n    status: approved\n    text: The system shall work.\n\
+                 \x20 - id: HLR-1\n    type: high-level\n    status: approved\n    parents: [SYS-1]\n    text: The software shall work.\n\
+                 \x20   verification_method: [analysis]\n    verified_by: {vb}\n"
+            ),
+        )
+        .unwrap()
+    };
+    write("SVR-12");
+    let (code, out, _) = bf_in(&d, &["trace", "check"]);
+    assert_eq!(code, Some(3), "{out}");
+    assert!(out.contains("TR-I-13") && out.contains("O-REQ-OTHER"), "{out}");
+    write("SVR-12 rev C");
+    let (code, out, _) = bf_in(&d, &["trace", "check", "--json"]);
+    assert_eq!(code, Some(0), "{out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let hlr = v["records"].as_array().unwrap().iter().find(|r| r["id"] == "HLR-1").unwrap();
+    assert_eq!(hlr["verifiedBy"], serde_json::json!({ "doc": "SVR-12", "version": "C" }));
+    let o = v["obligations"].as_array().unwrap().iter().find(|o| o["obligation"] == "O-REQ-OTHER").unwrap();
+    assert_eq!(o["outcome"], "declared");
+}

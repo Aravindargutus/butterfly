@@ -317,30 +317,82 @@ fn complete_edited(file: &str, edit: impl Fn(&str) -> String, toml: impl Fn(&str
     d
 }
 
+/// An analysis HLR at level D whose `verified_by` is written as `yaml`
+/// (the text after `verified_by:`, which may run onto further lines),
+/// checked under release with every evidence obligation passing. The rest
+/// of the set is complete for level D, so `verified_by` is the only thing
+/// that can fail it.
+fn analysed(yaml: &str) -> butterfly_trace::check::Report {
+    let h = hlr("HLR-1", "SYS-1", "approved").replace("[test]", "[analysis]") + &format!("    verified_by: {yaml}\n");
+    let body = format!(
+        "{}{}{}",
+        reqs(&[sys("SYS-1"), h, hlr("HLR-2", "SYS-1", "approved")]),
+        cases(&[tc("TC-2N", "HLR-2", "normal", "approved"), tc("TC-2R", "HLR-2", "robustness", "approved")]),
+        procs(&[tp("TP-2", &["TC-2N", "TC-2R"])])
+    );
+    run_with(&project(&toml("D"), &[("r.yaml", &body)]), Profile::Release, &AllPassed)
+}
+
 #[test]
 fn a_verified_by_naming_no_document_or_no_version_earns_no_credit() {
     for (vb, says) in [
+        // the review's two probes: a document with no version, and a block
+        ("SVR-12", "does not name a document and its version"),
+        ("|\n      SVR-12\n      rev C", "does not name a document and its version"),
+        // a block that folds to exactly a valid line is still not one line
+        (">-\n      SVR-12\n      rev C", "does not name a document and its version"),
+        // nor is a plain or quoted value continued onto the next line
+        ("SVR-12\n      rev C", "does not name a document and its version"),
+        ("'SVR-12\n      rev C'", "does not name a document and its version"),
+        // free text, and near misses of `DOC rev VERSION`
+        ("analysis report for the limiter", "does not name a document and its version"),
+        ("SVR-12 rev", "does not name a document and its version"),
+        ("rev C", "does not name a document and its version"),
+        ("SVR-12 rev C draft", "does not name a document and its version"),
+        ("SVR-12 C", "does not name a document and its version"),
+        // the mapping: each value present, non-blank, and on one line
         ("{ doc: null, version: null }", "names no `doc`"),
         ("{ doc: SVR-12 }", "names no `version`"),
         ("{ doc: '', version: C }", "names no `doc`"),
         ("{ doc: SVR-12, version: ' ' }", "names no `version`"),
-        ("[SVR-12, C]", "must be one line"),
+        ("{ doc: [SVR-12], version: C }", "names no `doc`"),
+        ("\n      doc: |\n        SVR-12\n        draft\n      version: C", "`doc` is spread over more than one line"),
+        ("[SVR-12, C]", "is a list"),
     ] {
-        let h = hlr("HLR-1", "SYS-1", "approved").replace("[test]", "[analysis]") + &format!("    verified_by: {vb}\n");
-        let d = project(&toml("D"), &[("r.yaml", &reqs(&[sys("SYS-1"), h]))]);
-        let r = run_with(&d, Profile::Release, &AllPassed);
+        let r = analysed(vb);
         let o = row(&r, "O-REQ-OTHER", "HLR-1");
         assert_eq!((o.outcome, o.fails), (Outcome::Gap, true), "{vb}");
-        let f = r.findings.iter().find(|f| f.code == "TR-I-13").unwrap_or_else(|| panic!("{vb}: {}", check::render(&r)));
+        assert_eq!(o.reason, "analysis named, with no verified_by naming a document and its version", "{vb}");
+        // one defect, one finding: TR-I-13, not also "verified_by is required"
+        assert_eq!(errors(&r), pairs(&[("TR-I-13", "HLR-1")]), "{vb}: {}", check::render(&r));
+        let f = r.findings.iter().find(|f| f.code == "TR-I-13").unwrap();
         assert!(f.message.contains(says), "{vb}: {}", f.message);
+        assert!(f.message.contains("`DOC rev VERSION`"), "says how to write it: {}", f.message);
         assert_eq!(r.exit, 3, "{vb}");
     }
-    // both given: declared, and accepted by release
-    let h = hlr("HLR-1", "SYS-1", "approved").replace("[test]", "[analysis]") + "    verified_by: { doc: SVR-12, version: C }\n";
-    let d = project(&toml("D"), &[("r.yaml", &reqs(&[sys("SYS-1"), h]))]);
-    let r = run_with(&d, Profile::Release, &AllPassed);
-    let o = row(&r, "O-REQ-OTHER", "HLR-1");
-    assert_eq!((o.outcome, o.reason.as_str(), o.fails), (Outcome::Declared, "analysis by SVR-12 C", false));
+}
+
+#[test]
+fn every_supported_spelling_of_verified_by_is_declared_and_accepted_by_release() {
+    for (vb, shown) in [
+        ("SVR-12 rev C", "SVR-12 rev C"),
+        ("SVR-12 Rev C", "SVR-12 rev C"),
+        ("SVR-12  REV  C  # the limiter analysis", "SVR-12 rev C"),
+        ("'SVR-12 rev C'", "SVR-12 rev C"),
+        ("\"SVR-12 rev C\"", "SVR-12 rev C"),
+        ("{ doc: SVR-12, version: C }", "SVR-12 rev C"),
+        ("{ doc: Limiter stability analysis, version: 3 }", "Limiter stability analysis rev 3"),
+        ("\n      doc: SVR-12\n      version: '1.0'", "SVR-12 rev 1.0"),
+    ] {
+        let r = analysed(vb);
+        let o = row(&r, "O-REQ-OTHER", "HLR-1");
+        assert_eq!((o.outcome, o.reason.clone(), o.fails), (Outcome::Declared, format!("analysis by {shown}"), false), "{vb}: {}", check::render(&r));
+        assert!(r.findings.is_empty(), "{vb}: {}", check::render(&r));
+        assert_eq!(r.exit, 0, "{vb}");
+        let rec = r.records.iter().find(|x| x.id == "HLR-1").unwrap();
+        let v = rec.verified_by.as_ref().unwrap();
+        assert_eq!(format!("{v}"), shown);
+    }
 }
 
 #[test]

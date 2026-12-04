@@ -48,6 +48,20 @@ pub struct Execute {
     pub line: usize,
 }
 
+/// The document and version that verify a requirement by a method other
+/// than test (`verified_by`, §5.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DocRef {
+    pub doc: String,
+    pub version: String,
+}
+
+impl std::fmt::Display for DocRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} rev {}", self.doc, self.version)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Category {
@@ -74,7 +88,7 @@ pub struct Record {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub verification_method: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub verified_by: Option<String>,
+    pub verified_by: Option<DocRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub category: Option<Category>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -124,8 +138,8 @@ pub const WAIVERS: &str = "waivers";
 /// Read and validate every record the configuration names.
 pub fn load(cfg: &Config, profile: Profile) -> Set {
     let mut set = Set::default();
-    let mut files: Vec<String> = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    // canonical path -> (the path as matched, found only through a wildcard)
+    let mut files: BTreeMap<String, (String, bool)> = BTreeMap::new();
     for FileGroup { name, globs, required } in &cfg.files {
         for g in globs {
             let found = match crate::glob::expand(&cfg.root, g) {
@@ -147,29 +161,44 @@ pub fn load(cfg: &Config, profile: Profile) -> Set {
             }
             if name != WAIVERS {
                 for f in &found {
-                    // one file named two ways (`reqs/*.yaml` and `./reqs/r.yaml`,
-                    // or another letter case on a case-insensitive disk) is read once
-                    let key = cfg.root.join(f).canonicalize().map(|p| p.display().to_string()).unwrap_or_else(|_| f.clone());
-                    if seen.insert(key) {
-                        files.push(f.clone());
-                    }
+                    // One file named two ways (`reqs/*.yaml` and `reqs/r.yaml`,
+                    // or another letter case on a case-insensitive disk) is
+                    // read once -- as named, if any glob names it whole.
+                    let key = cfg.root.join(&f.path).canonicalize().map(|p| p.display().to_string()).unwrap_or_else(|_| f.path.clone());
+                    files.entry(key).and_modify(|e| e.1 &= f.discovered).or_insert((f.path.clone(), f.discovered));
                 }
             }
-            set.matched.push(Matched { group: name.clone(), glob: g.clone(), required: *required, files: found });
+            set.matched.push(Matched { group: name.clone(), glob: g.clone(), required: *required, files: found.into_iter().map(|f| f.path).collect() });
         }
     }
     let limits = Limits::from_env();
+    let mut files: Vec<(String, bool)> = files.into_values().collect();
     files.sort();
-    for f in &files {
-        read_file(cfg, &limits, f, &mut set);
+    for (f, discovered) in &files {
+        read_file(cfg, &limits, f, *discovered, &mut set);
     }
     validate_links(profile, &mut set);
     set
 }
 
-fn read_file(cfg: &Config, limits: &Limits, rel: &str, set: &mut Set) {
+/// A file a wildcard found, read as the file at that name: a link there, or
+/// a regular file with more than one name, is refused at the open itself
+/// (#341, #248), so nothing can be swapped in between the glob's look and
+/// the read. A fifo cannot hang the open (`O_NONBLOCK`), and anything that
+/// is not a regular file is refused.
+fn read_discovered(path: &std::path::Path, limits: &Limits) -> Result<String, String> {
+    let file = butterfly_ingest::fsauth::open_discovered(path).map_err(|e| format!("{}: not read: {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    limits::read_bounded_string_from(file, path, limits::Kind::Auxiliary, limits)
+}
+
+fn read_file(cfg: &Config, limits: &Limits, rel: &str, discovered: bool, set: &mut Set) {
     let path = cfg.root.join(rel);
-    let text = match limits::read_bounded_string(&path, limits::Kind::Auxiliary, limits) {
+    let read = if discovered { read_discovered(&path, limits) } else { limits::read_bounded_string(&path, limits::Kind::Auxiliary, limits) };
+    let text = match read {
         Ok(t) => t,
         Err(e) => return set.findings.push(Finding::error("TR-I-12", e).in_file(rel)),
     };
@@ -445,20 +474,39 @@ fn read_record(cfg: &Config, family: Family, rel: &str, n: usize, item: &Node, o
     Some(record)
 }
 
+/// How `verified_by` is written, for every message that refuses one.
+const VERIFIED_BY: &str = "write it on one line as `DOC rev VERSION` (for example `SVR-12 rev C`), or as `{ doc: SVR-12, version: C }`";
+
 /// `verified_by`: the document and version that verify a requirement by a
-/// method other than test (§5.2). Either one line naming both
-/// (`SVR-12 rev C`), or `{ doc, version }` with each a non-blank value. A
-/// reference with no document or no version identifies nothing, and gives
-/// no credit.
-fn verified_by_of(n: &Node) -> Result<String, &'static str> {
+/// method other than test (§5.2), in one of exactly two spellings:
+/// - one line, `DOC rev VERSION`: the document and the version are each one
+///   word, and `rev` (in any case) stands between them;
+/// - a mapping `{ doc, version }`, each a non-blank value on one line.
+///
+/// Anything else names no checkable document and version and gives no
+/// credit: free text, a document with no version, a value spread over more
+/// than one line (a `|` or `>` block, or a continued line). "One line" is
+/// how the value was written, not what YAML folds it into: `>-` over
+/// `SVR-12` and `rev C` reads as `SVR-12 rev C`, and is still refused.
+fn verified_by_of(n: &Node) -> Result<DocRef, String> {
+    static ONE_LINE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = ONE_LINE.get_or_init(|| regex::Regex::new(r"^(\S+)[ \t]+(?i:rev)[ \t]+(\S+)$").expect("a valid regex"));
     match &n.value {
-        Value::Text(s) if !s.trim().is_empty() => Ok(s.trim().to_string()),
-        Value::Map(_) => {
-            let doc = n.get("doc").and_then(Node::text).ok_or("names no `doc`: give the document that verifies it")?;
-            let version = n.get("version").and_then(Node::text).ok_or("names no `version`: give the version of the document that verifies it")?;
-            Ok(format!("{doc} {version}"))
+        Value::Text(s) => {
+            let caps = re.captures(s.trim()).filter(|_| n.one_line).ok_or_else(|| format!("{s:?} does not name a document and its version: {VERIFIED_BY}"))?;
+            Ok(DocRef { doc: caps[1].to_string(), version: caps[2].to_string() })
         }
-        _ => Err("must be one line naming the document and version, or `{ doc, version }`"),
+        Value::Map(_) => {
+            let field = |k: &str| -> Result<String, String> {
+                match n.get(k) {
+                    Some(v) if v.text().is_some() && v.one_line => Ok(v.text().unwrap_or_default().to_string()),
+                    Some(v) if v.text().is_some() => Err(format!("`{k}` is spread over more than one line: {VERIFIED_BY}")),
+                    _ => Err(format!("names no `{k}`: {VERIFIED_BY}")),
+                }
+            };
+            Ok(DocRef { doc: field("doc")?, version: field("version")? })
+        }
+        _ => Err(format!("is {}: {VERIFIED_BY}", n.kind())),
     }
 }
 
@@ -501,7 +549,9 @@ fn check_fields(r: &Record, k: Kind, item: &Node, f: &mut dyn FnMut(&'static str
                     f("TR-I-13", format!("{id}: verification method {m:?} is not one of test, analysis, review"), at("verification_method"));
                 }
             }
-            if r.verification_method.iter().any(|m| m != "test" && METHODS.contains(&m.as_str())) && r.verified_by.is_none() {
+            // given but not a document and version: that is TR-I-13 already
+            let given = item.get("verified_by").is_some_and(Node::is_filled);
+            if r.verification_method.iter().any(|m| m != "test" && METHODS.contains(&m.as_str())) && r.verified_by.is_none() && !given {
                 f("TR-I-03", format!("{id}: `verified_by` is required when a method other than test is named: the document and version that verify it"), at("verified_by"));
             }
             if r.derived && r.rationale.is_none() {

@@ -22,6 +22,12 @@ use yaml_rust2::scanner::TScalarStyle;
 pub struct Node {
     pub line: usize,
     pub value: Value,
+    /// A scalar written whole on the line it starts on: not a `|` or `>`
+    /// block, and not a plain or quoted value continued onto a later line.
+    /// YAML folds those into one line of text, so the value alone cannot
+    /// tell; a field whose syntax is "one line" asks this instead. Always
+    /// `false` for a list or a mapping.
+    pub one_line: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -83,7 +89,7 @@ impl Node {
 /// as the empty value the alias would otherwise leave behind.
 pub fn parse(text: &str, what: &str) -> Result<Vec<Node>, String> {
     butterfly_ingest::reqtext::prescan(text, what)?;
-    let mut p = Reader { p: Parser::new_from_str(text), what };
+    let mut p = Reader { p: Parser::new_from_str(text), what, lines: text.lines().collect() };
     let mut docs = Vec::new();
     loop {
         match p.next()? {
@@ -107,6 +113,7 @@ pub fn parse(text: &str, what: &str) -> Result<Vec<Node>, String> {
 struct Reader<'a> {
     p: Parser<std::str::Chars<'a>>,
     what: &'a str,
+    lines: Vec<&'a str>,
 }
 
 impl Reader<'_> {
@@ -117,8 +124,12 @@ impl Reader<'_> {
     }
 
     fn node(&mut self, ev: Event, line: usize) -> Result<Node, String> {
+        let mut one_line = false;
         let value = match ev {
             Event::Scalar(s, style, ..) => {
+                // Whole on its first line: the text of the line holds the
+                // value as read, which a folded or continued one cannot.
+                one_line = !matches!(style, TScalarStyle::Literal | TScalarStyle::Folded) && !s.contains('\n') && self.lines.get(line - 1).is_some_and(|l| l.contains(s.trim()));
                 let null = matches!(style, TScalarStyle::Plain) && matches!(s.as_str(), "" | "~" | "null" | "Null" | "NULL");
                 if null {
                     Value::Null
@@ -158,7 +169,7 @@ impl Reader<'_> {
             Event::Alias(_) => return Err(format!("{}:{line}: uses a YAML alias", self.what)),
             other => return Err(format!("{}:{line}: unexpected {other:?}", self.what)),
         };
-        Ok(Node { line, value })
+        Ok(Node { line, value, one_line })
     }
 }
 
@@ -194,6 +205,21 @@ mod tests {
     #[test]
     fn aliases_are_refused_before_the_tree_is_built() {
         assert!(parse("a: &x 1\nb: *x\n", "t").is_err());
+    }
+
+    #[test]
+    fn a_scalar_is_one_line_only_when_written_whole_on_its_first_line() {
+        let d = &parse(
+            "a: SVR-12 rev C  # a comment\nb: 'SVR-12 rev C'\nc: \"SVR-12 rev C\"\nd: |\n  SVR-12\n  rev C\ne: >-\n  SVR-12\n  rev C\nf: SVR-12\n  rev C\ng: 'SVR-12\n  rev C'\n",
+            "t",
+        )
+        .unwrap()[0];
+        for (k, want) in [("a", true), ("b", true), ("c", true), ("d", false), ("e", false), ("f", false), ("g", false)] {
+            assert_eq!(d.get(k).unwrap().one_line, want, "{k}: {:?}", d.get(k).unwrap().value);
+        }
+        // e and f fold to exactly the text of a: only how they were written differs
+        assert_eq!(d.get("e").unwrap().text(), Some("SVR-12 rev C"));
+        assert_eq!(d.get("f").unwrap().text(), Some("SVR-12 rev C"));
     }
 
     #[test]
