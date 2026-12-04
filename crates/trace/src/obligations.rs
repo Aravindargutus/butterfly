@@ -318,8 +318,21 @@ pub fn evaluate(cfg: &Config, profile: Profile, set: &Set, evidence: &dyn Eviden
             Kind::TestCase => {
                 push(Obligation::TcTp, r, id, &|| discharge(profile, rev.implementers.get(id).unwrap_or(&empty), "no active procedure implements it", "procedures"));
                 push(Obligation::TcRun, r, id, &|| {
+                    // Every active procedure implementing the case must
+                    // execute it (§8.2): one that does cannot cover for one
+                    // that does not.
+                    let omitting: Vec<&str> = rev
+                        .implementers
+                        .get(id)
+                        .unwrap_or(&empty)
+                        .iter()
+                        .filter(|p| p.class == Class::Active && !p.executes.iter().any(|e| e.cases.iter().any(|c| c.id == id)))
+                        .map(|p| p.id.as_str())
+                        .collect();
                     if rev.executions.get(id).is_none_or(Vec::is_empty) {
                         (Outcome::Gap, "no declared execution".to_string())
+                    } else if !omitting.is_empty() {
+                        (Outcome::Gap, format!("no declared execution in {}, which implements it", omitting.join(", ")))
                     } else {
                         from_evidence(Obligation::TcRun, id, "no results given")
                     }

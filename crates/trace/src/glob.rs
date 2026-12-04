@@ -138,18 +138,30 @@ fn is_real_dir(p: &Path) -> bool {
 }
 
 /// The entries of `dir`: name, path, and whether it is a real directory
-/// (a symbolic link to one is not). A directory that cannot be read has no
-/// entries; a missing base directory is simply a glob that matched nothing.
+/// (a symbolic link to one is not).
+///
+/// A directory that does not exist has no entries: the glob simply matched
+/// nothing there, which `TR-I-09` reports for a required glob. Every other
+/// failure -- a directory that cannot be read, an entry whose type cannot
+/// be read, a name that is not UTF-8 -- is an error naming the path. Read
+/// as "no entries", an unreadable directory would leave a required glob
+/// satisfied by its readable siblings and the records below it absent
+/// without a word.
 fn entries(dir: &Path, visited: &mut usize, pattern: &str) -> Result<Vec<(String, PathBuf, bool)>, String> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return Ok(Vec::new()) };
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("glob {pattern:?}: cannot read directory {}: {e}", dir.display())),
+    };
     let mut v = Vec::new();
-    for e in rd.flatten() {
+    for e in rd {
+        let e = e.map_err(|err| format!("glob {pattern:?}: cannot read an entry of {}: {err}", dir.display()))?;
         *visited += 1;
         if *visited > MAX_ENTRIES {
             return Err(format!("glob {pattern:?} visited more than {MAX_ENTRIES} directory entries; narrow it"));
         }
-        let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
-        let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let name = e.file_name().to_str().map(str::to_string).ok_or_else(|| format!("glob {pattern:?}: {} is not a UTF-8 name", e.path().display()))?;
+        let is_dir = e.file_type().map_err(|err| format!("glob {pattern:?}: cannot read the type of {}: {err}", e.path().display()))?.is_dir();
         v.push((name, e.path(), is_dir));
     }
     v.sort();

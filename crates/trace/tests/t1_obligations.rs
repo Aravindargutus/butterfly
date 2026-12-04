@@ -303,3 +303,71 @@ fn the_complete_fixtures_planned_llr_leaves_its_active_hlr_not_applicable_in_dev
     let r = run(&complete(), Profile::Release);
     assert!(row(&r, "O-HLR-DOWN", "HLR-LIM-002").fails);
 }
+
+/// Copy the complete fixture, applying `edit` to one of its files and
+/// `toml` to its configuration.
+fn complete_edited(file: &str, edit: impl Fn(&str) -> String, toml: impl Fn(&str) -> String) -> std::path::PathBuf {
+    let d = butterfly_testsupport::scratch_dir("trace-complete");
+    for f in ["butterfly.toml", "requirements.yaml", "cases.yaml", "procedures.yaml"] {
+        let body = std::fs::read_to_string(complete().join(f)).unwrap();
+        let body = if f == file { edit(&body) } else { body };
+        let body = if f == "butterfly.toml" { toml(&body) } else { body };
+        std::fs::write(d.join(f), body).unwrap();
+    }
+    d
+}
+
+#[test]
+fn a_verified_by_naming_no_document_or_no_version_earns_no_credit() {
+    for (vb, says) in [
+        ("{ doc: null, version: null }", "names no `doc`"),
+        ("{ doc: SVR-12 }", "names no `version`"),
+        ("{ doc: '', version: C }", "names no `doc`"),
+        ("{ doc: SVR-12, version: ' ' }", "names no `version`"),
+        ("[SVR-12, C]", "must be one line"),
+    ] {
+        let h = hlr("HLR-1", "SYS-1", "approved").replace("[test]", "[analysis]") + &format!("    verified_by: {vb}\n");
+        let d = project(&toml("D"), &[("r.yaml", &reqs(&[sys("SYS-1"), h]))]);
+        let r = run_with(&d, Profile::Release, &AllPassed);
+        let o = row(&r, "O-REQ-OTHER", "HLR-1");
+        assert_eq!((o.outcome, o.fails), (Outcome::Gap, true), "{vb}");
+        let f = r.findings.iter().find(|f| f.code == "TR-I-13").unwrap_or_else(|| panic!("{vb}: {}", check::render(&r)));
+        assert!(f.message.contains(says), "{vb}: {}", f.message);
+        assert_eq!(r.exit, 3, "{vb}");
+    }
+    // both given: declared, and accepted by release
+    let h = hlr("HLR-1", "SYS-1", "approved").replace("[test]", "[analysis]") + "    verified_by: { doc: SVR-12, version: C }\n";
+    let d = project(&toml("D"), &[("r.yaml", &reqs(&[sys("SYS-1"), h]))]);
+    let r = run_with(&d, Profile::Release, &AllPassed);
+    let o = row(&r, "O-REQ-OTHER", "HLR-1");
+    assert_eq!((o.outcome, o.reason.as_str(), o.fails), (Outcome::Declared, "analysis by SVR-12 C", false));
+}
+
+#[test]
+fn a_planned_record_fails_release_even_where_the_level_turns_its_obligations_off() {
+    // level D: every obligation LLR-LIM-004 would carry is off
+    let d = complete_edited("cases.yaml", |s| s.to_string(), |t| t.replace("level = \"C\"", "level = \"D\""));
+    let r = run_with(&d, Profile::Release, &AllPassed);
+    assert!(r.obligations.iter().filter(|o| o.item == "LLR-LIM-004").all(|o| o.outcome == Outcome::NotApplicable));
+    let f = r.findings.iter().find(|f| f.code == "TR-S-03").unwrap_or_else(|| panic!("{}", check::render(&r)));
+    assert_eq!(f.id.as_deref(), Some("LLR-LIM-004"));
+    assert_eq!(errors(&r), pairs(&[("TR-S-03", "LLR-LIM-004")]), "it is the only thing that fails: {}", check::render(&r));
+    assert_eq!(r.exit, 3);
+    // development still waits for it
+    assert_eq!(run_with(&d, Profile::Development, &AllPassed).exit, 0);
+}
+
+#[test]
+fn a_procedure_that_implements_a_case_but_does_not_execute_it_opens_the_case() {
+    // TP-LIM-ENV also claims TC-LIM-SET-N, which TP-LIM-SET does execute
+    let d =
+        complete_edited("procedures.yaml", |s| s.replace("implements: [TC-LIM-ENV-N, TC-LIM-ENV-R]", "implements: [TC-LIM-ENV-N, TC-LIM-ENV-R, TC-LIM-SET-N]"), |t| t.to_string());
+    let r = run_with(&d, Profile::Release, &AllPassed);
+    let o = row(&r, "O-TC-RUN", "TC-LIM-SET-N");
+    assert_eq!((o.outcome, o.reason.as_str(), o.fails), (Outcome::Gap, "no declared execution in TP-LIM-ENV, which implements it", true));
+    assert_eq!(row(&r, "O-TP-CASES", "TP-LIM-ENV").outcome, Outcome::Gap);
+    // the untouched case is still credited
+    assert_eq!(row(&r, "O-TC-RUN", "TC-LIM-SET-R").outcome, Outcome::Satisfied);
+    let r = run(&d, Profile::Development);
+    assert_eq!(row(&r, "O-TC-RUN", "TC-LIM-SET-N").outcome, Outcome::Gap, "no results needed to see it");
+}

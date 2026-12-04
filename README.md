@@ -1081,7 +1081,8 @@ butterfly trace check --json
 ```
 
 Each finding has a code (`TR-I-*` for records, `TR-L-*` for links, `TR-S-*`
-for the profile), a file and a line. Every obligation gets exactly one
+for the profile), a file and a line. A directory a glob cannot read is
+an error, never an empty match. Every obligation gets exactly one
 outcome: *satisfied*, *declared*, *gap*, *not checked* or *not applicable*.
 "Not checked" is never counted as a pass. The summary always gives the count
 of each outcome, so a passing check states what it did not look at:
@@ -1100,7 +1101,8 @@ of each outcome, so a passing check states what it did not look at:
   warnings. A planned item, and an active one waiting only on planned
   ones, is *not applicable*; a parent still `TBD-*` is *not checked* with a
   warning. **`release`** also fails on *not checked*, on draft records and
-  on planned items.
+  on planned records (`TR-S-03`), even where the level turns their
+  obligations off.
 - **The level decides which obligations are required.** At level D the
   HLR-to-LLR, LLR and code obligations are off (`O-HLR-DOWN`, `O-LLR-UP`,
   `O-LLR-CODE`, `O-CODE-REQ`, and the LLR test-case obligations). `[trace.profile.<name>.obligations]` overrides

@@ -68,6 +68,17 @@ pub fn run(cfg: &Config, profile: Profile, evidence: &dyn Evidence) -> Report {
                     .at(&r.file, r.line),
             );
         }
+        // The record itself, not only its obligations: an obligation the
+        // level turns off is not applicable whatever the item's status, so
+        // a planned LLR at level D would otherwise leave no trace in a
+        // release check at all.
+        for r in set.records.iter().filter(|r| r.class == Class::Planned) {
+            findings.push(
+                Finding::error("TR-S-03", format!("{} is planned ({}); a release baseline holds no planned records", r.id, r.status.as_deref().unwrap_or("")))
+                    .on(&r.id)
+                    .at(&r.file, r.line),
+            );
+        }
         for k in obligations::required_kinds(cfg, profile) {
             if !set.records.iter().any(|r| r.kind == Some(k) && r.class == Class::Active) {
                 findings.push(Finding::error("TR-S-02", format!("required kind {} has no active records at level {}", k.name(), cfg.level.name())));

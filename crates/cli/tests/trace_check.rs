@@ -107,3 +107,24 @@ fn a_finding_fails_with_status_3_and_is_printed_with_its_place() {
     assert_eq!(code, Some(3), "{out}");
     assert!(out.contains("error   TR-I-11 (r.yaml:3): SYS-1: unknown `type: sytem`"), "{out}");
 }
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_directory_fails_the_check_from_the_command_line() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = butterfly_testsupport::scratch_dir("trace-cli");
+    std::fs::write(d.join("butterfly.toml"), "[trace]\nlevel = \"D\"\n[trace.files]\nrequirements = [\"req/**/*.yaml\"]\n").unwrap();
+    std::fs::create_dir_all(d.join("req/locked")).unwrap();
+    std::fs::write(d.join("req/a.yaml"), "requirements:\n  - id: SYS-1\n    type: system\n    status: approved\n    text: The system shall work.\n").unwrap();
+    let locked = d.join("req/locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_ok() {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        butterfly_testsupport::not_applicable("a directory with mode 000 is still readable here (running as root?)");
+        return;
+    }
+    let (code, out, _) = bf_in(&d, &["trace", "check"]);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(code, Some(3), "{out}");
+    assert!(out.contains("TR-I-09") && out.contains("cannot read directory"), "{out}");
+}

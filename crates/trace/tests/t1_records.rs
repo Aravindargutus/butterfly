@@ -490,3 +490,28 @@ fn a_finding_names_the_file_and_line() {
     let text = std::fs::read_to_string(Path::new(&d).join("sub/r.yaml")).unwrap();
     assert_eq!(text.lines().nth(f.line.unwrap() - 1).map(str::trim), Some("parents: [HLR-404]"));
 }
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_directory_under_a_required_glob_is_an_error_even_beside_a_match() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = project(
+        "[trace]\nlevel = \"C\"\n[trace.files]\nrequirements = [\"req/**/*.yaml\"]\n",
+        &[("req/a.yaml", &reqs(&[sys("SYS-1")])), ("req/locked/b.yaml", &reqs(&[sys("SYS-2")]))],
+    );
+    let locked = d.join("req/locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_ok() {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        butterfly_testsupport::not_applicable("a directory with mode 000 is still readable here (running as root?)");
+        return;
+    }
+    let r = run(&d, Profile::Development);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let f = r.findings.iter().find(|f| f.code == "TR-I-09").unwrap_or_else(|| panic!("{}", check::render(&r)));
+    assert!(f.message.contains("cannot read directory") && f.message.contains("locked"), "{}", f.message);
+    assert_eq!(f.severity, Severity::Error);
+    assert_eq!(r.exit, 3);
+    // and what it did find is not read as if it were all of it
+    assert!(r.records.is_empty(), "{:?}", r.records.iter().map(|x| &x.id).collect::<Vec<_>>());
+}

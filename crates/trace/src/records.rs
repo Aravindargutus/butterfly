@@ -130,9 +130,13 @@ pub fn load(cfg: &Config, profile: Profile) -> Set {
         for g in globs {
             let found = match crate::glob::expand(&cfg.root, g) {
                 Ok(f) => f,
+                // A walk that could not finish has not shown what the glob
+                // matches: an error, required glob or not, and nothing it
+                // did find is read as if it were the whole of it.
                 Err(e) => {
                     set.findings.push(Finding::error("TR-I-09", format!("[trace.files] {name}: {e}")));
-                    Vec::new()
+                    set.matched.push(Matched { group: name.clone(), glob: g.clone(), required: *required, files: Vec::new() });
+                    continue;
                 }
             };
             if found.is_empty() && *required {
@@ -393,7 +397,17 @@ fn read_record(cfg: &Config, family: Family, rel: &str, n: usize, item: &Node, o
 
     let text = item.get("text").and_then(Node::text).map(str::to_string);
     let rationale = item.get("rationale").and_then(Node::text).map(str::to_string);
-    let verified_by = item.get("verified_by").and_then(|n| if n.is_filled() { Some(flat(n)) } else { None });
+    let verified_by = match item.get("verified_by") {
+        None => None,
+        Some(n) if !n.is_filled() => None,
+        Some(n) => match verified_by_of(n) {
+            Ok(v) => Some(v),
+            Err(why) => {
+                f("TR-I-13", format!("{id}: `verified_by` {why}"), n.line);
+                None
+            }
+        },
+    };
     let verification_method = as_text(link("verification_method", item.get("verification_method"), &mut f));
     let category = match item.get("category").and_then(Node::text) {
         Some("normal") => Some(Category::Normal),
@@ -431,13 +445,20 @@ fn read_record(cfg: &Config, family: Family, rel: &str, n: usize, item: &Node, o
     Some(record)
 }
 
-/// A field's value as one line of text, for `verified_by: {doc, version}`.
-fn flat(n: &Node) -> String {
+/// `verified_by`: the document and version that verify a requirement by a
+/// method other than test (§5.2). Either one line naming both
+/// (`SVR-12 rev C`), or `{ doc, version }` with each a non-blank value. A
+/// reference with no document or no version identifies nothing, and gives
+/// no credit.
+fn verified_by_of(n: &Node) -> Result<String, &'static str> {
     match &n.value {
-        Value::Null => String::new(),
-        Value::Text(s) => s.trim().to_string(),
-        Value::List(v) => v.iter().map(flat).collect::<Vec<_>>().join(", "),
-        Value::Map(m) => m.iter().map(|(k, v)| format!("{k}: {}", flat(v))).collect::<Vec<_>>().join(", "),
+        Value::Text(s) if !s.trim().is_empty() => Ok(s.trim().to_string()),
+        Value::Map(_) => {
+            let doc = n.get("doc").and_then(Node::text).ok_or("names no `doc`: give the document that verifies it")?;
+            let version = n.get("version").and_then(Node::text).ok_or("names no `version`: give the version of the document that verifies it")?;
+            Ok(format!("{doc} {version}"))
+        }
+        _ => Err("must be one line naming the document and version, or `{ doc, version }`"),
     }
 }
 
