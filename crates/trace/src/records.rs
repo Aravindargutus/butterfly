@@ -20,7 +20,7 @@ use crate::config::{Config, FileGroup};
 use crate::finding::{Finding, Severity};
 use crate::model::{Class, Kind, Profile};
 use crate::yaml::{self, Node, Value};
-use butterfly_model::limits::{self, Limits};
+use butterfly_model::limits::Limits;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -137,12 +137,21 @@ pub const WAIVERS: &str = "waivers";
 
 /// Read and validate every record the configuration names.
 pub fn load(cfg: &Config, profile: Profile) -> Set {
+    load_observed(cfg, profile, &mut |_| {})
+}
+
+/// [`load`], with the globs' walks observed (see [`crate::glob::Moment`]).
+#[doc(hidden)]
+pub fn load_observed(cfg: &Config, profile: Profile, observe: &mut dyn FnMut(crate::glob::Moment<'_>)) -> Set {
     let mut set = Set::default();
-    // canonical path -> (the path as matched, found only through a wildcard)
-    let mut files: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    let limits = Limits::from_env();
+    // One file reached two ways (`reqs/*.yaml` and `reqs/r.yaml`, or another
+    // letter case on a case-insensitive disk) is read once: identified by the
+    // object read, and taken as named whole if any glob names it so.
+    let mut files: BTreeMap<(u64, u64), crate::glob::Found> = BTreeMap::new();
     for FileGroup { name, globs, required } in &cfg.files {
         for g in globs {
-            let found = match crate::glob::expand(&cfg.root, g) {
+            let found = match crate::glob::expand_observed(&cfg.root, g, &limits, observe) {
                 Ok(f) => f,
                 // A walk that could not finish has not shown what the glob
                 // matches: an error, required glob or not, and nothing it
@@ -159,46 +168,31 @@ pub fn load(cfg: &Config, profile: Profile) -> Set {
                     format!("[trace.files] {name}: glob {g:?} matched no file, so the records it was meant to bring in are absent rather than complete"),
                 ));
             }
-            if name != WAIVERS {
-                for f in &found {
-                    // One file named two ways (`reqs/*.yaml` and `reqs/r.yaml`,
-                    // or another letter case on a case-insensitive disk) is
-                    // read once -- as named, if any glob names it whole.
-                    let key = cfg.root.join(&f.path).canonicalize().map(|p| p.display().to_string()).unwrap_or_else(|_| f.path.clone());
-                    files.entry(key).and_modify(|e| e.1 &= f.discovered).or_insert((f.path.clone(), f.discovered));
+            set.matched.push(Matched { group: name.clone(), glob: g.clone(), required: *required, files: found.iter().map(|f| f.path.clone()).collect() });
+            if name == WAIVERS {
+                continue;
+            }
+            for f in found {
+                match files.get(&f.id) {
+                    Some(seen) if !(seen.discovered && !f.discovered) => {}
+                    _ => {
+                        files.insert(f.id, f);
+                    }
                 }
             }
-            set.matched.push(Matched { group: name.clone(), glob: g.clone(), required: *required, files: found.into_iter().map(|f| f.path).collect() });
         }
     }
-    let limits = Limits::from_env();
-    let mut files: Vec<(String, bool)> = files.into_values().collect();
-    files.sort();
-    for (f, discovered) in &files {
-        read_file(cfg, &limits, f, *discovered, &mut set);
+    let mut files: Vec<crate::glob::Found> = files.into_values().collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    for f in files {
+        read_file(cfg, &f.path, f.text, &mut set);
     }
     validate_links(profile, &mut set);
     set
 }
 
-/// A file a wildcard found, read as the file at that name: a link there, or
-/// a regular file with more than one name, is refused at the open itself
-/// (#341, #248), so nothing can be swapped in between the glob's look and
-/// the read. A fifo cannot hang the open (`O_NONBLOCK`), and anything that
-/// is not a regular file is refused.
-fn read_discovered(path: &std::path::Path, limits: &Limits) -> Result<String, String> {
-    let file = butterfly_ingest::fsauth::open_discovered(path).map_err(|e| format!("{}: not read: {e}", path.display()))?;
-    let meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{}: not a regular file", path.display()));
-    }
-    limits::read_bounded_string_from(file, path, limits::Kind::Auxiliary, limits)
-}
-
-fn read_file(cfg: &Config, limits: &Limits, rel: &str, discovered: bool, set: &mut Set) {
-    let path = cfg.root.join(rel);
-    let read = if discovered { read_discovered(&path, limits) } else { limits::read_bounded_string(&path, limits::Kind::Auxiliary, limits) };
-    let text = match read {
+fn read_file(cfg: &Config, rel: &str, text: Result<String, String>, set: &mut Set) {
+    let text = match text {
         Ok(t) => t,
         Err(e) => return set.findings.push(Finding::error("TR-I-12", e).in_file(rel)),
     };

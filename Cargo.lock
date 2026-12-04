@@ -222,6 +222,7 @@ dependencies = [
  "butterfly-ingest",
  "butterfly-model",
  "butterfly-testsupport",
+ "libc",
  "regex",
  "serde",
  "serde_json",

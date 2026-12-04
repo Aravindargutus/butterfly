@@ -25,8 +25,9 @@ pub struct Node {
     /// A scalar written whole on the line it starts on: not a `|` or `>`
     /// block, and not a plain or quoted value continued onto a later line.
     /// YAML folds those into one line of text, so the value alone cannot
-    /// tell; a field whose syntax is "one line" asks this instead. Always
-    /// `false` for a list or a mapping.
+    /// tell; a field whose syntax is "one line" asks this instead. Decided
+    /// from the scalar's own token (see [`on_one_line`]). Always `false` for
+    /// a list or a mapping.
     pub one_line: bool,
 }
 
@@ -89,18 +90,18 @@ impl Node {
 /// as the empty value the alias would otherwise leave behind.
 pub fn parse(text: &str, what: &str) -> Result<Vec<Node>, String> {
     butterfly_ingest::reqtext::prescan(text, what)?;
-    let mut p = Reader { p: Parser::new_from_str(text), what, lines: text.lines().collect() };
+    let mut p = Reader { p: Parser::new_from_str(text), what, text, lines: line_spans(text) };
     let mut docs = Vec::new();
     loop {
         match p.next()? {
             (Event::StreamEnd, _) => return Ok(docs),
             (Event::DocumentStart, _) => {
-                let (first, line) = p.next()?;
+                let (first, at) = p.next()?;
                 if matches!(first, Event::DocumentEnd) {
                     continue;
                 }
-                docs.push(p.node(first, line)?);
-                let (end, line) = p.next()?;
+                docs.push(p.node(first, at)?);
+                let (end, Pos { line, .. }) = p.next()?;
                 if !matches!(end, Event::DocumentEnd) {
                     return Err(format!("{what}:{line}: expected the end of the document"));
                 }
@@ -110,26 +111,122 @@ pub fn parse(text: &str, what: &str) -> Result<Vec<Node>, String> {
     }
 }
 
+/// Where an event's token starts: the 1-based line, and the 0-based column
+/// in characters, as the scanner counts them.
+#[derive(Debug, Clone, Copy)]
+struct Pos {
+    line: usize,
+    col: usize,
+}
+
 struct Reader<'a> {
     p: Parser<std::str::Chars<'a>>,
     what: &'a str,
-    lines: Vec<&'a str>,
+    text: &'a str,
+    /// Each line's byte range in `text`, its line break excluded.
+    lines: Vec<(usize, usize)>,
+}
+
+/// The byte range of each line of `text`, split where the YAML scanner
+/// splits them: at CR LF, a lone LF, or a lone CR. `str::lines` does not
+/// split at a lone CR, and its line numbers would then drift from the
+/// scanner's.
+fn line_spans(text: &str) -> Vec<(usize, usize)> {
+    let b = text.as_bytes();
+    let (mut spans, mut start, mut i) = (Vec::new(), 0, 0);
+    while i < b.len() {
+        match b[i] {
+            b'\r' => {
+                spans.push((start, i));
+                i += if b.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+                start = i;
+            }
+            b'\n' => {
+                spans.push((start, i));
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    spans.push((start, b.len()));
+    spans
+}
+
+/// Is a scalar of `style`, whose token starts at the beginning of `rest` (the
+/// rest of its first line), written whole on that line?
+///
+/// Decided from the token itself, scanned as the YAML scanner scans it, and
+/// never by searching the line for the value -- a line can hold the same
+/// text elsewhere, in a neighbouring value:
+/// - a `|` or `>` block starts its content on the next line: never;
+/// - a single-quoted scalar ends at the first `'` that is not doubled
+///   (`''` is an escaped quote): one line when that is on this line;
+/// - a double-quoted one ends at the first `"` not escaped by `\`, and a `\`
+///   at the end of the line continues it: one line when the closing quote is
+///   on this line, whatever escapes stand before it (`"rev \u0043"`);
+/// - a plain scalar has no escapes, so on one line its value is exactly the
+///   characters it starts with; continued onto another line, the value holds
+///   a folded break the line does not.
+pub fn on_one_line(style: TScalarStyle, value: &str, rest: &[char]) -> bool {
+    match style {
+        TScalarStyle::Literal | TScalarStyle::Folded => false,
+        TScalarStyle::Plain => {
+            let v: Vec<char> = value.chars().collect();
+            !v.contains(&'\n') && rest.starts_with(&v)
+        }
+        TScalarStyle::SingleQuoted => {
+            if rest.first() != Some(&'\'') {
+                return false;
+            }
+            let mut i = 1;
+            while i < rest.len() {
+                if rest[i] == '\'' {
+                    if rest.get(i + 1) == Some(&'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        TScalarStyle::DoubleQuoted => {
+            if rest.first() != Some(&'"') {
+                return false;
+            }
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i] {
+                    '\\' => i += 2,
+                    '"' => return true,
+                    _ => i += 1,
+                }
+            }
+            false
+        }
+    }
 }
 
 impl Reader<'_> {
-    fn next(&mut self) -> Result<(Event, usize), String> {
+    fn next(&mut self) -> Result<(Event, Pos), String> {
         let (ev, mark) = self.p.next_token().map_err(|e| format!("{}: {e}", self.what))?;
         // The scanner counts lines from 1; take it as given, but never 0.
-        Ok((ev, mark.line().max(1)))
+        Ok((ev, Pos { line: mark.line().max(1), col: mark.col() }))
     }
 
-    fn node(&mut self, ev: Event, line: usize) -> Result<Node, String> {
+    /// The characters of line `line` (1-based) from column `col` on.
+    fn rest_of_line(&self, at: Pos) -> Vec<char> {
+        self.lines.get(at.line - 1).map(|&(s, e)| self.text[s..e].chars().skip(at.col).collect()).unwrap_or_default()
+    }
+
+    fn node(&mut self, ev: Event, at: Pos) -> Result<Node, String> {
+        let line = at.line;
         let mut one_line = false;
         let value = match ev {
             Event::Scalar(s, style, ..) => {
-                // Whole on its first line: the text of the line holds the
-                // value as read, which a folded or continued one cannot.
-                one_line = !matches!(style, TScalarStyle::Literal | TScalarStyle::Folded) && !s.contains('\n') && self.lines.get(line - 1).is_some_and(|l| l.contains(s.trim()));
+                one_line = on_one_line(style, &s, &self.rest_of_line(at));
                 let null = matches!(style, TScalarStyle::Plain) && matches!(s.as_str(), "" | "~" | "null" | "Null" | "NULL");
                 if null {
                     Value::Null
@@ -151,14 +248,14 @@ impl Reader<'_> {
             Event::MappingStart(..) => {
                 let mut entries: Vec<(String, Node)> = Vec::new();
                 loop {
-                    let (k, kl) = self.next()?;
+                    let (k, Pos { line: kl, .. }) = self.next()?;
                     let key = match k {
                         Event::MappingEnd => break,
                         Event::Scalar(s, ..) => s,
                         _ => return Err(format!("{}:{kl}: a mapping key must be a plain value, not a list or a mapping", self.what)),
                     };
-                    let (v, vl) = self.next()?;
-                    let value = self.node(v, vl)?;
+                    let (v, vat) = self.next()?;
+                    let value = self.node(v, vat)?;
                     if entries.iter().any(|(e, _)| *e == key) {
                         return Err(format!("{}:{kl}: key `{key}` is written twice in one mapping; a YAML loader keeps only the last, so one of them would be lost", self.what));
                     }
@@ -220,6 +317,36 @@ mod tests {
         // e and f fold to exactly the text of a: only how they were written differs
         assert_eq!(d.get("e").unwrap().text(), Some("SVR-12 rev C"));
         assert_eq!(d.get("f").unwrap().text(), Some("SVR-12 rev C"));
+    }
+
+    #[test]
+    fn one_line_is_decided_from_the_token_not_by_searching_the_line() {
+        // the review of 80d033e: a continued value whose folded text already
+        // stands on its first line, in a neighbouring value
+        let d = &parse("v: { doc: SVR-12 rev C, version: SVR-12\n  rev C }\nw: { doc: \"C D\", version: \"C\n  D\" }\n", "t").unwrap()[0];
+        let (v, w) = (d.get("v").unwrap(), d.get("w").unwrap());
+        assert_eq!(v.get("version").unwrap().text(), Some("SVR-12 rev C"));
+        assert!(v.get("doc").unwrap().one_line);
+        assert!(!v.get("version").unwrap().one_line, "continued onto the next line");
+        assert_eq!(w.get("version").unwrap().text(), Some("C D"));
+        assert!(!w.get("version").unwrap().one_line, "continued onto the next line");
+        // and a value on one line whose escapes change its text
+        let d = &parse("a: \"SVR-12 rev \\u0043\"\nb: 'it''s one line'\nc: \"ends in a backslash \\\\\"\nd: \"continued \\\n  here\"\n", "t").unwrap()[0];
+        assert_eq!(d.get("a").unwrap().text(), Some("SVR-12 rev C"));
+        assert!(d.get("a").unwrap().one_line, "an escape is still one line");
+        assert_eq!(d.get("b").unwrap().text(), Some("it's one line"));
+        assert!(d.get("b").unwrap().one_line);
+        assert_eq!(d.get("c").unwrap().text(), Some("ends in a backslash \\"));
+        assert!(d.get("c").unwrap().one_line, "an escaped backslash does not escape the closing quote");
+        assert!(!d.get("d").unwrap().one_line, "a backslash at the end of the line continues it");
+    }
+
+    #[test]
+    fn lines_split_where_the_scanner_splits_them() {
+        // CR LF, and a lone CR, each end a line
+        let d = &parse("a: one\r\nb: two\rc: \"three\"\n", "t").unwrap()[0];
+        assert_eq!((d.get("b").unwrap().line, d.get("c").unwrap().line), (2, 3));
+        assert!(d.get("b").unwrap().one_line && d.get("c").unwrap().one_line);
     }
 
     #[test]

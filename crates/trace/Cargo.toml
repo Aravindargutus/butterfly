@@ -8,12 +8,16 @@ repository.workspace = true
 
 [dependencies]
 butterfly-model = { path = "../model" }
-# For `reqtext::prescan` only: the one alias/anchor/depth guard every YAML
-# reader in the workspace goes through, so this crate cannot drift from it.
+# `reqtext::prescan`, the one alias/anchor/depth guard every YAML reader in
+# the workspace goes through, and `fsauth::LINKED_REASON`, so this crate
+# cannot drift from either.
 butterfly-ingest = { path = "../ingest" }
 serde.workspace = true
 serde_json.workspace = true
 yaml-rust2.workspace = true
+# The glob walk: directories held open and read through their descriptors
+# (openat, fstatat, fdopendir), as ingest's fsauth does for #341/#343.
+libc.workspace = true
 regex = "1"
 toml = "0.8"
 

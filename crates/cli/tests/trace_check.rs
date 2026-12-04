@@ -153,7 +153,7 @@ fn a_literal_name_after_a_wildcard_in_an_unreadable_directory_fails_the_check() 
     let (code, out, _) = bf_in(&d, &["trace", "check"]);
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(code, Some(3), "{out}");
-    assert!(out.contains("TR-I-09") && out.contains("req/locked/requirements.yaml"), "{out}");
+    assert!(out.contains("TR-I-09") && out.contains("cannot read directory") && out.contains("req/locked"), "{out}");
 }
 
 #[test]
@@ -183,4 +183,13 @@ fn a_verified_by_with_no_version_fails_the_check_and_a_whole_one_passes() {
     assert_eq!(hlr["verifiedBy"], serde_json::json!({ "doc": "SVR-12", "version": "C" }));
     let o = v["obligations"].as_array().unwrap().iter().find(|o| o["obligation"] == "O-REQ-OTHER").unwrap();
     assert_eq!(o["outcome"], "declared");
+    // the review of 80d033e: an escaped line is the line it decodes to, and
+    // a continued value is not one line whatever it folds to
+    write("\"SVR-12 rev \\u0043\"");
+    let (code, out, _) = bf_in(&d, &["trace", "check"]);
+    assert_eq!(code, Some(0), "{out}");
+    write("{ doc: SVR-12 rev C, version: SVR-12\n        rev C }");
+    let (code, out, _) = bf_in(&d, &["trace", "check"]);
+    assert_eq!(code, Some(3), "{out}");
+    assert!(out.contains("TR-I-13") && out.contains("`version` is spread over more than one line"), "{out}");
 }

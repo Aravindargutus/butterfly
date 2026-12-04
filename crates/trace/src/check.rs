@@ -58,7 +58,13 @@ pub struct Report {
 
 /// Run the check under `profile`, with `evidence` deciding what needs it.
 pub fn run(cfg: &Config, profile: Profile, evidence: &dyn Evidence) -> Report {
-    let set = records::load(cfg, profile);
+    run_observed(cfg, profile, evidence, &mut |_| {})
+}
+
+/// [`run`], with the globs' walks observed (see [`crate::glob::Moment`]).
+#[doc(hidden)]
+pub fn run_observed(cfg: &Config, profile: Profile, evidence: &dyn Evidence, observe: &mut dyn FnMut(crate::glob::Moment<'_>)) -> Report {
+    let set = records::load_observed(cfg, profile, observe);
     let mut findings = set.findings.clone();
     if profile == Profile::Release {
         for r in set.records.iter().filter(|r| r.class == Class::Draft) {

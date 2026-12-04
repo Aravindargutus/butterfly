@@ -551,7 +551,8 @@ fn a_literal_name_after_a_wildcard_in_an_unreadable_directory_is_an_error_beside
     );
     let Some(r) = with_locked(&d.join("req/locked"), || run(&d, Profile::Development)) else { return };
     let f = walk_error(&r, "req/*/requirements.yaml");
-    assert!(f.message.contains("cannot read") && f.message.contains("req/locked/requirements.yaml"), "{}", f.message);
+    // the inaccessible path is the directory: it cannot be opened to look inside
+    assert!(f.message.contains("cannot read directory") && f.message.contains("req/locked"), "{}", f.message);
     assert!(r.records.is_empty(), "the readable sibling is not read as if it were all of it");
 }
 
@@ -563,7 +564,8 @@ fn a_literal_directory_after_a_wildcard_in_an_unreadable_directory_is_an_error()
         &[("req/a/sub/r.yaml", &reqs(&[sys("SYS-1")])), ("req/locked/sub/r.yaml", &reqs(&[sys("SYS-2")]))],
     );
     let Some(r) = with_locked(&d.join("req/locked"), || run(&d, Profile::Development)) else { return };
-    assert!(walk_error(&r, "req/*/sub/r.yaml").message.contains("req/locked/sub"));
+    let m = &walk_error(&r, "req/*/sub/r.yaml").message;
+    assert!(m.contains("cannot read directory") && m.contains("req/locked"), "{m}");
 }
 
 #[cfg(unix)]
@@ -644,4 +646,99 @@ fn a_fifo_a_glob_finds_is_an_error_and_does_not_hang_the_check() {
     }
     let r = run(&d, Profile::Development);
     assert!(walk_error(&r, "req/*.yaml").message.contains("req/pipe.yaml") && walk_error(&r, "req/*.yaml").message.contains("not a regular file"));
+}
+
+/// The project of the replacement tests: `req/a/requirements.yaml` holds
+/// SYS-1, the record the walk finds; `elsewhere/requirements.yaml` holds
+/// SYS-9, the replacement's, which must never be read.
+#[cfg(unix)]
+fn swap_project() -> std::path::PathBuf {
+    project(
+        "[trace]\nlevel = \"C\"\n[trace.files]\nrequirements = [\"req/*/requirements.yaml\"]\n",
+        &[("req/a/requirements.yaml", &reqs(&[sys("SYS-1")])), ("elsewhere/requirements.yaml", &reqs(&[sys("SYS-9")]))],
+    )
+}
+
+/// Put something else at `name` (relative to `d`): a link to `elsewhere`'s
+/// counterpart, or a real object holding SYS-9. What was there is moved
+/// aside, not deleted, so a walk still holding it could still read it.
+#[cfg(unix)]
+fn replace(d: &Path, name: &str, with_link: bool) {
+    let at = d.join(name);
+    std::fs::rename(&at, d.join(format!("{name}.moved"))).unwrap();
+    let is_dir = !name.ends_with(".yaml");
+    match (with_link, is_dir) {
+        (true, true) => std::os::unix::fs::symlink(d.join("elsewhere"), &at).unwrap(),
+        (true, false) => std::os::unix::fs::symlink(d.join("elsewhere/requirements.yaml"), &at).unwrap(),
+        (false, true) => {
+            std::fs::create_dir(&at).unwrap();
+            std::fs::write(at.join("requirements.yaml"), reqs(&[sys("SYS-9")])).unwrap();
+        }
+        (false, false) => {
+            let tmp = at.with_extension("new");
+            std::fs::write(&tmp, reqs(&[sys("SYS-9")])).unwrap();
+            std::fs::rename(&tmp, &at).unwrap();
+        }
+    }
+}
+
+fn ids(r: &butterfly_trace::check::Report) -> Vec<&str> {
+    r.records.iter().map(|x| x.id.as_str()).collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_discovered_directory_replaced_after_the_walk_entered_it_is_read_from_the_one_it_entered() {
+    use butterfly_trace::glob::Moment;
+    use butterfly_trace::obligations::NoEvidence;
+    // the review of 80d033e: a discovered parent replaced between its
+    // enumeration and the read of the file in it
+    for with_link in [true, false] {
+        let d = swap_project();
+        let cfg = load(&d);
+        let mut swapped = false;
+        let r = check::run_observed(&cfg, Profile::Development, &NoEvidence, &mut |m| {
+            if let Moment::Holding(p) = m {
+                if p.ends_with("req/a") && !swapped {
+                    replace(&d, "req/a", with_link);
+                    swapped = true;
+                }
+            }
+        });
+        assert!(swapped, "the walk held req/a");
+        assert!(d.join("req/a/requirements.yaml").exists(), "the replacement is in place");
+        // read through the descriptor it holds, from the directory it entered
+        assert_eq!(ids(&r), vec!["SYS-1"], "with_link {with_link}: {}", check::render(&r));
+        assert!(!r.findings.iter().any(|f| f.code.starts_with("TR-I")), "{}", check::render(&r));
+        assert!(!serde_json::to_string(&r).unwrap().contains("SYS-9"), "the replacement's records never enter the report");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_discovered_name_replaced_between_its_look_and_its_open_fails_the_glob() {
+    use butterfly_trace::glob::Moment;
+    use butterfly_trace::obligations::NoEvidence;
+    for target in ["req/a", "req/a/requirements.yaml"] {
+        for with_link in [true, false] {
+            let d = swap_project();
+            let cfg = load(&d);
+            let mut swapped = false;
+            let r = check::run_observed(&cfg, Profile::Development, &NoEvidence, &mut |m| {
+                if let Moment::WillOpen(p) = m {
+                    if p.ends_with(target) && !swapped {
+                        replace(&d, target, with_link);
+                        swapped = true;
+                    }
+                }
+            });
+            let case = format!("{target}, with_link {with_link}");
+            assert!(swapped, "{case}: the walk was about to open {target}");
+            let f = walk_error(&r, "req/*/requirements.yaml");
+            assert!(f.message.contains(target) && f.message.contains("changed while the glob was reading it"), "{case}: {}", f.message);
+            // no partial list: neither the original nor the replacement is read
+            assert!(ids(&r).is_empty(), "{case}: {:?}", ids(&r));
+            assert!(!serde_json::to_string(&r).unwrap().contains("SYS-9"), "{case}: the replacement's records never enter the report");
+        }
+    }
 }

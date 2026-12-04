@@ -358,6 +358,10 @@ fn a_verified_by_naming_no_document_or_no_version_earns_no_credit() {
         ("{ doc: [SVR-12], version: C }", "names no `doc`"),
         ("\n      doc: |\n        SVR-12\n        draft\n      version: C", "`doc` is spread over more than one line"),
         ("[SVR-12, C]", "is a list"),
+        // the review of 80d033e: a continued `version` whose folded text
+        // already stands on its first line, in `doc`
+        ("{ doc: SVR-12 rev C, version: SVR-12\n      rev C }", "`version` is spread over more than one line"),
+        ("{ doc: \"C D\", version: \"C\n      D\" }", "`version` is spread over more than one line"),
     ] {
         let r = analysed(vb);
         let o = row(&r, "O-REQ-OTHER", "HLR-1");
@@ -383,6 +387,9 @@ fn every_supported_spelling_of_verified_by_is_declared_and_accepted_by_release()
         ("{ doc: SVR-12, version: C }", "SVR-12 rev C"),
         ("{ doc: Limiter stability analysis, version: 3 }", "Limiter stability analysis rev 3"),
         ("\n      doc: SVR-12\n      version: '1.0'", "SVR-12 rev 1.0"),
+        // the review of 80d033e: one line, whatever its escapes decode to
+        ("\"SVR-12 rev \\u0043\"", "SVR-12 rev C"),
+        ("{ doc: 'SVR''12', version: \"\\u0043\" }", "SVR'12 rev C"),
     ] {
         let r = analysed(vb);
         let o = row(&r, "O-REQ-OTHER", "HLR-1");

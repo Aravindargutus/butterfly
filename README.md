@@ -1084,9 +1084,11 @@ Each finding has a code (`TR-I-*` for records, `TR-L-*` for links, `TR-S-*`
 for the profile), a file and a line. Only a path that does not exist is an
 empty match. A directory a glob cannot read is an error naming it. So is a
 symbolic link a wildcard would have to go through: like ingest (#341),
-trace reads what a wildcard finds only as the file at that name. A path you
-write out in full, or the part of a pattern before its first wildcard,
-follows links as written. Every obligation gets exactly one
+trace reads what a wildcard finds only as the file at that name, through
+the directory it found it in, held open, so a directory swapped for a link
+or another directory mid-check is never read through. A path you write out
+in full, or the part of a pattern before its first wildcard, follows links
+as written. Every obligation gets exactly one
 outcome: *satisfied*, *declared*, *gap*, *not checked* or *not applicable*.
 "Not checked" is never counted as a pass. The summary always gives the count
 of each outcome, so a passing check states what it did not look at:
