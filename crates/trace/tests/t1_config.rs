@@ -141,6 +141,7 @@ fn files_must_name_globs_this_reader_accepts() {
         ("*/../x.yaml", "`..` may only come before"),
         ("a//b.yaml", "empty path component"),
         ("a**b/c.yaml", "whole path component"),
+        ("./reqs/r.yaml", "`.` component"),
     ] {
         let e = parse(&format!("[trace]\nlevel = \"C\"\n[trace.files]\nr = [\"{g}\"]\n")).unwrap_err();
         assert!(e.contains(says), "{g}: {e}");

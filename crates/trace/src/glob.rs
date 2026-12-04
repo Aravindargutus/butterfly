@@ -40,6 +40,9 @@ pub fn check(pattern: &str) -> Result<(), String> {
         if c.is_empty() {
             return Err(format!("glob {pattern:?} has an empty path component"));
         }
+        if c == "." {
+            return Err(format!("glob {pattern:?} has a `.` component; write the path without it"));
+        }
         if c == ".." && seen_wild {
             return Err(format!("glob {pattern:?}: `..` may only come before the first wildcard"));
         }
@@ -188,7 +191,7 @@ mod tests {
 
     #[test]
     fn malformed_globs_are_refused() {
-        for g in ["", "/abs/*.yaml", "a/**", "a/**b/c", "*/../x", "a//b", "a\\b"] {
+        for g in ["", "/abs/*.yaml", "a/**", "a/**b/c", "*/../x", "a//b", "a\\b", "./a.yaml", "r/./x.yaml"] {
             assert!(check(g).is_err(), "{g:?} should be refused");
         }
         assert!(check("../sibling/*.yaml").is_ok());

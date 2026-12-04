@@ -1087,7 +1087,7 @@ outcome: *satisfied*, *declared*, *gap*, *not checked* or *not applicable*.
 of each outcome, so a passing check states what it did not look at:
 
 ```text
-32 satisfied · 0 declared · 0 gaps · 22 not checked (no evidence given; no results given) · 8 not applicable
+35 satisfied · 0 declared · 0 gaps · 22 not checked (no evidence given; no results given) · 5 not applicable
 ```
 
 - **Only an active record discharges.** Statuses are classed as active
@@ -1097,10 +1097,13 @@ of each outcome, so a passing check states what it did not look at:
   and a link to one is an error. Set your own statuses in `[trace.status]`.
 - **`development`** fails on record and link errors and on required gaps.
   It lowers the robustness-case and undocumented-code obligations to
-  warnings. **`release`** also fails on *not checked*, on draft records and
+  warnings. A planned item, and an active one waiting only on planned
+  ones, is *not applicable*; a parent still `TBD-*` is *not checked* with a
+  warning. **`release`** also fails on *not checked*, on draft records and
   on planned items.
 - **The level decides which obligations are required.** At level D the
-  LLR obligations are off. `[trace.profile.<name>.obligations]` overrides
+  HLR-to-LLR, LLR and code obligations are off (`O-HLR-DOWN`, `O-LLR-UP`,
+  `O-LLR-CODE`, `O-CODE-REQ`, and the LLR test-case obligations). `[trace.profile.<name>.obligations]` overrides
   any of them: `"O-HLR-DOWN" = "required"`.
 
 This is the first part of the trace work. Code links, test results and

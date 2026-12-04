@@ -20,11 +20,16 @@
 //! Every obligation a **planned** item would carry is *not applicable* under
 //! `development` ("planned: not expected yet") and a *gap* under `release`
 //! (§6.3: "planned items present"). Its upward one too: a planned LLR under
-//! a planned HLR is a decomposition not yet approved, and since only an
-//! active parent discharges (§6.2), deciding it as for an active item would
-//! make every planned subtree a development failure. Its links are still
-//! checked as links: a planned record naming an undefined parent is
-//! `TR-L-01` whatever the profile.
+//! a planned HLR is a decomposition not yet approved. The same holds from
+//! the other end: an active item whose only candidates include a planned
+//! one (an HLR whose only LLR is planned) is *not applicable* under
+//! `development` and a *gap* under `release`. Links are still checked as
+//! links: a planned record naming an undefined parent is `TR-L-01` whatever
+//! the profile.
+//!
+//! A requirement whose only parents are `TBD-*` is *not checked* ("parent
+//! to be decided"): `TR-I-08` is a warning under `development` and an
+//! error under `release` (§12), and the outcome follows it.
 
 use crate::config::Config;
 use crate::model::{Class, Kind, Level, Obligation, Outcome, Profile, Setting};
@@ -182,7 +187,12 @@ fn reverse(set: &Set) -> Reverse<'_> {
 }
 
 /// Discharged by at least one active candidate (§6.2's discharge rule).
-fn discharge(cands: &[&Record], none: &str, plural: &str) -> (Outcome, String) {
+///
+/// When no candidate is active but one is planned, the obligation is the
+/// planned item's, not a defect of the parent: *not applicable* under
+/// `development` (§6.3, "planned items present"), and a *gap* under
+/// `release`. A draft discharges nothing under either.
+fn discharge(profile: Profile, cands: &[&Record], none: &str, plural: &str) -> (Outcome, String) {
     let active: Vec<&str> = cands.iter().filter(|c| c.class == Class::Active).map(|c| c.id.as_str()).collect();
     if !active.is_empty() {
         return (Outcome::Satisfied, format!("by {}", active.join(", ")));
@@ -191,6 +201,9 @@ fn discharge(cands: &[&Record], none: &str, plural: &str) -> (Outcome, String) {
         return (Outcome::Gap, none.to_string());
     }
     let listed: Vec<String> = cands.iter().map(|c| format!("{} ({})", c.id, c.status.as_deref().unwrap_or("no status"))).collect();
+    if profile == Profile::Development && cands.iter().any(|c| c.class == Class::Planned) {
+        return (Outcome::NotApplicable, format!("only planned or draft {plural}, not expected yet: {}", listed.join(", ")));
+    }
     if cands.iter().all(|c| c.class == Class::Draft) {
         (Outcome::Gap, format!("only draft {plural}: {}", listed.join(", ")))
     } else {
@@ -214,8 +227,10 @@ fn up(set: &Set, rec: &Record, parent_kind: Kind) -> (Outcome, String) {
     }
     let mut active = Vec::new();
     let mut other = Vec::new();
+    let mut tbd = Vec::new();
     for p in &rec.parents {
         if p.id.starts_with("TBD-") {
+            tbd.push(p.id.as_str());
             other.push(format!("{} (to be decided)", p.id));
             continue;
         }
@@ -226,7 +241,12 @@ fn up(set: &Set, rec: &Record, parent_kind: Kind) -> (Outcome, String) {
             Some(t) => other.push(format!("{} ({})", p.id, t.status.as_deref().unwrap_or("no status"))),
         }
     }
-    if active.is_empty() {
+    if active.is_empty() && tbd.len() == rec.parents.len() {
+        // Only parents still to be decided: TR-I-08 is a warning under
+        // development and an error under release (§12), so the trace is not
+        // yet decidable rather than broken -- not checked, which release fails.
+        (Outcome::NotChecked, format!("parent to be decided: {}", tbd.join(", ")))
+    } else if active.is_empty() {
         (Outcome::Gap, format!("no active parent {}: {}", parent_kind.short(), other.join(", ")))
     } else {
         (Outcome::Satisfied, format!("traces to {}", active.join(", ")))
@@ -265,12 +285,12 @@ pub fn evaluate(cfg: &Config, profile: Profile, set: &Set, evidence: &dyn Eviden
         let r = Some(rec);
         match kind {
             Kind::System => {
-                push(Obligation::SysDown, r, id, &|| discharge(rev.children.get(id).unwrap_or(&empty), "no active HLR", "children"));
+                push(Obligation::SysDown, r, id, &|| discharge(profile, rev.children.get(id).unwrap_or(&empty), "no active HLR", "children"));
             }
             Kind::HighLevel | Kind::LowLevel => {
                 if kind == Kind::HighLevel {
                     push(Obligation::HlrUp, r, id, &|| up(set, rec, Kind::System));
-                    push(Obligation::HlrDown, r, id, &|| discharge(rev.children.get(id).unwrap_or(&empty), "no active LLR", "children"));
+                    push(Obligation::HlrDown, r, id, &|| discharge(profile, rev.children.get(id).unwrap_or(&empty), "no active LLR", "children"));
                 } else {
                     push(Obligation::LlrUp, r, id, &|| up(set, rec, Kind::HighLevel));
                     push(Obligation::LlrCode, r, id, &|| from_evidence(Obligation::LlrCode, id, "no evidence given"));
@@ -284,8 +304,8 @@ pub fn evaluate(cfg: &Config, profile: Profile, set: &Set, evidence: &dyn Eviden
                 }
                 if tested {
                     let cases = |cat: Category| -> Vec<&Record> { rev.verifiers.get(id).unwrap_or(&empty).iter().copied().filter(|c| c.category == Some(cat)).collect() };
-                    push(Obligation::ReqNormal, r, id, &|| discharge(&cases(Category::Normal), "no active normal-range test case", "cases"));
-                    push(Obligation::ReqRob, r, id, &|| discharge(&cases(Category::Robustness), "no active robustness test case", "cases"));
+                    push(Obligation::ReqNormal, r, id, &|| discharge(profile, &cases(Category::Normal), "no active normal-range test case", "cases"));
+                    push(Obligation::ReqRob, r, id, &|| discharge(profile, &cases(Category::Robustness), "no active robustness test case", "cases"));
                 }
                 let others: Vec<&str> = methods.iter().map(String::as_str).filter(|m| *m != "test").collect();
                 if !others.is_empty() {
@@ -296,7 +316,7 @@ pub fn evaluate(cfg: &Config, profile: Profile, set: &Set, evidence: &dyn Eviden
                 }
             }
             Kind::TestCase => {
-                push(Obligation::TcTp, r, id, &|| discharge(rev.implementers.get(id).unwrap_or(&empty), "no active procedure implements it", "procedures"));
+                push(Obligation::TcTp, r, id, &|| discharge(profile, rev.implementers.get(id).unwrap_or(&empty), "no active procedure implements it", "procedures"));
                 push(Obligation::TcRun, r, id, &|| {
                     if rev.executions.get(id).is_none_or(Vec::is_empty) {
                         (Outcome::Gap, "no declared execution".to_string())

@@ -262,3 +262,44 @@ fn the_summary_counts_every_outcome() {
     let c = &r.counts;
     assert_eq!(c.satisfied + c.declared + c.gap + c.not_checked + c.not_applicable, r.obligations.len());
 }
+
+#[test]
+fn an_execution_beyond_what_a_procedure_implements_is_a_gap_on_o_tp_cases() {
+    let p = tp("TP-1", &["TC-A", "TC-B"]).replace("implements: [TC-A, TC-B]", "implements: [TC-A]");
+    let body = format!(
+        "{}{}{}",
+        reqs(&[sys("SYS-1"), hlr("HLR-1", "SYS-1", "approved")]),
+        cases(&[tc("TC-A", "HLR-1", "normal", "approved"), tc("TC-B", "HLR-1", "robustness", "approved")]),
+        procs(&[p])
+    );
+    let r = run_with(&project(&toml("C"), &[("r.yaml", &body)]), Profile::Release, &AllPassed);
+    let c = row(&r, "O-TP-CASES", "TP-1");
+    assert_eq!((c.outcome, c.reason.as_str()), (Outcome::Gap, "executions exercise TC-B, which it does not implement"));
+    assert_eq!(row(&r, "O-TP-RUN", "TP-1").outcome, Outcome::Gap);
+    assert!(codes(&r).contains(&("TR-L-07".into(), "TP-1".into())));
+}
+
+#[test]
+fn an_active_parent_whose_only_child_is_planned_waits_in_development_and_fails_release() {
+    let body = reqs(&[sys("SYS-1"), hlr("HLR-1", "SYS-1", "approved"), llr("LLR-1", "HLR-1", "planned")]);
+    let d = project(&toml("C"), &[("r.yaml", &body)]);
+    let o = run(&d, Profile::Development);
+    let r = row(&o, "O-HLR-DOWN", "HLR-1");
+    assert_eq!((r.outcome, r.fails), (Outcome::NotApplicable, false));
+    assert!(r.reason.contains("LLR-1 (planned)"), "{}", r.reason);
+    let rel = run(&d, Profile::Release);
+    let r = row(&rel, "O-HLR-DOWN", "HLR-1");
+    assert_eq!((r.outcome, r.fails), (Outcome::Gap, true));
+    // a draft-only child is still a gap in development
+    let d = project(&toml("C"), &[("r.yaml", &reqs(&[sys("SYS-1"), hlr("HLR-1", "SYS-1", "approved"), llr("LLR-1", "HLR-1", "in-work")]))]);
+    assert_eq!(row(&run(&d, Profile::Development), "O-HLR-DOWN", "HLR-1").outcome, Outcome::Gap);
+}
+
+#[test]
+fn the_complete_fixtures_planned_llr_leaves_its_active_hlr_not_applicable_in_development() {
+    let r = run(&complete(), Profile::Development);
+    assert_eq!(row(&r, "O-HLR-DOWN", "HLR-LIM-002").outcome, Outcome::NotApplicable);
+    assert_eq!(row(&r, "O-HLR-DOWN", "HLR-LIM-001").outcome, Outcome::Satisfied);
+    let r = run(&complete(), Profile::Release);
+    assert!(row(&r, "O-HLR-DOWN", "HLR-LIM-002").fails);
+}

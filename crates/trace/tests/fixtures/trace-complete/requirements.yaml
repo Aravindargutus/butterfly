@@ -3,10 +3,9 @@
 # The four LLRs are those of examples/c-per-test/llr.yaml, completed: each
 # names its verification method, and the derived one carries a rationale.
 #
-# HLR-LIM-002 is planned, like its only LLR (LLR-LIM-004): a requirement not
-# yet built, decomposed into one not yet built. Only an active child
-# discharges its parent's O-HLR-DOWN (§6.2), so an active HLR-LIM-002 with a
-# planned child would be a gap, and this set would not be complete.
+# LLR-LIM-004 stays planned, as in the shipped file, so HLR-LIM-002's only
+# LLR is planned: its O-HLR-DOWN is not applicable under development and a
+# gap under release, where no planned item belongs.
 
 requirements:
 
@@ -28,7 +27,7 @@ requirements:
 
   - id: HLR-LIM-002
     type: high-level
-    status: planned
+    status: approved
     parents: [SYS-LIM-001]
     verification_method: [test]
     text: >-

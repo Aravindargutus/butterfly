@@ -351,9 +351,61 @@ fn a_tbd_parent_warns_in_development_and_fails_release() {
     let f = dev.findings.iter().find(|f| f.code == "TR-I-08").expect("TR-I-08");
     assert_eq!(f.severity, Severity::Warning);
     assert!(!dev.findings.iter().any(|f| f.code == "TR-L-01"), "a TBD parent is not a dangling link");
-    let rel = run(&d, Profile::Release);
+    let o = row(&dev, "O-HLR-UP", "HLR-1");
+    assert_eq!((o.outcome, o.reason.as_str(), o.fails), (butterfly_trace::model::Outcome::NotChecked, "parent to be decided: TBD-7", false));
+    // SYS-1 has no HLR child now, which is a real gap; with it given one, a
+    // warning is all a TBD parent costs in development
+    let body2 = body.replace("requirements:\n", &format!("requirements:\n{}", hlr("HLR-2", "SYS-1", "approved")));
+    let body2 = body2
+        .replace("verifies: [HLR-1]\n    category: normal", "verifies: [HLR-1, HLR-2]\n    category: normal")
+        .replace("verifies: [HLR-1]\n    category: robustness", "verifies: [HLR-1, HLR-2]\n    category: robustness");
+    let d2 = project(&toml("D"), &[("r.yaml", &body2)]);
+    let dev2 = run(&d2, Profile::Development);
+    assert_eq!(dev2.exit, 0, "{}", check::render(&dev2));
+    let rel = run(&d2, Profile::Release);
     assert_eq!(rel.findings.iter().find(|f| f.code == "TR-I-08").unwrap().severity, Severity::Error);
-    assert_eq!(row(&dev, "O-HLR-UP", "HLR-1").reason, "no active parent SYS: TBD-7 (to be decided)");
+    assert!(row(&rel, "O-HLR-UP", "HLR-1").fails);
+    assert_eq!(rel.exit, 3);
+}
+
+#[test]
+fn a_legacy_parent_on_a_record_that_takes_none_is_refused() {
+    let s = sys("SYS-1") + "    traceability:\n      parent: NOPE\n";
+    assert!(rejected(&reqs(&[s])).contains(&("TR-L-02".into(), "SYS-1".into())));
+    let c = tc("TC-1", "HLR-1", "normal", "approved") + "    traceability:\n      parent: HLR-1\n";
+    let body = format!("{}{}", reqs(&[sys("SYS-1"), hlr("HLR-1", "SYS-1", "approved")]), cases(&[c]));
+    assert!(rejected(&body).contains(&("TR-L-02".into(), "TC-1".into())));
+}
+
+#[test]
+fn one_file_matched_by_two_globs_is_read_once() {
+    let d = project("[trace]\nlevel = \"C\"\n[trace.files]\nall = [\"reqs/*.yaml\"]\none = [\"reqs/r.yaml\"]\n", &[("reqs/r.yaml", &reqs(&[sys("SYS-1")]))]);
+    let r = run(&d, Profile::Development);
+    assert!(!codes(&r).iter().any(|(c, _)| c == "TR-I-01"), "{}", check::render(&r));
+    assert_eq!(r.records.len(), 1);
+}
+
+#[test]
+fn one_defect_is_one_finding() {
+    let body = reqs(&[sys("SYS-1"), sys("SYS-OLD").replace("approved", "obsolete"), hlr("HLR-1", "SYS-OLD, SYS-OLD", "approved")]);
+    let e = rejected(&body);
+    assert_eq!(e.iter().filter(|(c, _)| c == "TR-L-04").count(), 1, "{e:?}");
+    // a case that is undefined is TR-L-01, not also TR-L-07
+    let p = tp("TP-1", &["TC-1"]).replace("cases: [TC-1]", "cases: [TC-1, TC-404]");
+    let body = format!("{}{}{}", reqs(&[sys("SYS-1"), hlr("HLR-1", "SYS-1", "approved")]), cases(&[tc("TC-1", "HLR-1", "normal", "approved")]), procs(&[p]));
+    let e = rejected(&body);
+    assert!(e.contains(&("TR-L-01".into(), "TP-1".into())));
+    assert!(!e.contains(&("TR-L-07".into(), "TP-1".into())), "{e:?}");
+}
+
+#[test]
+fn a_claim_or_method_written_as_a_mapping_is_reported_not_dropped() {
+    let claim = llr("LLR-1", "HLR-1", "approved") + "    traceability:\n      code: { file: a.c }\n";
+    let body = reqs(&[sys("SYS-1"), hlr("HLR-1", "SYS-1", "approved"), claim]);
+    assert!(rejected(&body).contains(&("TR-I-12".into(), "LLR-1".into())));
+    let method = hlr("HLR-1", "SYS-1", "approved").replace("verification_method: [test]", "verification_method: { test: yes }");
+    let e = rejected(&reqs(&[sys("SYS-1"), method]));
+    assert!(e.contains(&("TR-I-12".into(), "HLR-1".into())), "{e:?}");
 }
 
 #[test]

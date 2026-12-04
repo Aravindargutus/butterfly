@@ -124,7 +124,8 @@ pub const WAIVERS: &str = "waivers";
 /// Read and validate every record the configuration names.
 pub fn load(cfg: &Config, profile: Profile) -> Set {
     let mut set = Set::default();
-    let mut files: BTreeSet<String> = BTreeSet::new();
+    let mut files: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     for FileGroup { name, globs, required } in &cfg.files {
         for g in globs {
             let found = match crate::glob::expand(&cfg.root, g) {
@@ -141,12 +142,20 @@ pub fn load(cfg: &Config, profile: Profile) -> Set {
                 ));
             }
             if name != WAIVERS {
-                files.extend(found.iter().cloned());
+                for f in &found {
+                    // one file named two ways (`reqs/*.yaml` and `./reqs/r.yaml`,
+                    // or another letter case on a case-insensitive disk) is read once
+                    let key = cfg.root.join(f).canonicalize().map(|p| p.display().to_string()).unwrap_or_else(|_| f.clone());
+                    if seen.insert(key) {
+                        files.push(f.clone());
+                    }
+                }
             }
             set.matched.push(Matched { group: name.clone(), glob: g.clone(), required: *required, files: found });
         }
     }
     let limits = Limits::from_env();
+    files.sort();
     for f in &files {
         read_file(cfg, &limits, f, &mut set);
     }
@@ -227,10 +236,6 @@ fn refs(node: Option<&Node>) -> Result<Vec<Ref>, usize> {
         Value::List(items) => items.iter().filter(|i| !matches!(i.value, Value::Null)).map(|i| i.text().map(|t| Ref { id: t.to_string(), line: i.line }).ok_or(i.line)).collect(),
         Value::Map(_) => Err(n.line),
     }
-}
-
-fn texts(node: Option<&Node>) -> Vec<String> {
-    refs(node).map(|v| v.into_iter().map(|r| r.id).collect()).unwrap_or_default()
 }
 
 fn read_record(cfg: &Config, family: Family, rel: &str, n: usize, item: &Node, out: &mut Vec<Finding>) -> Option<Record> {
@@ -342,7 +347,7 @@ fn read_record(cfg: &Config, family: Family, rel: &str, n: usize, item: &Node, o
     let link = |name: &str, node: Option<&Node>, f: &mut dyn FnMut(&'static str, String, usize)| match refs(node) {
         Ok(v) => v,
         Err(l) => {
-            f("TR-I-12", format!("{id}: `{name}` must be an ID or a list of IDs"), l);
+            f("TR-I-12", format!("{id}: `{name}` must be a value or a list of values"), l);
             Vec::new()
         }
     };
@@ -357,8 +362,9 @@ fn read_record(cfg: &Config, family: Family, rel: &str, n: usize, item: &Node, o
     }
     let verifies = link("verifies", item.get("verifies"), &mut f);
     let implements = link("implements", item.get("implements"), &mut f);
-    let code_claims = texts(trace.and_then(|t| t.get("code")));
-    let test_claims = texts(trace.and_then(|t| t.get("tests")));
+    let as_text = |v: Vec<Ref>| v.into_iter().map(|r| r.id).collect::<Vec<_>>();
+    let code_claims = as_text(link("traceability.code", trace.and_then(|t| t.get("code")), &mut f));
+    let test_claims = as_text(link("traceability.tests", trace.and_then(|t| t.get("tests")), &mut f));
     let mut executes = Vec::new();
     if let Some(ex) = item.get("executes") {
         match &ex.value {
@@ -388,7 +394,7 @@ fn read_record(cfg: &Config, family: Family, rel: &str, n: usize, item: &Node, o
     let text = item.get("text").and_then(Node::text).map(str::to_string);
     let rationale = item.get("rationale").and_then(Node::text).map(str::to_string);
     let verified_by = item.get("verified_by").and_then(|n| if n.is_filled() { Some(flat(n)) } else { None });
-    let verification_method = texts(item.get("verification_method"));
+    let verification_method = as_text(link("verification_method", item.get("verification_method"), &mut f));
     let category = match item.get("category").and_then(Node::text) {
         Some("normal") => Some(Category::Normal),
         Some("robustness") => Some(Category::Robustness),
@@ -441,7 +447,10 @@ fn check_fields(r: &Record, k: Kind, item: &Node, f: &mut dyn FnMut(&'static str
     let id = &r.id;
     let line = r.line;
     let missing = |field: &str| !item.get(field).is_some_and(Node::is_filled);
-    let at = |field: &str| item.get(field).map_or(line, |n| n.line);
+    let legacy_parent = item.get("traceability").and_then(|t| t.get("parent"));
+    let at = |field: &str| item.get(field).or(if field == "parents" { legacy_parent } else { None }).map_or(line, |n| n.line);
+    // `parents` is present when written either way (§5.1 rule 6)
+    let has = |field: &str| item.get(field).is_some() || (field == "parents" && legacy_parent.is_some());
 
     if k.is_requirement() {
         if r.text.is_none() {
@@ -457,7 +466,7 @@ fn check_fields(r: &Record, k: Kind, item: &Node, f: &mut dyn FnMut(&'static str
     match k {
         Kind::System => {
             for field in ["parents", "verifies", "implements", "executes"] {
-                if item.get(field).is_some() {
+                if has(field) {
                     f("TR-L-02", format!("{id}: a system requirement does not take `{field}`"), at(field));
                 }
             }
@@ -481,7 +490,7 @@ fn check_fields(r: &Record, k: Kind, item: &Node, f: &mut dyn FnMut(&'static str
                 f("TR-I-05", format!("{id}: a derived requirement has no parents; drop them, or drop `derived`"), r.parents[0].line);
             }
             for field in ["verifies", "implements", "executes"] {
-                if item.get(field).is_some() {
+                if has(field) {
                     f("TR-L-02", format!("{id}: a {k} requirement does not take `{field}`"), at(field));
                 }
             }
@@ -499,7 +508,7 @@ fn check_fields(r: &Record, k: Kind, item: &Node, f: &mut dyn FnMut(&'static str
                 f("TR-I-03", format!("{id}: a robustness case names its kind in `robustness` (DO-178C 6.4.2.2)"), at("robustness"));
             }
             for field in ["parents", "implements", "executes"] {
-                if item.get(field).is_some() {
+                if has(field) {
                     f("TR-L-02", format!("{id}: a test case does not take `{field}`"), at(field));
                 }
             }
@@ -522,7 +531,7 @@ fn check_fields(r: &Record, k: Kind, item: &Node, f: &mut dyn FnMut(&'static str
                 }
             }
             for field in ["parents", "verifies"] {
-                if item.get(field).is_some() {
+                if has(field) {
                     f("TR-L-02", format!("{id}: a test procedure does not take `{field}`"), at(field));
                 }
             }
@@ -542,7 +551,11 @@ pub fn shall_sentences(text: &str) -> usize {
     let chars: Vec<char> = text.chars().collect();
     for (i, &c) in chars.iter().enumerate() {
         current.push(c);
-        let end = matches!(c, '.' | '!' | '?' | ';') && chars.get(i + 1).is_none_or(|n| n.is_whitespace());
+        // A sentence ends at `.`, `!`, `?` or `;` followed by whitespace and
+        // then a capital, a digit or the end: "e.g. it shall" does not.
+        let next = chars[i + 1..].iter().find(|n| !n.is_whitespace());
+        let spaced = chars.get(i + 1).is_none_or(|n| n.is_whitespace());
+        let end = matches!(c, '.' | '!' | '?' | ';') && spaced && (c == ';' || next.is_none_or(|n| n.is_uppercase() || n.is_ascii_digit()));
         if end {
             n += has_shall(&current) as usize;
             current.clear();
@@ -611,7 +624,8 @@ fn validate_links(profile: Profile, set: &mut Set) {
                 for e in &r.executes {
                     check("executes.cases", &e.cases, &[Kind::TestCase], false, &mut out);
                     for c in &e.cases {
-                        if !implemented.contains(c.id.as_str()) {
+                        // an undefined case is already TR-L-01; say it once
+                        if !implemented.contains(c.id.as_str()) && set.get(&c.id).is_some() {
                             out.push(
                                 Finding::error("TR-L-07", format!("{}: an execution exercises {}, which this procedure does not implement", r.id, c.id))
                                     .on(&r.id)
@@ -624,6 +638,9 @@ fn validate_links(profile: Profile, set: &mut Set) {
         }
     }
     out.extend(cycles(set));
+    // `parents: [X, X]` is one defect, reported once
+    let mut once = BTreeSet::new();
+    out.retain(|f| once.insert((f.code, f.id.clone(), f.line, f.message.clone())));
     set.findings.extend(out);
 }
 
@@ -675,5 +692,7 @@ mod tests {
         assert_eq!(shall_sentences("X shall a; Y shall b"), 2);
         assert_eq!(shall_sentences("Marshall the data."), 0);
         assert_eq!(shall_sentences("Version 1.2 shall hold."), 1);
+        assert_eq!(shall_sentences("The function shall x, e.g. it shall y."), 1);
+        assert_eq!(shall_sentences("It shall x. 2 shall y."), 2);
     }
 }

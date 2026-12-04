@@ -290,7 +290,10 @@ pub fn parse(text: &str, path: &Path) -> Result<Option<Config>, String> {
     };
     let keys = [&containers.requirements, &containers.test_cases, &containers.test_procedures];
     if keys.iter().any(|k| k.trim().is_empty()) || keys[0] == keys[1] || keys[0] == keys[2] || keys[1] == keys[2] {
-        return Err(format!("{shown}: [trace.containers] keys must be distinct and not empty"));
+        return Err(format!(
+            "{shown}: [trace.containers] keys must be distinct and not empty: requirements = {:?}, test_cases = {:?}, test_procedures = {:?}",
+            keys[0], keys[1], keys[2]
+        ));
     }
 
     let i = raw.ids;
