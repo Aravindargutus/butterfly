@@ -1,0 +1,440 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Dhakshnamoorthy Durgaraj
+
+//! Contract 1, records and links (design draft 3, §5): kind resolution,
+//! fields per kind, links, and the §5.4 acceptance fixtures.
+
+mod common;
+use butterfly_trace::check;
+use butterfly_trace::config;
+use butterfly_trace::finding::Severity;
+use butterfly_trace::model::{Class, Kind, Profile};
+use butterfly_trace::obligations::NoEvidence;
+use common::*;
+use std::path::Path;
+
+/// Fixture 1: the shipped examples/c-per-test/llr.yaml, read in place and
+/// untouched, under `development` at level C with no evidence.
+#[test]
+fn fixture_1_the_shipped_llr_file_gives_exactly_its_expected_diagnostics() {
+    let dir = repo().join("examples/c-per-test");
+    let before = std::fs::read(dir.join("llr.yaml")).unwrap();
+    // The configuration is given as text, so nothing is written beside the
+    // example: its directory is only where the glob is resolved.
+    let cfg = config::parse("[trace]\nlevel = \"C\"\n\n[trace.files]\nrequirements = [\"llr.yaml\"]\n", &dir.join("butterfly.toml")).unwrap().unwrap();
+    let r = check::run(&cfg, Profile::Development, &NoEvidence);
+
+    // exactly four records, none dropped
+    let got: Vec<(&str, Option<Kind>, bool, Class)> = r.records.iter().map(|x| (x.id.as_str(), x.kind, x.derived, x.class)).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("LLR-LIM-001", Some(Kind::LowLevel), false, Class::Active),
+            ("LLR-LIM-002", Some(Kind::LowLevel), false, Class::Active),
+            ("LLR-LIM-003", Some(Kind::LowLevel), true, Class::Active),
+            ("LLR-LIM-004", Some(Kind::LowLevel), false, Class::Planned),
+        ]
+    );
+    // the expected diagnostics, and no other TR-I or TR-L finding
+    assert_eq!(
+        codes(&r),
+        pairs(&[
+            ("TR-I-03", "LLR-LIM-001"),
+            ("TR-L-01", "LLR-LIM-001"),
+            ("TR-I-03", "LLR-LIM-002"),
+            ("TR-L-01", "LLR-LIM-002"),
+            ("TR-I-03", "LLR-LIM-003"),
+            ("TR-I-05", "LLR-LIM-003"),
+            ("TR-I-03", "LLR-LIM-004"),
+            ("TR-L-01", "LLR-LIM-004"),
+        ]),
+        "{}",
+        check::render(&r)
+    );
+    for f in r.findings.iter().filter(|f| f.code == "TR-I-03") {
+        assert!(f.message.contains("verification_method"), "{}", f.message);
+    }
+    let dangling: Vec<(&str, bool)> = r.findings.iter().filter(|f| f.code == "TR-L-01").map(|f| (f.id.as_deref().unwrap(), f.message.contains("HLR-LIM-002"))).collect();
+    assert_eq!(dangling, vec![("LLR-LIM-001", false), ("LLR-LIM-002", false), ("LLR-LIM-004", true)]);
+    assert!(r.findings.iter().any(|f| f.code == "TR-I-05" && f.message.contains("rationale")));
+
+    // the claims are kept as claims; T1 does not resolve them
+    let one = r.records.iter().find(|x| x.id == "LLR-LIM-001").unwrap();
+    assert_eq!(one.code_claims, vec!["src/limits.c::clamp_alt"]);
+    assert_eq!(one.test_claims, vec!["src/tests.c::t_clamp", "src/tests.c::t_ceiling"]);
+    assert_eq!(r.exit, 3);
+    assert_eq!(std::fs::read(dir.join("llr.yaml")).unwrap(), before, "the fixture is read, never written");
+}
+
+fn complete() -> std::path::PathBuf {
+    repo().join("crates/trace/tests/fixtures/trace-complete")
+}
+
+/// Copy the complete fixture, applying `edit` to one of its files.
+fn complete_with(file: &str, edit: impl Fn(&str) -> String) -> std::path::PathBuf {
+    let src = complete();
+    let d = butterfly_testsupport::scratch_dir("trace-complete");
+    for f in ["butterfly.toml", "requirements.yaml", "cases.yaml", "procedures.yaml"] {
+        let body = std::fs::read_to_string(src.join(f)).unwrap();
+        std::fs::write(d.join(f), if f == file { edit(&body) } else { body }).unwrap();
+    }
+    d
+}
+
+#[test]
+fn fixture_2_the_complete_set_has_no_findings_and_passes_development() {
+    let r = run(&complete(), Profile::Development);
+    assert!(r.findings.is_empty(), "{}", check::render(&r));
+    assert_eq!(r.exit, 0, "{}", check::render(&r));
+    let kinds = |k: Kind| r.records.iter().filter(|x| x.kind == Some(k)).count();
+    assert_eq!((kinds(Kind::System), kinds(Kind::HighLevel), kinds(Kind::LowLevel), kinds(Kind::TestCase), kinds(Kind::TestProcedure)), (1, 2, 4, 12, 6));
+    // the evidence-based obligations are listed as not checked
+    assert!(r.counts.not_checked > 0);
+    for o in r.obligations.iter().filter(|o| o.obligation.needs_evidence()) {
+        assert!(matches!(o.outcome, butterfly_trace::model::Outcome::NotChecked | butterfly_trace::model::Outcome::NotApplicable), "{:?}", o);
+    }
+    assert!(check::render(&r).contains("not checked (no evidence given; no results given)"), "{}", check::render(&r));
+}
+
+#[test]
+fn fixture_2_mutation_removing_one_rationale_gives_exactly_one_new_finding() {
+    let d = complete_with("requirements.yaml", |s| {
+        let start = s.find("    rationale: >-\n      No higher-level").expect("LLR-LIM-003's rationale");
+        let end = s[start..].find("    traceability:").unwrap() + start;
+        format!("{}{}", &s[..start], &s[end..])
+    });
+    let r = run(&d, Profile::Development);
+    assert_eq!(codes(&r), pairs(&[("TR-I-05", "LLR-LIM-003")]), "{}", check::render(&r));
+    assert_eq!(r.exit, 3);
+}
+
+#[test]
+fn both_example_shapes_import() {
+    // §5.5, as written in the design
+    let shape = "requirements:
+  - id: HLR-PART-002
+    type: high-level
+    status: approved
+    text: When a partition's window starts, the kernel shall ...
+    parents: [SYS-PART-001]
+    verification_method: [test]
+
+test_cases:
+  - id: TC-PART-014
+    status: approved
+    verifies: [LLR-PART-007]
+    category: robustness
+    robustness: invalid-input
+    purpose: ...
+    inputs: ...
+    conditions: none
+    expected: ...
+    pass_criteria: ...
+
+test_procedures:
+  - id: TP-PART-003
+    status: approved
+    implements: [TC-PART-014, TC-PART-015]
+    environment: qemu-aarch64 (approved configuration 3)
+    steps: ...
+    evaluation: libtest verdict per test; non-zero exit fails the procedure
+    executes:
+      - test: { adapter: monarch, id: part_tests::overlapping_windows_are_rejected }
+        cases: [TC-PART-014]
+      - test: { adapter: monarch, id: part_tests::window_gap_is_refused }
+        cases: [TC-PART-015]
+";
+    let d = project(&toml("B"), &[("shape.yaml", shape)]);
+    let r = run(&d, Profile::Development);
+    let kinds: Vec<(&str, Option<Kind>)> = r.records.iter().map(|x| (x.id.as_str(), x.kind)).collect();
+    assert_eq!(kinds, vec![("HLR-PART-002", Some(Kind::HighLevel)), ("TC-PART-014", Some(Kind::TestCase)), ("TP-PART-003", Some(Kind::TestProcedure))]);
+    // Every record and field is read; the only findings are the IDs this
+    // excerpt names and does not define.
+    assert!(r.findings.iter().all(|f| f.code == "TR-L-01"), "{}", check::render(&r));
+    let tp = &r.records[2];
+    assert_eq!(tp.executes.len(), 2);
+    assert_eq!(tp.executes[0].adapter.as_deref(), Some("monarch"));
+    assert_eq!(tp.executes[0].test.as_deref(), Some("part_tests::overlapping_windows_are_rejected"));
+
+    // ...and the legacy shape is fixture 1.
+}
+
+#[test]
+fn both_spellings_of_derived_mean_the_same_thing() {
+    let rat = "    rationale: a design decision\n";
+    let d = project(
+        &toml("C"),
+        &[(
+            "r.yaml",
+            &format!(
+                "requirements:
+  - id: LLR-A
+    type: derived
+    status: approved
+    verification_method: [test]
+    text: The function shall a.
+{rat}  - id: LLR-B
+    type: low-level
+    derived: true
+    status: approved
+    verification_method: [test]
+    text: The function shall b.
+{rat}  - id: HLR-C
+    type: derived
+    status: approved
+    verification_method: [test]
+    text: The software shall c.
+{rat}"
+            ),
+        )],
+    );
+    let r = run(&d, Profile::Development);
+    let got: Vec<(&str, Option<Kind>, bool)> = r.records.iter().map(|x| (x.id.as_str(), x.kind, x.derived)).collect();
+    assert_eq!(got, vec![("LLR-A", Some(Kind::LowLevel), true), ("LLR-B", Some(Kind::LowLevel), true), ("HLR-C", Some(Kind::HighLevel), true)]);
+    assert!(r.findings.is_empty(), "{}", check::render(&r));
+}
+
+/// One file `r.yaml` holding `body`; the error findings of a development check.
+fn rejected(body: &str) -> Vec<(String, String)> {
+    let d = project(&toml("C"), &[("r.yaml", body)]);
+    let r = run(&d, Profile::Development);
+    assert_eq!(r.exit, 3, "{}", check::render(&r));
+    errors(&r)
+}
+
+#[test]
+fn parents_and_legacy_parent_together_are_refused_even_when_they_agree() {
+    let body = format!(
+        "{}{}",
+        reqs(&[sys("SYS-1"), hlr("HLR-1", "SYS-1", "approved")]),
+        "  - id: LLR-1\n    type: low-level\n    status: approved\n    parents: [HLR-1]\n    traceability:\n      parent: HLR-1\n    verification_method: [test]\n    text: The function shall x.\n"
+    );
+    assert!(rejected(&body).contains(&("TR-L-05".into(), "LLR-1".into())));
+}
+
+#[test]
+fn an_active_case_that_verifies_nothing_is_refused() {
+    let body = format!("{}{}", reqs(&[sys("SYS-1")]), cases(&[tc("TC-1", "", "normal", "approved")]));
+    assert!(rejected(&body).contains(&("TR-L-06".into(), "TC-1".into())));
+}
+
+#[test]
+fn a_case_missing_inputs_conditions_or_pass_criteria_is_refused() {
+    for field in ["inputs", "conditions", "pass_criteria"] {
+        let case = tc("TC-1", "HLR-1", "normal", "approved");
+        let without: String = case.lines().filter(|l| !l.trim_start().starts_with(&format!("{field}:"))).map(|l| format!("{l}\n")).collect();
+        let body = format!("{}{}", reqs(&[sys("SYS-1"), hlr("HLR-1", "SYS-1", "approved")]), cases(&[without]));
+        let e = rejected(&body);
+        assert!(e.contains(&("TR-I-03".into(), "TC-1".into())), "{field}: {e:?}");
+    }
+    // `conditions: none` is the explicit way to say there are none
+    let body = format!("{}{}", reqs(&[sys("SYS-1"), hlr("HLR-1", "SYS-1", "approved")]), cases(&[tc("TC-1", "HLR-1", "normal", "approved")]));
+    let d = project(&toml("C"), &[("r.yaml", &body)]);
+    assert!(!errors(&run(&d, Profile::Development)).iter().any(|(c, _)| c == "TR-I-03"));
+    // and an empty string counts as missing
+    let body = body.replace("conditions: none", "conditions: ''");
+    assert!(rejected(&body).contains(&("TR-I-03".into(), "TC-1".into())));
+}
+
+#[test]
+fn an_explicit_procedure_missing_evaluation_or_environment_is_refused() {
+    for field in ["evaluation", "environment"] {
+        let p = tp("TP-1", &["TC-1"]);
+        let without: String = p.lines().filter(|l| !l.trim_start().starts_with(&format!("{field}:"))).map(|l| format!("{l}\n")).collect();
+        let body = format!("{}{}{}", reqs(&[sys("SYS-1"), hlr("HLR-1", "SYS-1", "approved")]), cases(&[tc("TC-1", "HLR-1", "normal", "approved")]), procs(&[without]));
+        assert!(rejected(&body).contains(&("TR-I-03".into(), "TP-1".into())), "{field}");
+    }
+}
+
+#[test]
+fn an_unknown_container_key_is_refused_and_named() {
+    let d = project(&toml("C"), &[("r.yaml", &format!("{}test_case:\n{}", reqs(&[sys("SYS-1")]), tc("TC-1", "SYS-1", "normal", "approved")))]);
+    let r = run(&d, Profile::Development);
+    let f = r.findings.iter().find(|f| f.code == "TR-I-10").expect("TR-I-10");
+    assert!(f.message.contains("`test_case`"), "{}", f.message);
+    assert_eq!(r.exit, 3);
+    assert!(!r.records.iter().any(|x| x.id == "TC-1"), "nothing is read from an unknown container");
+}
+
+#[test]
+fn an_unknown_or_contradicting_type_is_refused() {
+    let unknown = "requirements:\n  - id: HLR-1\n    type: high_level\n    status: approved\n    text: t\n";
+    assert_eq!(rejected(unknown), pairs(&[("TR-I-11", "HLR-1")]));
+    let contradicting = format!("{}test_cases:\n  - id: TC-1\n    type: high-level\n    status: approved\n", reqs(&[sys("SYS-1")]));
+    assert!(rejected(&contradicting).contains(&("TR-I-11".into(), "TC-1".into())));
+    let in_requirements = "requirements:\n  - id: TC-9\n    type: test-case\n    status: approved\n";
+    assert!(rejected(in_requirements).contains(&("TR-I-11".into(), "TC-9".into())));
+}
+
+#[test]
+fn ids_are_unique_across_files_and_kinds() {
+    let d = project(&toml("C"), &[("a.yaml", &reqs(&[sys("SYS-1")])), ("b.yaml", &cases(&[tc("SYS-1", "SYS-1", "normal", "approved")]))]);
+    let r = run(&d, Profile::Development);
+    let f = r.findings.iter().find(|f| f.code == "TR-I-01").expect("TR-I-01");
+    assert!(f.message.contains("a.yaml"), "names the first definition: {}", f.message);
+    assert_eq!(r.records.len(), 1);
+}
+
+#[test]
+fn the_id_prefix_must_agree_with_the_kind() {
+    assert!(rejected(&reqs(&[sys("REQ-1")])).contains(&("TR-I-02".into(), "REQ-1".into())));
+    // configurable
+    let d = project("[trace]\nlevel = \"C\"\n[trace.files]\nr = [\"*.yaml\"]\n[trace.ids]\nsystem = \"REQ-\"\n", &[("r.yaml", &reqs(&[sys("REQ-1")]))]);
+    assert!(!codes(&run(&d, Profile::Development)).iter().any(|(c, _)| c == "TR-I-02"));
+}
+
+#[test]
+fn an_unknown_status_is_refused_and_discharges_nothing() {
+    let body = reqs(&[sys("SYS-1"), hlr("HLR-1", "SYS-1", "baselined")]);
+    let d = project(&toml("C"), &[("r.yaml", &body)]);
+    let r = run(&d, Profile::Development);
+    assert!(errors(&r).contains(&("TR-I-04".into(), "HLR-1".into())));
+    assert_eq!(r.records[1].class, Class::Unknown);
+    assert_eq!(row(&r, "O-SYS-DOWN", "SYS-1").outcome, butterfly_trace::model::Outcome::Gap);
+    // the project can name it
+    let d = project(&format!("{}[trace.status]\nactive = [\"baselined\", \"approved\"]\n", toml("C")), &[("r.yaml", &body)]);
+    assert!(!codes(&run(&d, Profile::Development)).iter().any(|(c, _)| c == "TR-I-04"));
+}
+
+#[test]
+fn links_must_name_a_defined_record_of_an_allowed_kind_that_is_not_retired() {
+    let body = format!(
+        "{}{}",
+        reqs(&[
+            sys("SYS-1"),
+            sys("SYS-OLD").replace("status: approved", "status: obsolete"),
+            hlr("HLR-1", "SYS-1", "approved"),
+            hlr("HLR-2", "SYS-OLD", "approved"),
+            llr("LLR-1", "SYS-1", "approved"),
+            llr("LLR-2", "HLR-9", "approved"),
+        ]),
+        cases(&[tc("TC-1", "SYS-1", "normal", "approved")])
+    );
+    let e = rejected(&body);
+    for want in [("TR-L-04", "HLR-2"), ("TR-L-02", "LLR-1"), ("TR-L-01", "LLR-2"), ("TR-L-02", "TC-1")] {
+        assert!(e.contains(&(want.0.into(), want.1.into())), "{want:?} in {e:?}");
+    }
+}
+
+#[test]
+fn a_cycle_through_parents_is_found_once() {
+    let body = reqs(&[hlr("HLR-1", "HLR-2", "approved"), hlr("HLR-2", "HLR-1", "approved")]);
+    let d = project(&toml("C"), &[("r.yaml", &body)]);
+    let r = run(&d, Profile::Development);
+    let cycles: Vec<_> = r.findings.iter().filter(|f| f.code == "TR-L-03").collect();
+    assert_eq!(cycles.len(), 1, "{}", check::render(&r));
+    assert!(cycles[0].message.contains("HLR-1 → HLR-2 → HLR-1"), "{}", cycles[0].message);
+}
+
+#[test]
+fn an_execution_naming_a_case_its_procedure_does_not_implement_is_refused() {
+    let p = tp("TP-1", &["TC-1"]).replace("cases: [TC-1]", "cases: [TC-1, TC-2]");
+    let body = format!(
+        "{}{}{}",
+        reqs(&[sys("SYS-1"), hlr("HLR-1", "SYS-1", "approved")]),
+        cases(&[tc("TC-1", "HLR-1", "normal", "approved"), tc("TC-2", "HLR-1", "robustness", "approved")]),
+        procs(&[p])
+    );
+    assert!(rejected(&body).contains(&("TR-L-07".into(), "TP-1".into())));
+}
+
+#[test]
+fn a_tbd_parent_warns_in_development_and_fails_release() {
+    let body = format!(
+        "{}{}{}",
+        reqs(&[sys("SYS-1"), hlr("HLR-1", "TBD-7", "approved")]),
+        cases(&[tc("TC-1", "HLR-1", "normal", "approved"), tc("TC-2", "HLR-1", "robustness", "approved")]),
+        procs(&[tp("TP-1", &["TC-1", "TC-2"])])
+    );
+    let d = project(&toml("D"), &[("r.yaml", &body)]);
+    let dev = run(&d, Profile::Development);
+    let f = dev.findings.iter().find(|f| f.code == "TR-I-08").expect("TR-I-08");
+    assert_eq!(f.severity, Severity::Warning);
+    assert!(!dev.findings.iter().any(|f| f.code == "TR-L-01"), "a TBD parent is not a dangling link");
+    let rel = run(&d, Profile::Release);
+    assert_eq!(rel.findings.iter().find(|f| f.code == "TR-I-08").unwrap().severity, Severity::Error);
+    assert_eq!(row(&dev, "O-HLR-UP", "HLR-1").reason, "no active parent SYS: TBD-7 (to be decided)");
+}
+
+#[test]
+fn more_than_one_shall_sentence_is_a_warning_only() {
+    let one = sys("SYS-1").replace("The system shall do SYS-1.", "The system shall start. The system shall stop.");
+    let d = project(&toml("C"), &[("r.yaml", &reqs(&[one]))]);
+    let r = run(&d, Profile::Development);
+    let f = r.findings.iter().find(|f| f.code == "TR-I-07").expect("TR-I-07");
+    assert_eq!(f.severity, Severity::Warning);
+    assert_eq!(r.errors, 0);
+}
+
+#[test]
+fn fields_beyond_the_kinds_own_are_kept_as_detail_and_never_an_error() {
+    let rec = sys("SYS-1") + "    safety:\n      related: true\n    verification_criteria: by inspection\n    owner: flight-controls\n";
+    let d = project(&toml("C"), &[("r.yaml", &reqs(&[rec]))]);
+    assert!(run(&d, Profile::Development).findings.is_empty());
+}
+
+#[test]
+fn a_retired_record_needs_only_id_type_and_status() {
+    let d = project(&toml("C"), &[("r.yaml", "requirements:\n  - id: HLR-9\n    type: high-level\n    status: deleted\n")]);
+    let r = run(&d, Profile::Development);
+    assert!(r.findings.is_empty(), "{}", check::render(&r));
+    assert!(r.obligations.iter().all(|o| o.item != "HLR-9"), "a tombstone carries no obligation");
+}
+
+#[test]
+fn malformed_files_and_entries_are_findings_not_silence() {
+    let cases_: &[(&str, &str)] = &[
+        ("not a mapping", "- id: SYS-1\n"),
+        ("container not a list", "requirements: SYS-1\n"),
+        ("entry not a mapping", "requirements:\n  - SYS-1\n"),
+        ("not YAML", "requirements: [\n"),
+        ("a key twice", "requirements:\n  - id: SYS-1\n    type: system\n    type: system\n    status: approved\n    text: t\n"),
+        ("empty file", ""),
+        ("an alias", "requirements:\n  - &a\n    id: SYS-1\n  - *a\n"),
+        ("an anchor with no alias", "requirements:\n  - &a\n    id: SYS-1\n    type: system\n    status: approved\n    text: t\n"),
+    ];
+    for (what, body) in cases_ {
+        let d = project(&toml("C"), &[("r.yaml", body)]);
+        let r = run(&d, Profile::Development);
+        assert!(r.findings.iter().any(|f| f.code == "TR-I-12" && f.severity == Severity::Error), "{what}: {}", check::render(&r));
+        assert_eq!(r.exit, 3, "{what}");
+    }
+    let no_id = "requirements:\n  - type: system\n    status: approved\n    text: t\n";
+    assert_eq!(rejected(no_id), pairs(&[("TR-I-03", "")]));
+}
+
+#[test]
+fn a_value_a_field_does_not_allow_is_refused() {
+    let bad_method = reqs(&[sys("SYS-1"), hlr("HLR-1", "SYS-1", "approved").replace("[test]", "[inspection]")]);
+    assert!(rejected(&bad_method).contains(&("TR-I-13".into(), "HLR-1".into())));
+    let bad_category = format!("{}{}", reqs(&[sys("SYS-1"), hlr("HLR-1", "SYS-1", "approved")]), cases(&[tc("TC-1", "HLR-1", "smoke", "approved")]));
+    assert!(rejected(&bad_category).contains(&("TR-I-13".into(), "TC-1".into())));
+}
+
+#[test]
+fn a_non_test_method_needs_verified_by() {
+    let body = reqs(&[sys("SYS-1"), hlr("HLR-1", "SYS-1", "approved").replace("[test]", "[analysis]")]);
+    assert!(rejected(&body).contains(&("TR-I-03".into(), "HLR-1".into())));
+}
+
+#[test]
+fn the_configured_container_keys_are_the_ones_read() {
+    let d = project("[trace]\nlevel = \"C\"\n[trace.files]\nr = [\"*.yaml\"]\n[trace.containers]\nrequirements = \"reqs\"\n", &[("r.yaml", &format!("reqs:\n{}", sys("SYS-1")))]);
+    let r = run(&d, Profile::Development);
+    assert_eq!(r.records.len(), 1);
+    assert!(r.findings.is_empty());
+    let d = project(&toml("C"), &[("r.yaml", &format!("reqs:\n{}", sys("SYS-1")))]);
+    assert!(codes(&run(&d, Profile::Development)).contains(&("TR-I-10".into(), "".into())));
+}
+
+#[test]
+fn a_finding_names_the_file_and_line() {
+    let d = project(&toml("C"), &[("sub/r.yaml", &reqs(&[sys("SYS-1"), llr("LLR-1", "HLR-404", "approved")]))]);
+    let d2 = d.clone();
+    std::fs::write(d.join("butterfly.toml"), "[trace]\nlevel = \"C\"\n[trace.files]\nr = [\"sub/*.yaml\"]\n").unwrap();
+    let r = run(&d2, Profile::Development);
+    let f = r.findings.iter().find(|f| f.code == "TR-L-01").unwrap();
+    assert_eq!(f.file.as_deref(), Some("sub/r.yaml"));
+    let text = std::fs::read_to_string(Path::new(&d).join("sub/r.yaml")).unwrap();
+    assert_eq!(text.lines().nth(f.line.unwrap() - 1).map(str::trim), Some("parents: [HLR-404]"));
+}

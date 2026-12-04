@@ -1,0 +1,21 @@
+[package]
+name = "butterfly-trace"
+description = "DO-178C trace data as an opt-in add-on: requirement, test case and procedure records from YAML, their links, and the obligations a profile and software level require"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+butterfly-model = { path = "../model" }
+# For `reqtext::prescan` only: the one alias/anchor/depth guard every YAML
+# reader in the workspace goes through, so this crate cannot drift from it.
+butterfly-ingest = { path = "../ingest" }
+serde.workspace = true
+serde_json.workspace = true
+yaml-rust2.workspace = true
+regex = "1"
+toml = "0.8"
+
+[dev-dependencies]
+butterfly-testsupport = { path = "../testsupport" }

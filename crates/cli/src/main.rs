@@ -348,6 +348,35 @@ enum Cmd {
         #[arg(long)]
         write: bool,
     },
+    /// DO-178C trace data from the project's own YAML records: system,
+    /// high-level and low-level requirements, test cases and procedures.
+    /// Opt-in: only a `[trace]` section in butterfly.toml turns it on, and
+    /// it changes nothing any other command reads.
+    Trace {
+        #[command(subcommand)]
+        cmd: TraceCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum TraceCmd {
+    /// Check every record and link, and give each obligation an outcome
+    /// under a profile and the configured software level. Exit status 3 when
+    /// a record, link or profile error is found or a required obligation
+    /// fails. Evidence- and result-based obligations are reported as not
+    /// checked.
+    Check {
+        /// The butterfly.toml holding the `[trace]` section; its globs are
+        /// resolved against its own directory.
+        #[arg(long, default_value = "butterfly.toml")]
+        config: PathBuf,
+        /// development or release. Default: `[trace] default_profile`, else development.
+        #[arg(long)]
+        profile: Option<String>,
+        /// The whole report as JSON on stdout instead of the summary.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Resolutions for an evidence file: explicit path, else next to the
@@ -1405,6 +1434,28 @@ fn main() -> Result<()> {
             }
             if wrong > 0 {
                 std::process::exit(3);
+            }
+            Ok(())
+        }
+        Cmd::Trace { cmd: TraceCmd::Check { config, profile, json } } => {
+            let cfg = butterfly_trace::config::load(&config)
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .ok_or_else(|| anyhow::anyhow!("{}: no [trace] section. Trace is opt-in: add [trace] with a level and [trace.files] to use it", config.display()))?;
+            let profile = match profile.as_deref() {
+                None => cfg.profile,
+                Some(p) => {
+                    butterfly_trace::model::Profile::parse(p).ok_or_else(|| anyhow::anyhow!("--profile {p:?} is not a profile; the profiles are development and release"))?
+                }
+            };
+            let rep = butterfly_trace::check::run(&cfg, profile, &butterfly_trace::obligations::NoEvidence);
+            {
+                use std::io::Write as _;
+                let out = if json { serde_json::to_string_pretty(&rep)? + "\n" } else { butterfly_trace::check::render(&rep) };
+                // `| head` closes the pipe early; that is not an error worth a panic
+                let _ = std::io::stdout().lock().write_all(out.as_bytes());
+            }
+            if rep.exit != 0 {
+                std::process::exit(rep.exit);
             }
             Ok(())
         }

@@ -1,0 +1,83 @@
+# System, high-level and low-level requirements for the limits component.
+#
+# The four LLRs are those of examples/c-per-test/llr.yaml, completed: each
+# names its verification method, and the derived one carries a rationale.
+#
+# HLR-LIM-002 is planned, like its only LLR (LLR-LIM-004): a requirement not
+# yet built, decomposed into one not yet built. Only an active child
+# discharges its parent's O-HLR-DOWN (§6.2), so an active HLR-LIM-002 with a
+# planned child would be a gap, and this set would not be complete.
+
+requirements:
+
+  - id: SYS-LIM-001
+    type: system
+    status: approved
+    text: >-
+      The flight computer shall keep commanded altitude and climb rate within
+      the certified envelope.
+
+  - id: HLR-LIM-001
+    type: high-level
+    status: approved
+    parents: [SYS-LIM-001]
+    verification_method: [test]
+    text: >-
+      The limits component shall bound commanded altitude and climb rate to
+      the configured envelope.
+
+  - id: HLR-LIM-002
+    type: high-level
+    status: planned
+    parents: [SYS-LIM-001]
+    verification_method: [test]
+    text: >-
+      The limits component shall make the envelope in force available to
+      its callers.
+
+  - id: LLR-LIM-001
+    type: low-level
+    status: implemented
+    parents: [HLR-LIM-001]
+    verification_method: [test]
+    text: >-
+      An altitude presented for limiting shall be returned unchanged when it
+      lies within the envelope, and shall be returned as the nearer bound
+      when it lies outside it.
+    traceability:
+      code:
+        - src/limits.c::clamp_alt
+
+  - id: LLR-LIM-002
+    type: low-level
+    status: implemented
+    parents: [HLR-LIM-001]
+    verification_method: [test]
+    text: >-
+      A climb rate shall be accepted only when its magnitude lies within the
+      configured bound, in either direction of travel.
+    traceability:
+      code:
+        - src/limits.c::rate_ok
+
+  - id: LLR-LIM-003
+    type: derived
+    status: implemented
+    verification_method: [test]
+    text: >-
+      Every fault code the component can report shall map to a stable name,
+      including codes outside the defined set.
+    rationale: >-
+      No higher-level requirement asked for a name table; it comes out of a
+      design decision, so it goes to the safety assessment (DO-178C 5.1.2.h).
+    traceability:
+      code:
+        - src/limits.c::fault_name
+
+  - id: LLR-LIM-004
+    type: low-level
+    status: planned
+    parents: [HLR-LIM-002]
+    verification_method: [test]
+    text: >-
+      The component shall report the envelope currently in force when asked.
