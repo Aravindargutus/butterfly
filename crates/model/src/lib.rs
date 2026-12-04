@@ -17,13 +17,18 @@ use std::collections::BTreeMap;
 pub mod claimcheck;
 pub mod limits;
 pub mod monarch;
+pub mod object_mcdc;
 pub mod reqmatrix;
 pub mod reqtext;
 pub mod resolutions;
 pub mod revision;
 pub mod tags;
 
-pub const SCHEMA: &str = "butterfly-evidence/1";
+/// The schema this build writes. `/2` adds `objectMcdc`
+/// (BF-OMCDC-070); a `/1` file is read as before and has none.
+pub const SCHEMA: &str = "butterfly-evidence/2";
+/// The earlier schema, still read.
+pub const SCHEMA_V1: &str = "butterfly-evidence/1";
 
 fn one() -> u32 {
     1
@@ -74,6 +79,16 @@ pub struct Evidence {
     /// older evidence still loads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_results: Option<monarch::TestResults>,
+    /// Object-code MC/DC from a Monarch campaign traced under QEMU
+    /// (BF-OMCDC-070): its own decisions, apart from the functions' LLVM ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_mcdc: Option<object_mcdc::ObjectMcdc>,
+    /// The project's `[mcdc]` deciding policy, saved whenever the project
+    /// wrote one (BF-OMCDC-076), so `check` decides from the evidence alone:
+    /// an object-trace policy with no object evidence fails, and a saved
+    /// threshold applies to the selected source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcdc_policy: Option<object_mcdc::Policy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1314,6 +1329,12 @@ pub struct Condition {
     pub true_count: u64,
     pub false_count: u64,
     pub independence_covered: bool,
+    /// Where the condition's branch region ends (line, column one past its
+    /// last byte, as llvm-cov gives it), when the export gave its region:
+    /// what identifies the condition's whole span against an object-trace
+    /// declaration (BF-OMCDC-070). Older evidence has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<(u32, u32)>,
     /// 1-based indices into `Decision::vectors` forming an independence pair,
     /// when one could be identified from the executed vectors.
     pub pair: Option<(usize, usize)>,
@@ -2253,8 +2274,20 @@ impl Evidence {
                 }
             }};
         }
-        if self.schema != SCHEMA {
-            return Err(format!("unsupported schema {:?} (expected {SCHEMA})", self.schema));
+        if self.schema != SCHEMA && self.schema != SCHEMA_V1 {
+            return Err(format!("unsupported schema {:?} (expected {SCHEMA} or {SCHEMA_V1})", self.schema));
+        }
+        if self.schema == SCHEMA_V1 && (self.object_mcdc.is_some() || self.mcdc_policy.is_some()) {
+            return Err(format!("objectMcdc and mcdcPolicy are not part of {SCHEMA_V1}"));
+        }
+        if let Some(p) = &self.mcdc_policy {
+            object_mcdc::check_policy(p)?;
+        }
+        if let Some(o) = &self.object_mcdc {
+            if self.mcdc_policy.as_ref() != Some(&o.policy) {
+                return Err("objectMcdc.policy is not the evidence's mcdcPolicy".into());
+            }
+            o.check()?;
         }
         // Counter consistency: covered can never exceed total. The viewer and
         // the worklist subtract these pairs, so a document where they are
@@ -3036,6 +3069,8 @@ mod tests {
             baseline: None,
             changes: None,
             test_results: None,
+            object_mcdc: None,
+            mcdc_policy: None,
         }
     }
 
@@ -3490,7 +3525,7 @@ mod tests {
             col_end: 5,
             true_count: 1,
             false_count: 0,
-            conditions: vec![Condition { index: 0, line: 1, col: 1, true_count: 1, false_count: 0, independence_covered: false, pair: None }],
+            conditions: vec![Condition { end: None, index: 0, line: 1, col: 1, true_count: 1, false_count: 0, independence_covered: false, pair: None }],
             vectors: vec![],
             mcdc_covered: true,
             decision_ordinal: None,
@@ -3511,7 +3546,7 @@ mod tests {
             col_end: 5,
             true_count: 1,
             false_count: 1,
-            conditions: vec![Condition { index: 0, line: 1, col: 1, true_count: 1, false_count: 1, independence_covered: true, pair: Some((1, 2)) }],
+            conditions: vec![Condition { end: None, index: 0, line: 1, col: 1, true_count: 1, false_count: 1, independence_covered: true, pair: Some((1, 2)) }],
             vectors: vec![
                 TestVector { values: vec![Some(false)], result: false, executed: true, tests: vec![0] },
                 TestVector { values: vec![Some(true)], result: true, executed: true, tests: vec![0] },

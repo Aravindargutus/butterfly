@@ -277,8 +277,8 @@ fn gate_regressions_fails_closed_on_unplaced_mcdc_and_tracks_static_twins() {
         true_count: 1,
         false_count: 1,
         conditions: vec![
-            Condition { index: 0, line: 2, col: 5, true_count: 1, false_count: 1, independence_covered: true, pair: None },
-            Condition { index: 1, line: 2, col: 10, true_count: 1, false_count: 1, independence_covered: ok, pair: None },
+            Condition { end: None, index: 0, line: 2, col: 5, true_count: 1, false_count: 1, independence_covered: true, pair: None },
+            Condition { end: None, index: 1, line: 2, col: 10, true_count: 1, false_count: 1, independence_covered: ok, pair: None },
         ],
         vectors: vec![],
         mcdc_covered: ok,

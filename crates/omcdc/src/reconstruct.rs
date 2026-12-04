@@ -432,6 +432,70 @@ pub enum Incomplete {
 }
 
 /// What reconstruction found.
+/// One check of BF-OMCDC-052 for one copy in one start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckState {
+    /// It ran this many times and never failed.
+    Passed(u64),
+    /// It failed: the first reason. The copy gives no credit in this start.
+    Failed(String),
+    /// It does not apply to this copy: why.
+    Inapplicable(String),
+    /// It applies, but this start gave it nothing to check: why.
+    Unavailable(String),
+}
+
+impl CheckState {
+    fn pass(&mut self) {
+        *self = match std::mem::replace(self, CheckState::Passed(0)) {
+            CheckState::Passed(n) => CheckState::Passed(n + 1),
+            CheckState::Unavailable(_) => CheckState::Passed(1),
+            other => other,
+        };
+    }
+    fn fail(&mut self, why: String) {
+        if !matches!(self, CheckState::Failed(_)) {
+            *self = CheckState::Failed(why);
+        }
+    }
+}
+
+/// The five checks of BF-OMCDC-052 for one copy in one start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checks {
+    /// 1. The tree's leaf for the observed values is the observed outcome.
+    pub outcome: CheckState,
+    /// 2. A condition recomputed from its compare's recorded register is the
+    ///    observed one (immediate compares; run with the entry check).
+    pub operands: CheckState,
+    /// 3. Observed exactly at the on-path points, and consistently.
+    pub path: CheckState,
+    /// 4. Conditional-compare chains: refused at mapping in this version.
+    pub template: CheckState,
+    /// 5. Each condition point is reached through its lead.
+    pub entry: CheckState,
+}
+
+impl Checks {
+    /// Before the start runs: what applies to `copy` under `plan`.
+    fn of(plan: &Plan, copy: &str) -> Checks {
+        let none = || CheckState::Unavailable("not evaluated in this start".into());
+        let points: Vec<u64> = plan.roles.iter().filter(|(_, roles)| roles.iter().any(|r| matches!(r, Role::Condition { copy: c, .. } if c == copy))).map(|(a, _)| *a).collect();
+        let leads: Vec<&Lead> = points.iter().filter_map(|a| plan.leads.get(a)).collect();
+        Checks {
+            outcome: none(),
+            operands: if leads.iter().any(|l| l.compare.is_some()) {
+                none()
+            } else {
+                CheckState::Unavailable("no condition point's operand is a register compared with an immediate".into())
+            },
+            path: none(),
+            template: CheckState::Inapplicable("conditional-compare chains are refused at mapping".into()),
+            entry: if leads.is_empty() { CheckState::Inapplicable("no condition point of this copy has a lead".into()) } else { none() },
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Reconstruction {
     /// Complete evaluations, with their test's credit facts.
@@ -443,6 +507,9 @@ pub struct Reconstruction {
     pub contradicted: BTreeMap<String, String>,
     /// Point records outside every test window.
     pub outside_tests: u64,
+    /// The five checks of BF-OMCDC-052 for every copy of the plan, as this
+    /// start ran them (object-mcdc-cli-and-viewer.md §9.2).
+    pub checks: BTreeMap<String, Checks>,
     /// The run and plan this came from, set only by [`reconstruct`] (review
     /// of 3910721): a verdict checks it, so evaluations cannot be pooled
     /// across runs or credited against another image's plan.
@@ -463,8 +530,11 @@ struct RunSeal {
 impl Reconstruction {
     fn content_digest(&self, run_id: &str, plan_digest: &str, loaded: &[Segment]) -> String {
         sha256_hex(
-            format!("{run_id}\n{plan_digest}\n{loaded:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{}", self.evaluations, self.incomplete, self.orphans, self.contradicted, self.outside_tests)
-                .as_bytes(),
+            format!(
+                "{run_id}\n{plan_digest}\n{loaded:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{}\n{:?}",
+                self.evaluations, self.incomplete, self.orphans, self.contradicted, self.outside_tests, self.checks
+            )
+            .as_bytes(),
         )
     }
 
@@ -597,6 +667,10 @@ fn reconstruct_core(plan: &Plan, boundary_addr: u64, records: &[Record], results
         }
     }
     let mut out = Reconstruction::default();
+    // Every copy of the plan has its checks, run or not.
+    for copy in plan.decisions.keys() {
+        out.checks.insert(copy.clone(), Checks::of(plan, copy));
+    }
     let mut window: Option<u32> = None;
     let mut windows_seen: BTreeSet<u32> = BTreeSet::new();
     let mut last_ordinal: Option<u32> = None;
@@ -721,16 +795,33 @@ fn reconstruct_core(plan: &Plan, boundary_addr: u64, records: &[Record], results
         let mut closed_any = false;
         // The entry check: a condition point counts only when its lead ran
         // just before it, and (flags) left the flags it reads.
-        let entered = match plan.leads.get(&r.addr) {
+        let lead = plan.leads.get(&r.addr);
+        let entered = match lead {
             Some(lead) => entry_check(lead, records, idx as usize, flags)?,
             None => Ok(()),
         };
         for role in ordered {
             match role {
                 Role::Condition { copy, cond, value, reg, .. } => {
-                    if let Err(why) = &entered {
-                        out.contradicted.entry(copy.clone()).or_insert(format!("entry check: {why}"));
-                        continue;
+                    let checks = out.checks.entry(copy.clone()).or_insert_with(|| Checks::of(plan, copy));
+                    match &entered {
+                        Err((operands, why)) => {
+                            if *operands {
+                                checks.entry.pass();
+                                checks.operands.fail(why.clone());
+                            } else {
+                                checks.entry.fail(why.clone());
+                            }
+                            out.contradicted.entry(copy.clone()).or_insert(format!("entry check: {why}"));
+                            continue;
+                        }
+                        Ok(()) if lead.is_some() => {
+                            checks.entry.pass();
+                            if lead.is_some_and(|l| l.compare.is_some()) {
+                                checks.operands.pass();
+                            }
+                        }
+                        Ok(()) => {}
                     }
                     let v = read(value, *reg)?;
                     let k = key(copy, r.sp);
@@ -742,7 +833,9 @@ fn reconstruct_core(plan: &Plan, boundary_addr: u64, records: &[Record], results
                     o.points.insert(r.addr);
                     match o.obs.insert(*cond, v) {
                         Some(prev) if prev != v => {
-                            out.contradicted.entry(copy.clone()).or_insert(format!("two points of condition {cond} disagree in one evaluation (records {}..{idx})", o.first));
+                            let why = format!("two points of condition {cond} disagree in one evaluation (records {}..{idx})", o.first);
+                            out.checks.entry(copy.clone()).or_insert_with(|| Checks::of(plan, copy)).path.fail(why.clone());
+                            out.contradicted.entry(copy.clone()).or_insert(why);
                             open.remove(&k);
                         }
                         _ => {}
@@ -759,24 +852,28 @@ fn reconstruct_core(plan: &Plan, boundary_addr: u64, records: &[Record], results
                     let w = match d.walk(|i| o.obs.get(&i).map(|&v| (v, false))) {
                         Ok(w) => w,
                         Err(WalkError::Missing(i)) => {
-                            out.contradicted
-                                .entry(copy.clone())
-                                .or_insert(format!("path check: condition {i} is on the evaluated path but was not observed before the outcome (records {}..{idx})", o.first));
+                            let why = format!("path check: condition {i} is on the evaluated path but was not observed before the outcome (records {}..{idx})", o.first);
+                            out.checks.entry(copy.clone()).or_insert_with(|| Checks::of(plan, copy)).path.fail(why.clone());
+                            out.contradicted.entry(copy.clone()).or_insert(why);
                             continue;
                         }
                         Err(e) => return Err(Refusal(format!("copy {copy}: {e}"))),
                     };
                     let off_path = o.obs.keys().find(|&&i| w.values[i] == Val::NotEvaluated && control_dependent(plan, copy, i));
+                    let checks = out.checks.entry(copy.clone()).or_insert_with(|| Checks::of(plan, copy));
                     if let Some(i) = off_path {
-                        out.contradicted
-                            .entry(copy.clone())
-                            .or_insert(format!("path check: condition {i} observed at a control-dependent point off the evaluated path (records {}..{idx})", o.first));
+                        let why = format!("path check: condition {i} observed at a control-dependent point off the evaluated path (records {}..{idx})", o.first);
+                        checks.path.fail(why.clone());
+                        out.contradicted.entry(copy.clone()).or_insert(why);
                     } else if w.outcome != observed {
-                        out.contradicted.entry(copy.clone()).or_insert(format!(
-                            "outcome check: the tree gives {} for the observed values, the outcome point observed {observed} (records {}..{idx})",
-                            w.outcome, o.first
-                        ));
+                        checks.path.pass();
+                        let why =
+                            format!("outcome check: the tree gives {} for the observed values, the outcome point observed {observed} (records {}..{idx})", w.outcome, o.first);
+                        checks.outcome.fail(why.clone());
+                        out.contradicted.entry(copy.clone()).or_insert(why);
                     } else {
+                        checks.path.pass();
+                        checks.outcome.pass();
                         let rec = by_ordinal[&test];
                         out.evaluations.push(Evaluation {
                             id: EvalId { run: results.run_id.clone(), ordinal: test, test: rec.test.clone(), copy: copy.clone(), records: (o.first, idx) },
@@ -826,16 +923,19 @@ fn reconstruct_core(plan: &Plan, boundary_addr: u64, records: &[Record], results
 /// the point's flags are the ones it gives for the register it recorded.
 /// `Err` says what the trace shows instead: the mapping's claim that the
 /// lead always runs first does not hold for this record.
-fn entry_check(lead: &Lead, records: &[Record], idx: usize, flags: Nzcv) -> Result<Result<(), String>, Refusal> {
+/// The entry check, and with it the operand check of an immediate compare.
+/// `Err((true, why))`: the operand check failed; `Err((false, why))`: the
+/// entry check did.
+fn entry_check(lead: &Lead, records: &[Record], idx: usize, flags: Nzcv) -> Result<Result<(), (bool, String)>, Refusal> {
     let r = &records[idx];
     let n = lead.addrs.len();
     let run = idx.checked_sub(n).map(|from| &records[from..idx]);
     let same = |p: &Record, a: u64| p.kind == Kind::Point && p.addr == a && p.irq == r.irq && p.el() == r.el() && p.spsel() == r.spsel();
     if !run.is_some_and(|run| run.iter().zip(&lead.addrs).all(|(p, &a)| same(p, a))) {
         let first = lead.addrs.first().copied().unwrap_or(r.addr);
-        return Ok(Err(format!(
-            "record {idx} reaches the point at {:#x} without running the {n} instruction(s) from {first:#x} that lead to it: control entered past them",
-            r.addr
+        return Ok(Err((
+            false,
+            format!("record {idx} reaches the point at {:#x} without running the {n} instruction(s) from {first:#x} that lead to it: control entered past them", r.addr),
         )));
     }
     if let Some(c) = lead.compare {
@@ -845,7 +945,7 @@ fn entry_check(lead: &Lead, records: &[Record], idx: usize, flags: Nzcv) -> Resu
         }
         let want = c.flags(p.regs[0]);
         if want != flags {
-            return Ok(Err(format!("record {idx}: the flags at {:#x} are {flags:?}, the compare at {:#x} of {:#x} gives {want:?}", r.addr, p.addr, p.regs[0])));
+            return Ok(Err((true, format!("record {idx}: the flags at {:#x} are {flags:?}, the compare at {:#x} of {:#x} gives {want:?}", r.addr, p.addr, p.regs[0]))));
         }
     }
     Ok(Ok(()))

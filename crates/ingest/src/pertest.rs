@@ -354,7 +354,7 @@ mod tests {
     /// already-built vectors -- the union a real merge would have produced
     /// from three tests.
     fn merged_decisions() -> Vec<Decision> {
-        let cond = |i| Condition { index: i, line: 2, col: 7, true_count: 1, false_count: 1, independence_covered: true, pair: None };
+        let cond = |i| Condition { end: None, index: i, line: 2, col: 7, true_count: 1, false_count: 1, independence_covered: true, pair: None };
         vec![Decision {
             line: 2,
             col: 7,

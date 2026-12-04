@@ -94,6 +94,8 @@ fn minimal() -> Evidence {
         baseline: None,
         changes: None,
         test_results: None,
+        object_mcdc: None,
+        mcdc_policy: None,
     }
 }
 
@@ -317,7 +319,7 @@ fn a_stale_justification_is_labelled_and_closes_nothing() {
         col_end: 9,
         true_count: 1,
         false_count: 0,
-        conditions: vec![Condition { index: 1, line: 1, col: 5, true_count: 1, false_count: 0, independence_covered: false, pair: None }],
+        conditions: vec![Condition { end: None, index: 1, line: 1, col: 5, true_count: 1, false_count: 0, independence_covered: false, pair: None }],
         vectors: vec![],
         mcdc_covered: false,
         decision_ordinal: None,
@@ -443,7 +445,7 @@ fn ordinal_cond_key_renders_and_stale_requirement_warning_shows_banner() {
         col_end: 9,
         true_count: 1,
         false_count: 0,
-        conditions: vec![Condition { index: 0, line: 1, col: 5, true_count: 1, false_count: 0, independence_covered: false, pair: None }],
+        conditions: vec![Condition { end: None, index: 0, line: 1, col: 5, true_count: 1, false_count: 0, independence_covered: false, pair: None }],
         vectors: vec![],
         mcdc_covered: false,
         decision_ordinal: Some(0),

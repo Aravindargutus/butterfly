@@ -34,7 +34,7 @@ fn ev_with_one_covered_decision() -> Evidence {
         col_end: 14,
         true_count: 1,
         false_count: 1,
-        conditions: vec![Condition { index: 0, line: 2, col: 10, true_count: 1, false_count: 1, independence_covered: true, pair: Some((1, 2)) }],
+        conditions: vec![Condition { end: None, index: 0, line: 2, col: 10, true_count: 1, false_count: 1, independence_covered: true, pair: Some((1, 2)) }],
         vectors: vec![],
         mcdc_covered: true,
         decision_ordinal: None,

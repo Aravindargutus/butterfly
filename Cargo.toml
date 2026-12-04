@@ -34,7 +34,7 @@ axum = "0.7"
 # names them rather than relying on that, and adds no crate.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "sync", "time"] }
 libc = "0.2"
-# Test-only: unpredictable, 0700 scratch directories, instead of
+# Private scratch directories for tests and the compiler recorder, instead of
 # `temp_dir()/butterfly-<tag>-<pid>`, which a local user could pre-plant as a
 # symlink on a shared machine (#344).
 tempfile = "3"

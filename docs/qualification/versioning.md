@@ -42,7 +42,7 @@ strings in `crates/model`, one per file format the tool writes:
 
 | Constant | Value today | Where |
 | --- | --- | --- |
-| `SCHEMA` (evidence) | `butterfly-evidence/1` | `crates/model/src/lib.rs:24` |
+| `SCHEMA` (evidence) | `butterfly-evidence/2` (`/1` still read) | `crates/model/src/lib.rs` |
 | `CHANGES_SCHEMA` | `butterfly-changes/1` | `crates/model/src/lib.rs:69` |
 | `BASELINE_SCHEMA` | `butterfly-baseline/2` | `crates/model/src/lib.rs:371` |
 | `RESOLUTIONS_SCHEMA` | `butterfly-resolutions/1` | `crates/model/src/lib.rs:1331` |

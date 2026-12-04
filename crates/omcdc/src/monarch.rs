@@ -25,7 +25,7 @@
 //! (design H79).
 
 use crate::reconstruct::Plan;
-use crate::trace::{read_within, sha256_hex, Bound, ResultRecord, Results, RunBinding};
+use crate::trace::{read_within, sha256_hex, Bound, Qualified, ResultRecord, Results, RunBinding, Trace};
 use serde::{Deserialize, Serialize};
 
 /// The name Monarch gives its manifest in the evidence directory.
@@ -101,6 +101,59 @@ impl Evidence {
 /// `trace_name` and `plan_name` are the names of the trace and of the plan
 /// file in the evidence directory.
 pub fn bind_monarch(manifest: &[u8], results: &[u8], ordinal: u32, trace_name: &str, trace: &[u8], plan_name: &str, plan: &Plan) -> Result<Bound, RunBinding> {
+    let (evidence, records) = run_map(manifest, results)?;
+    let no = |why: String| Err(RunBinding(why));
+    let record = records.into_iter().find(|r| r.get("ordinal").and_then(|o| o.as_u64()) == Some(u64::from(ordinal)));
+    let record = record.ok_or_else(|| RunBinding(format!("the results hold no test with ordinal {ordinal}")))?;
+    let text = |key: &str| record.get(key).and_then(|v| v.as_str()).map(str::to_owned).ok_or_else(|| RunBinding(format!("the results' test record has no {key}")));
+    let (test, status) = (text("id")?, text("status")?);
+    let requirements = match record.get("requirements").and_then(|r| r.as_array()) {
+        Some(items) => items.iter().filter_map(|r| r.as_str().map(str::to_owned)).collect(),
+        None => return no("the results' test record has no requirements".into()),
+    };
+    // The same test at that ordinal in the manifest.
+    let listed: Vec<&EvidenceTest> = evidence.tests.iter().filter(|t| t.ordinal == u64::from(ordinal)).collect();
+    if listed.len() != 1 || listed[0].id != test {
+        return no(format!("the evidence manifest and the results disagree on the test at ordinal {ordinal}"));
+    }
+    let trace = sealed_trace(&evidence, ordinal, trace_name, trace, plan_name, plan)?;
+    let results = Results { run_id: evidence.start(ordinal), records: vec![ResultRecord { ordinal, test, status, requirements }] };
+    Ok(Bound::from_parts(trace, results))
+}
+
+/// The listing start of a Monarch run: ordinal 0, where the target lists
+/// its tests and runs none. It is checked as every start is (the whole run's
+/// map, the seal, the trace and plan files, the run id, the plan) and its
+/// configuration must be a qualified one, but it has no test record and is
+/// never reconstructed: it gives no evaluations
+/// (object-mcdc-cli-and-viewer.md §6.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listing {
+    /// `<invocation>-0`.
+    pub run_id: String,
+    /// The qualified configuration it ran in.
+    pub configuration: String,
+}
+
+/// Bind the listing start's trace ([`Listing`]).
+pub fn bind_listing(manifest: &[u8], results: &[u8], trace_name: &str, trace: &[u8], plan_name: &str, plan: &Plan, qualified: &[Qualified]) -> Result<Listing, RunBinding> {
+    let trace = bind_listing_trace(manifest, results, trace_name, trace, plan_name, plan)?;
+    let configuration = trace.header.qualified_as(qualified).map_err(RunBinding)?.name.clone();
+    Ok(Listing { run_id: trace.header.run_id.clone(), configuration })
+}
+
+/// The listing start's trace, with every check of [`bind_listing`] but the
+/// configuration's: for a campaign whose configuration is not (yet)
+/// approved, which earns no credit but is still checked whole.
+pub fn bind_listing_trace(manifest: &[u8], results: &[u8], trace_name: &str, trace: &[u8], plan_name: &str, plan: &Plan) -> Result<Trace, RunBinding> {
+    let (evidence, _) = run_map(manifest, results)?;
+    sealed_trace(&evidence, 0, trace_name, trace, plan_name, plan)
+}
+
+/// The checks of the whole run, before any start is chosen: the manifest's
+/// seal, the results it seals, the full test map (review of 209f424) and the
+/// results' header. Returns the manifest and the results' test records.
+fn run_map(manifest: &[u8], results: &[u8]) -> Result<(Evidence, Vec<serde_json::Value>), RunBinding> {
     let evidence = Evidence::read(manifest)?;
     let no = |why: String| Err(RunBinding(why));
     // The results are the ones Monarch wrote in this run.
@@ -132,7 +185,6 @@ pub fn bind_monarch(manifest: &[u8], results: &[u8], ordinal: u32, trace_name: &
     if in_results != in_manifest {
         return no(format!("the evidence manifest's test map {in_manifest:?} is not the results' {in_results:?}"));
     }
-    let record = records.into_iter().find(|r| r.get("ordinal").and_then(|o| o.as_u64()) == Some(u64::from(ordinal)));
     let header = header.ok_or_else(|| RunBinding("the results have no header".into()))?;
     if header.get("schema").and_then(|s| s.as_str()) != Some("monarch-result/1") {
         return no("the results are not of schema monarch-result/1".into());
@@ -140,19 +192,14 @@ pub fn bind_monarch(manifest: &[u8], results: &[u8], ordinal: u32, trace_name: &
     if header.get("invocation").and_then(|s| s.as_str()) != Some(evidence.invocation.as_str()) {
         return no("the results are of another run of Monarch than the evidence manifest".into());
     }
-    let record = record.ok_or_else(|| RunBinding(format!("the results hold no test with ordinal {ordinal}")))?;
-    let text = |key: &str| record.get(key).and_then(|v| v.as_str()).map(str::to_owned).ok_or_else(|| RunBinding(format!("the results' test record has no {key}")));
-    let (test, status) = (text("id")?, text("status")?);
-    let requirements = match record.get("requirements").and_then(|r| r.as_array()) {
-        Some(items) => items.iter().filter_map(|r| r.as_str().map(str::to_owned)).collect(),
-        None => return no("the results' test record has no requirements".into()),
-    };
-    // The same test at that ordinal in the manifest.
-    let listed: Vec<&EvidenceTest> = evidence.tests.iter().filter(|t| t.ordinal == u64::from(ordinal)).collect();
-    if listed.len() != 1 || listed[0].id != test {
-        return no(format!("the evidence manifest and the results disagree on the test at ordinal {ordinal}"));
-    }
-    // The trace and the plan are files of that run's evidence.
+    Ok((evidence, records))
+}
+
+/// One start's trace: the trace and the plan are files the manifest seals,
+/// the trace is of this run's start `ordinal`, and it was recorded with
+/// `plan`.
+fn sealed_trace(evidence: &Evidence, ordinal: u32, trace_name: &str, trace: &[u8], plan_name: &str, plan: &Plan) -> Result<Trace, RunBinding> {
+    let no = |why: String| Err(RunBinding(why));
     if evidence.file(trace_name)?.sha256 != sha256_hex(trace) {
         return no(format!("the trace is not the {trace_name} the Monarch evidence manifest seals"));
     }
@@ -168,6 +215,5 @@ pub fn bind_monarch(manifest: &[u8], results: &[u8], ordinal: u32, trace_name: &
     if trace.header.plan_digest != plan.digest() {
         return no("the trace was recorded with another plan".into());
     }
-    let results = Results { run_id: start, records: vec![ResultRecord { ordinal, test, status, requirements }] };
-    Ok(Bound::from_parts(trace, results))
+    Ok(trace)
 }

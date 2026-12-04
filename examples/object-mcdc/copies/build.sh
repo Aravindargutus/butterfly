@@ -147,9 +147,12 @@ image S-progress cold src/cold.rs --cfg hot --cfg progress -Clink-arg=build/sign
 sed -e 's/^SECTIONS/PHDRS { code PT_NULL; data PT_LOAD; }\nSECTIONS/' -e 's/KEEP(\*(\.text\._start)) \*(\.text \.text\.\*) }/& :code/' \
     -e 's/\*(\.rodata \.rodata\.\*) }/& :data/' harness.ld > build/harness-split.ld
 harness H-split build/harness-split.ld
+# Two decisions needing different captures at one address (review of 8c0fbef).
+obj conflict src/conflict.rs
+image K cold src/cold.rs --cfg hot -Clink-arg=build/conflict.o -Clink-arg=--undefined=conflict
 # Identical .text within each campaign. Only the cold CU's file table changes.
 obj file-hot src/line_files.rs --cfg hot --cfg header
-for table in header dynamic late bad_row bad_decl bad_dir bad_form decl_only vendor vendor_zero vendor_decl relative rooted; do
+for table in header dynamic late bad_row bad_decl bad_dir bad_form decl_only vendor vendor_zero vendor_decl relative rooted decl_relied decl_inert; do
   obj file-cold src/line_files.rs --cfg "$table"
   image "files-$table" harness src/harness.rs -Clink-arg=build/file-hot.o -Clink-arg=build/file-cold.o -Clink-arg=--undefined=sign_cold
   case "$table" in header|dynamic)

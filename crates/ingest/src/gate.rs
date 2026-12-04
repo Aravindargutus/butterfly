@@ -106,7 +106,7 @@ fn unresolved_gaps(ev: &Evidence, res: &Resolutions) -> Vec<(String, usize)> {
 ///
 /// The key format is the one the viewer writes:
 /// `cond:<fn_id>:<site>:<index>`.
-fn mcdc_counts(ev: &Evidence, res: &Resolutions) -> (usize, usize) {
+pub fn mcdc_counts(ev: &Evidence, res: &Resolutions) -> (usize, usize) {
     let done = keys(res);
     let mut total = 0usize;
     let mut ok = 0usize;
@@ -160,7 +160,41 @@ pub fn evaluate(ev: &Evidence, res: &Resolutions, th: &Thresholds) -> Vec<Breach
             ));
         }
     }
-    if let Some(min) = th.min_mcdc {
+    // Under an object-trace policy the stored deciding fraction decides
+    // (object-mcdc-cli-and-viewer.md §5); LLVM's MC/DC is informational.
+    // The saved policy selects the source; with none, LLVM, as before.
+    let object_policy = ev.mcdc_policy.as_ref().is_some_and(|p| p.source == "object-trace");
+    if let (Some(min), true, None) = (th.min_mcdc, object_policy, &ev.object_mcdc) {
+        out.push(breach(
+            "no-object-evidence",
+            format!("an MC/DC floor of {min}% was required under the saved object-trace policy, but this evidence holds no object-trace MC/DC (ingest with --object-mcdc); it never falls back to LLVM"),
+        ));
+    }
+    let object = ev.object_mcdc.as_ref().filter(|_| object_policy);
+    if let (Some(min), Some(o)) = (th.min_mcdc, object) {
+        let d = &o.deciding;
+        let scope = format!("{} declared decision(s), not reconciled against the build", o.decisions.len());
+        if let Some(why) = &d.unknown {
+            out.push(breach("mcdc-unknown", format!("an MC/DC floor of {min}% was required, but no object-trace fraction can be attested: {why}")));
+        } else if !meets(d.numerator, d.denominator, min) {
+            let conditional = if d.conditionally_witnessed > 0 {
+                format!("; {} more conditionally witnessed, resting on an exclusion, not counted", d.conditionally_witnessed)
+            } else {
+                String::new()
+            };
+            out.push(breach(
+                "mcdc",
+                format!(
+                    "object-trace MC/DC ({}) is {:.1}% ({}/{} conditions of {scope}) against a floor of {min}%{conditional}",
+                    o.policy.form,
+                    pct(d.numerator, d.denominator),
+                    d.numerator,
+                    d.denominator
+                ),
+            ));
+        }
+    }
+    if let (Some(min), false) = (th.min_mcdc, object_policy) {
         let (ok, total) = mcdc_counts(ev, res);
         // MC/DC decisions that could not be placed are absent from `decisions`
         // and so from `mcdc_counts`' denominator. They are unproven
@@ -296,9 +330,110 @@ fn test_result_breaches(ev: &Evidence, th: &Thresholds) -> Vec<Breach> {
     out
 }
 
+/// Whether the evidence's saved policy selects object-trace MC/DC: then it
+/// alone decides, and LLVM MC/DC is informational.
+fn object_selected(ev: &Evidence) -> bool {
+    ev.mcdc_policy.as_ref().is_some_and(|p| p.source == "object-trace")
+}
+
+/// Whether LLVM MC/DC records that could not be placed keep non-regression
+/// of the LLVM result from being attested.
+fn llvm_incomplete(ev: &Evidence, prior: &Evidence, prior_total: usize) -> bool {
+    let unplaced = ev.summary.decisions_unplaced;
+    unplaced > 0 && (prior_total > 0 || unplaced > prior.summary.decisions_unplaced)
+}
+
+fn object_fell(n: &butterfly_model::object_mcdc::Deciding, b: &butterfly_model::object_mcdc::Deciding) -> bool {
+    n.unknown.is_some() && b.unknown.is_none() || ratio_fell(n.numerator, n.denominator, b.numerator, b.denominator)
+}
+
+/// What differs between the two evidence files beyond what a regression
+/// rule judges (object-mcdc-cli-and-viewer.md §8, BF-OMCDC-076), said
+/// before any breach: a different schema, a changed declared set (decisions
+/// added, or the same decisions under another declared-set digest), and a
+/// fall in the MC/DC source the policy does not select. None of these
+/// changes the exit status; a removed decision and a changed policy do, as
+/// breaches of [`regressions`].
+pub fn comparison_notes(ev: &Evidence, res: &Resolutions, prior: &Evidence, prior_res: &Resolutions) -> Vec<String> {
+    let mut out = Vec::new();
+    if ev.schema != prior.schema {
+        out.push(format!("the evidence schema differs: {} now, {} in the prior evidence; the comparison below is of what both hold", ev.schema, prior.schema));
+    }
+    if let (Some(now), Some(before)) = (&ev.object_mcdc, &prior.object_mcdc) {
+        let ids: std::collections::BTreeSet<&str> = before.decisions.iter().map(|d| d.id.as_str()).collect();
+        let added: Vec<&str> = now.decisions.iter().map(|d| d.id.as_str()).filter(|id| !ids.contains(id)).collect();
+        if !added.is_empty() {
+            out.push(format!("declared object-trace decision(s) added since the prior evidence: {}", added.join(", ")));
+        }
+        let (a, b) = (&now.campaign.declared_set_sha256, &before.campaign.declared_set_sha256);
+        if a != b {
+            out.push(format!(
+                "the declared object-trace set differs: digest {} now, {} in the prior evidence{}",
+                if a.is_empty() { "unknown" } else { a },
+                if b.is_empty() { "unknown" } else { b },
+                if added.is_empty() && now.decisions.len() == before.decisions.len() { " (the same decision IDs, declared differently)" } else { "" }
+            ));
+        }
+        if !object_selected(ev) && object_fell(&now.deciding, &before.deciding) {
+            out.push(format!(
+                "object-trace MC/DC fell ({}/{} now, {}/{} before); informational: the policy selects LLVM",
+                now.deciding.numerator, now.deciding.denominator, before.deciding.numerator, before.deciding.denominator
+            ));
+        }
+    }
+    if object_selected(ev) {
+        let (ok, total) = mcdc_counts(ev, res);
+        let (pok, ptotal) = mcdc_counts(prior, prior_res);
+        if ratio_fell(ok, total, pok, ptotal) {
+            out.push(format!("LLVM MC/DC fell ({ok}/{total} now, {pok}/{ptotal} before); informational: the policy selects object-trace"));
+        }
+        if llvm_incomplete(ev, prior, ptotal) {
+            out.push(format!(
+                "{} LLVM MC/DC decision record(s) could not be placed (their file could not be established); informational: the policy selects object-trace",
+                ev.summary.decisions_unplaced
+            ));
+        }
+    }
+    out
+}
+
 pub fn regressions(ev: &Evidence, res: &Resolutions, prior: &Evidence, prior_res: &Resolutions) -> Vec<Breach> {
     let mut out = Vec::new();
     let (s, p) = (&ev.summary, &prior.summary);
+
+    // The MC/DC policy and the declared set (object-mcdc-cli-and-viewer.md
+    // §8): a comparison across a changed policy, or after a declared
+    // decision was dropped, is never an unchanged result.
+    if ev.mcdc_policy != prior.mcdc_policy {
+        let show = |p: &Option<butterfly_model::object_mcdc::Policy>| match p {
+            None => "none".to_string(),
+            Some(p) => format!("source {}, form {}, threshold {:?}", p.source, p.form, p.threshold),
+        };
+        out.push(breach("regression-policy", format!("the MC/DC policy changed: {} now, {} in the prior evidence", show(&ev.mcdc_policy), show(&prior.mcdc_policy))));
+    }
+    if let (Some(now), Some(before)) = (&ev.object_mcdc, &prior.object_mcdc) {
+        let ids: std::collections::BTreeSet<&str> = now.decisions.iter().map(|d| d.id.as_str()).collect();
+        let removed: Vec<&str> = before.decisions.iter().map(|d| d.id.as_str()).filter(|id| !ids.contains(id)).collect();
+        if !removed.is_empty() {
+            out.push(breach("regression-declared-set", format!("declared object-trace decision(s) removed since the prior evidence: {}", removed.join(", "))));
+        }
+        let (n, b) = (&now.deciding, &before.deciding);
+        if object_selected(ev) && object_fell(n, b) {
+            out.push(breach(
+                "regression-mcdc-object",
+                format!(
+                    "object-trace MC/DC fell: {}/{} now, {}/{} in the prior evidence{}",
+                    n.numerator,
+                    n.denominator,
+                    b.numerator,
+                    b.denominator,
+                    n.unknown.as_ref().map(|u| format!(" (now not attested: {u})")).unwrap_or_default()
+                ),
+            ));
+        }
+    } else if prior.object_mcdc.is_some() {
+        out.push(breach("regression-declared-set", "the prior evidence held object-trace MC/DC and this evidence holds none".into()));
+    }
 
     let worse = ratio_fell;
     if worse(s.lines_covered, s.lines_total, p.lines_covered, p.lines_total) {
@@ -332,7 +467,9 @@ pub fn regressions(ev: &Evidence, res: &Resolutions, prior: &Evidence, prior_res
     let (ok, total) = mcdc_counts(ev, res);
     let (pok, ptotal) = mcdc_counts(prior, prior_res);
     let unplaced = ev.summary.decisions_unplaced;
-    if unplaced > 0 && (ptotal > 0 || unplaced > prior.summary.decisions_unplaced) {
+    // LLVM completeness judges only an LLVM verdict (review of d61be5e):
+    // under an object-trace policy it is a note (`comparison_notes`).
+    if !object_selected(ev) && llvm_incomplete(ev, prior, ptotal) {
         out.push(breach(
             "mcdc-incomplete",
             format!(
@@ -340,7 +477,10 @@ pub fn regressions(ev: &Evidence, res: &Resolutions, prior: &Evidence, prior_res
             ),
         ));
     }
-    if worse(ok, total, pok, ptotal) {
+    // Only the selected source's fall is a regression (§8): under an
+    // object-trace policy LLVM MC/DC is informational, and
+    // `comparison_notes` says when it fell.
+    if !object_selected(ev) && worse(ok, total, pok, ptotal) {
         out.push(breach("regression-mcdc", format!("MC/DC fell: {ok}/{total} conditions proven or justified now, {pok}/{ptotal} in the prior evidence")));
     }
     let n: usize = unresolved_gaps(ev, res).iter().map(|(_, c)| c).sum();
