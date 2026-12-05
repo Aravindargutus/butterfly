@@ -42,6 +42,21 @@ this one.
   `[mcdc]` section (BF-OMCDC-070 to 085). The build's optimisation level
   comes from `butterfly-rustc-record`, a Cargo `RUSTC_WRAPPER` that records
   each rustc invocation without loss (`ingest --rustc-args`).
+- **Object-code MC/DC in the report and the viewer.** The report has an
+  object-code MC/DC section: the policy and campaign, the summary
+  categories per form, and every declared decision with its copies, the
+  five checks per start, the evaluations and each condition's witnesses.
+  The viewer shows the same in the MC/DC tab, marks each condition and
+  outcome point in the Object tab, and lists every declared decision in a
+  campaign panel on the overview. The report's tile and the viewer's tile,
+  chip and badge show the stored deciding fraction beside the threshold it
+  was judged against, and say where that threshold came from;
+  `report --min-mcdc` and `serve --min-mcdc` replace the saved one
+  (BF-OMCDC-071, 074, 086). Evidence with no saved `[mcdc]` policy is shown
+  as before. Each object body records the digest of the object it was read
+  from (`objectSha256`), so the Object tab marks only the flight ELF's code,
+  and the Gates panel applies the saved or `serve --min-mcdc` floor as
+  `check` does.
 
 ### Changed
 

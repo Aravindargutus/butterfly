@@ -976,6 +976,9 @@ async function init() {
   const boot = await authJson('/api/variants');
   S.variants = boot.variants || [];
   S.access = boot.access || { readOnly: false, requiresToken: false };
+  // `serve --min-mcdc`: the threshold the deciding MC/DC fraction is judged
+  // against instead of the saved one, named wherever a verdict is shown.
+  S.minMcdc = boot.minMcdc == null ? null : boot.minMcdc;
   const wanted = localStorage.getItem('sl-variant');
   S.variant = (S.variants.find(v => v.name === wanted) || S.variants[0] || { name: null }).name;
   // At startup there is no prior view to keep, so a load failure is fatal:
@@ -1200,7 +1203,16 @@ function renderTop() {
   const chip = (label, val, cls) => chips.append(h('span', { class: 'chip', title: label }, h('i', { class: 'dot', style: `background: var(--${cls})` }), h('span', { class: 'lbl' }, label), h('b', {}, val)));
   chip('Lines', fmtPct(pct(s.linesCovered, s.linesTotal)), 'cov');
   chip('Branches', fmtPct(pct(s.branchesCovered, s.branchesTotal)), 'cov');
-  chip('MC/DC', s.decisionsTotal ? `${s.decisionsMcdcCovered}/${s.decisionsTotal}` : '—', 'accent-2');
+  // The fraction that decides (§5), beside the threshold it was judged
+  // against; conditionally witnessed conditions beside it, never in it.
+  const om = omView();
+  if (om) {
+    const val = om.error ? 'error' : omFraction(om) + omVerdict(om);
+    chips.append(h('span', { class: 'chip om-chip', title: om.error ? `the stored object-code MC/DC does not re-derive: ${om.error}` : omText(om) },
+      h('i', { class: 'dot', style: `background: var(--${omCls(om) || 'accent-2'})` }), h('span', { class: 'lbl' }, 'MC/DC deciding'), h('b', {}, val),
+      !om.error && om.conditionallyWitnessed ? h('span', { class: 'cw-beside' }, ` +${om.conditionallyWitnessed} conditionally witnessed`) : null));
+  }
+  chip(omObjectDecides() ? 'MC/DC (LLVM, informational)' : 'MC/DC', s.decisionsTotal ? `${s.decisionsMcdcCovered}/${s.decisionsTotal}` : '—', 'accent-2');
   chip('Object (projected)', fmtPct(pct(s.instructionsProjectedCovered, s.instructionsTotal)), 'jus');
   const unresolved = S.ev.functions.reduce((n, f) => n + unresolvedGaps(f), 0);
   chip('Gaps unresolved', `${unresolved}/${s.gapsTotal}`, unresolved ? 'unc' : 'cov');
@@ -1276,6 +1288,8 @@ function caveatParts(mode, measured, caveats) {
 function setMode(mode) { S.mode = mode; localStorage.setItem('sl-mode', mode); renderCaveat(); }
 function renderCaveat() {
   const parts = caveatParts(S.mode, S.ev.measured, S.ev.provenance.caveats);
+  // The object-code MC/DC trace is from an emulator (§9.3).
+  if (S.ev.objectMcdc) parts.push({ lead: 'Object-code MC/DC', text: 'traced under QEMU, an emulator, not the target computer.', serious: false });
   // `stmt`, not `t`: `.t` is the SYNTAX-TOKEN class (app.css `.t { color:
   // #82aaff }`), picked here as a layout hook without noticing it already
   // carried a colour, so the one sentence on the page whose job is to say
@@ -1378,7 +1392,18 @@ function renderSidebar(onlyActive = false) {
     const badges = [];
     if (unrecorded(f)) badges.push(h('span', { class: 'badge go amber', title: 'no coverage record of its own: whether it ran is not established — open the Gaps tab', ...activatable(badgeTo(id, 'gaps')) }, 'no record'));
     else if (f.count === 0) badges.push(h('span', { class: 'badge go red', title: 'never executed — open the Calls tab', ...activatable(badgeTo(id, 'calls')) }, '0×'));
-    if (st.conds) badges.push(h('span', { class: 'badge go ' + (st.condc === st.conds ? 'green' : 'red'), title: 'MC/DC conditions with independence pair — open the MC/DC tab', ...activatable(badgeTo(id, 'mcdc')) }, `MC/DC ${st.condc}/${st.conds}`));
+    if (st.conds) badges.push(h('span', { class: 'badge go ' + (st.condc === st.conds ? 'green' : 'red'), title: `MC/DC conditions with independence pair${omObjectDecides() ? ' (LLVM, informational: the saved policy decides on the object trace)' : ''} — open the MC/DC tab`, ...activatable(badgeTo(id, 'mcdc')) }, omObjectDecides() ? `LLVM MC/DC ${st.condc}/${st.conds} (info)` : `MC/DC ${st.condc}/${st.conds}`));
+    // Its object-trace decisions under the policy form: its contribution to
+    // the campaign fraction, drawn neutral. Pass and fail belong to the
+    // campaign at its threshold (chip, tile), never to one function's share
+    // (review of d437262). Conditionally witnessed beside it, never in it.
+    const omd = omDecisionsOf(f);
+    if (omd.length) {
+      const err = omError();
+      const c = err ? null : omCounts(omd);
+      badges.push(h('span', { class: 'badge go om-badge' + (err ? ' red' : ''), title: err ? `the object-code MC/DC does not re-derive: ${err}` : `object-code MC/DC, ${S.ev.objectMcdc.policy.form}: this function's share of the campaign — ${c.p} of its ${c.n} condition(s) proven${c.cw ? `; ${c.cw} more conditionally witnessed, not counted` : ''}. ${omObjectDecides() ? 'The campaign is judged as a whole: see the MC/DC deciding chip.' : 'Informational: the saved policy decides on LLVM.'} — open the MC/DC tab`, ...activatable(badgeTo(id, 'mcdc')) },
+        err ? 'obj MC/DC error' : `obj share ${c.p}/${c.n}${c.cw ? ` +${c.cw}cw` : ''}`));
+    }
     if (f.complexity.cyclomaticObject != null) badges.push(h('span', { class: 'badge go', title: 'cyclomatic complexity (object CFG) — open the Flow tab', ...activatable(badgeTo(id, 'flow')) }, `v(G) ${f.complexity.cyclomaticObject}`));
     if (st.gaps) badges.push(h('span', { class: 'badge go ' + (st.unresolved ? 'amber' : ''), title: 'object-code gaps (unresolved/total) — open the Gaps tab', ...activatable(badgeTo(id, 'gaps')) }, `${st.unresolved}/${st.gaps} gaps`));
     const row = h('div', { class: 'fn-row' + (id === S.fnId ? ' active' : ''), 'data-id': id, onclick: () => navigate(`#/fn/${id}`) },
@@ -1504,6 +1529,12 @@ function renderGates() {
     if (S.variant !== forVariant) return;
     verdict.innerHTML = '';
     detail.innerHTML = '';
+    // The MC/DC floor in effect when none was typed here: the saved policy's
+    // or `serve --min-mcdc`, resolved by the server as `check` resolves it
+    // (review of d437262).
+    if (g.mcdcThreshold && (th.min_mcdc === undefined || th.min_mcdc === '')) {
+      detail.append(h('div', { class: 'muted om-gate-floor' }, `MC/DC is judged against ${g.mcdcThreshold.value}% from ${g.mcdcThreshold.from}; enter a floor above to judge against another.`));
+    }
     if (!g.thresholdsGiven) {
       verdict.className = 'gate-verdict muted';
       verdict.append('No thresholds set, so nothing is being gated. Enter a floor above to check one.');
@@ -1555,7 +1586,15 @@ function renderOverview() {
       })(),
       tile(`${fmtPct(lp)}<small>${s.linesCovered}/${s.linesTotal}</small>`, 'statement (line) coverage · obj 7', lp === 100 ? 'cov' : 'unc', lp),
       tile(`${fmtPct(bp)}<small>${s.branchesCovered}/${s.branchesTotal}</small>`, 'decision outcomes · obj 6', bp === 100 ? 'cov' : 'unc', bp),
-      tile(`${s.decisionsMcdcCovered}<small>/ ${s.decisionsTotal} decisions</small>`, `MC/DC · obj 5 · ${s.conditionsIndependenceCovered}/${s.conditionsTotal} conditions`, s.decisionsMcdcCovered === s.decisionsTotal ? 'cov' : 'unc', pct(s.conditionsIndependenceCovered, s.conditionsTotal)),
+      (() => {
+        const v = omView();
+        if (!v) return null;
+        if (v.error) return tile('error', `MC/DC, deciding: the stored object-code fraction does not re-derive — ${v.error}`, 'unc');
+        return h('div', { class: 'tile om-tile ' + omCls(v) }, h('div', { class: 'v' }, omFraction(v), h('small', {}, omVerdict(v))),
+          h('div', { class: 't' }, `MC/DC, deciding · ${omScope(v)}`),
+          v.conditionallyWitnessed ? h('div', { class: 't cw-beside' }, `+${v.conditionallyWitnessed} conditionally witnessed, not counted`) : null);
+      })(),
+      tile(`${s.decisionsMcdcCovered}<small>/ ${s.decisionsTotal} decisions</small>`, `MC/DC${omObjectDecides() ? ' (LLVM, informational)' : ''} · obj 5 · ${s.conditionsIndependenceCovered}/${s.conditionsTotal} conditions`, s.decisionsMcdcCovered === s.decisionsTotal ? 'cov' : 'unc', pct(s.conditionsIndependenceCovered, s.conditionsTotal)),
       tile(`${fmtPct(op)}<small>${s.instructionsProjectedCovered}/${s.instructionsTotal}</small>`, 'object code, projected · obj 9', 'jus', op),
       tile(`${unresolved}<small>/ ${s.gapsTotal}</small>`, 'object-code gaps unresolved', unresolved ? 'unc' : 'cov'),
       s.instructionsTotal ? tile(`${fmtPct(pct(s.instructionsCompilerGenerated, s.instructionsTotal))}<small>${s.instructionsCompilerGenerated}/${s.instructionsTotal}</small>`, 'instructions compiler-generated · obj 9 · ' + Object.entries(s.compilerGeneratedByOrigin || {}).map(([k, v]) => `${k} ${v}`).join(' · '), 'jus', pct(s.instructionsCompilerGenerated, s.instructionsTotal)) : null,
@@ -1565,6 +1604,7 @@ function renderOverview() {
       s.stackWorstCase != null ? tile(`${fmtB(s.stackWorstCase)}`, `stack worst case · ${sym(s.stackWorstSymbol).name.slice(0, 28)}`, s.stackUnbounded ? 'jus' : 'cov') : null,
       s.stackWorstCase != null ? tile(`${s.stackUnbounded}<small>/ ${S.ev.symbols.length} symbols</small>`, 'stack not bounded (recursion / indirect / dynamic)', s.stackUnbounded ? 'jus' : 'cov') : null,
       S.ev.globals.length ? tile(`${s.globals}<small>globals · ${s.dataRefs} refs</small>`, 'data coupling · obj 8', '') : null));
+  renderObjectMcdcOverview(o);
   {
     const work = worklist();
     if (work.length) {
@@ -2315,7 +2355,7 @@ function renderFunction() {
 
 function renderLeft(pane, f) {
   const disN = f.object ? objTotals(f).disagreements.length : 0;
-  const tabs = [['flow', 'Flow'], ['calls', 'Calls'], ['object', 'Object'], ['gaps', 'Gaps', fnGaps(f).length + disN, unresolvedGaps(f)], ['mcdc', 'MC/DC', f.decisions.length || f.branches.length], ['stack', 'Stack'], ['data', 'Data', f.data_refs ? f.data_refs.length : (f.dataRefs || []).length], ['variables', 'Variables', (f.variables || []).length], ['changes', 'Changes', (f.commits || []).length, S.ev.changes && S.ev.changes.impact && S.ev.changes.impact.obligations.some(o => o.functionId === f.id && o.severity === 'blocker')]];
+  const tabs = [['flow', 'Flow'], ['calls', 'Calls'], ['object', 'Object'], ['gaps', 'Gaps', fnGaps(f).length + disN, unresolvedGaps(f)], ['mcdc', 'MC/DC', (f.decisions.length || f.branches.length) + omDecisionsOf(f).length], ['stack', 'Stack'], ['data', 'Data', f.data_refs ? f.data_refs.length : (f.dataRefs || []).length], ['variables', 'Variables', (f.variables || []).length], ['changes', 'Changes', (f.commits || []).length, S.ev.changes && S.ev.changes.impact && S.ev.changes.impact.obligations.some(o => o.functionId === f.id && o.severity === 'blocker')]];
   const tb = h('div', { class: 'tabs' });
   tabs.push(['requirements', 'Requirements', functionReqIds(f).length]);
   for (const [id, label, n, red] of tabs) tb.append(h('div', { class: 'tab' + (S.tab === id ? ' active' : ''), ...activatable(() => setTab(id)) }, label, n ? h('span', { class: 'n' + (red ? ' red' : '') }, n) : null));
@@ -3884,6 +3924,17 @@ function renderObject(body, f) {
   const cols0 = hasMeasured() ? 5 : 4;
   const appendBody = ob => {
   const gapById = new Map(ob.gaps.map(g => [g.id, g]));
+  // Object-code MC/DC points of this body's compiled copy (§9.3): each
+  // opens its decision and copy in the MC/DC tab.
+  const omAt = omPointsAt(ob);
+  // A body of the same symbol that is not the flight ELF's says why it has
+  // no marks, rather than looking untraced.
+  const omo = S.ev.objectMcdc;
+  if (omo && !omBodyIsFlight(ob) && omo.decisions.some(d => d.copies.some(cp => cp.symbol === ob.symbol))) {
+    t.append(h('tr', { class: 'blk om-other' }, h('td', { colspan: cols0 }, ob.objectSha256
+      ? `Object-code MC/DC was measured on the flight ELF ${omo.campaign.elfSha256.slice(0, 12)}…; this body is from another object (${ob.objectSha256.slice(0, 12)}…), so none of its instructions is marked.`
+      : `Object-code MC/DC was measured on the flight ELF ${omo.campaign.elfSha256.slice(0, 12)}…; this body records no object identity (evidence written before it was recorded), so none of its instructions is marked.`)));
+  }
   // block ids are per body: only the function's own body's rows answer to
   // the Flow graph's block selection
   const blockId = b => ob === o ? b.id : null;
@@ -3945,7 +3996,9 @@ function renderObject(body, f) {
       }
       tr.append(h('td', { class: 'a' }, ins.addr.toString(16)), h('td', { class: 'm' + (ctl ? ' ctl' : '') }, ins.mnemonic), h('td', { class: 'op' }, ins.operands,
         ins.origin ? h('span', { class: 'org ' + (generated ? 'gen' : 'inl'), title: generated ? 'compiler-generated: not directly traceable to a source statement of this function (6.4.4.2.b)' : 'attributed to an inlined callee' }, generated ? '⚙ ' + ins.origin : '⤷ ' + ins.origin.slice(8)) : null,
-        ireqs.map(r => h('span', { class: 'org rq', title: 'implements requirement ' + r + (lineTags.includes(r) ? ' (tagged on this line)' : ' (function-level tag)') }, r))));
+        ireqs.map(r => h('span', { class: 'org rq', title: 'implements requirement ' + r + (lineTags.includes(r) ? ' (tagged on this line)' : ' (function-level tag)') }, r)),
+        (omAt.get(ins.addr) || []).map(({ d, cp, p }) => h('span', { class: 'org om-mark', 'data-om': d.id, title: `object-code MC/DC: ${p.role}${p.condition != null ? ` of condition C${p.condition + 1}` : ''} of decision ${d.id} (${d.text}), copy ${cp.id} — open it in the MC/DC tab`,
+          onclick: e => { e.stopPropagation(); omOpen(d, cp); } }, `◆ ${d.id} ${p.condition != null ? 'C' + (p.condition + 1) : p.role}`))));
       if (hasMeasured()) tr.append(h('td', { class: 'x', title: 'executions in the trace' }, ins.measured == null ? '·' : ins.measured));
       tr.append(
         h('td', { class: 'g' }, gaps.map(g => h('span', { class: 'gapmark' + (resFor(g.key) ? ' res' : ''), title: `${slug(g.kind)}: ${g.description}`, onclick: e => { e.stopPropagation(); S.focusGap = g.key; setTab('gaps'); } }, '▲'))));
@@ -4132,9 +4185,387 @@ function mcdcStory(d, i, condName) {
   return { ok: false, text: `Not proven. ${name} was seen both true and false, but in every pair of recorded vectors another condition changed as well, so the outcome can never be attributed to ${name} alone. Add a test that flips ${name} while the others stay as they are.` };
 }
 
+/* ---------------- object-code MC/DC (object-mcdc-cli-and-viewer.md §5, §9) ---------------- */
+// Measured from a QEMU trace of the flight ELF, kept in `evidence.objectMcdc`
+// apart from the functions' LLVM decisions, which it is never added to.
+// The fraction shown is the stored one; the viewer re-derives it and shows
+// a disagreement as an error, never as a number (§5). The words follow
+// `butterfly_ingest::gate::DecidingView`, so the report, `check` and this
+// page say the same thing about the same evidence.
+const OM_FORMS = ['unique-cause', 'masking'];
+const OM_FLIGHT_LABEL = 'Source-level MC/DC measured on flight object code (emulator)';
+// One rounding rule with `gate::pct_text` (review of d437262): tenths of a
+// percent, half rounded up, computed in integers so a tie (1/16 = 6.25%)
+// cannot round one way in Rust and the other in the browser. The gate
+// itself judges the exact ratio, never this string.
+function omPct(n, d) {
+  if (!d) return '—';
+  const tenths = Math.floor((2000 * n + d) / (2 * d));
+  const whole = Math.floor(tenths / 10), frac = tenths % 10;
+  return (frac ? `${whole}.${frac}` : `${whole}`) + '%';
+}
+// As the gate's `meets`: a floor of 100 is a count, not a float.
+function omMeets(n, d, min) { return min >= 100 ? n === d : (d === 0 ? 0 : 100 * n / d) >= min; }
+
+/// The deciding fraction of `ev` (§5): judged against `overrideMin` (from
+/// `serve --min-mcdc`) when given, else against the saved policy's
+/// threshold. Null for evidence with no saved policy and no threshold: such
+/// evidence is shown exactly as before.
+function omDeciding(ev, overrideMin) {
+  const p = ev.mcdcPolicy;
+  if (!p && overrideMin == null) return null;
+  let threshold = null, thresholdFrom = null;
+  if (overrideMin != null) { threshold = overrideMin; thresholdFrom = '--min-mcdc'; }
+  else if (p && p.threshold != null) { threshold = p.threshold; thresholdFrom = 'butterfly.toml'; }
+  let v;
+  if (p && p.source === 'object-trace') {
+    const o = ev.objectMcdc;
+    v = o ? { source: 'object-trace', form: o.policy.form, numerator: o.deciding.numerator, denominator: o.deciding.denominator, conditionallyWitnessed: o.deciding.conditionallyWitnessed, declared: o.decisions.length, unknown: o.deciding.unknown || null }
+      : { source: 'object-trace', form: p.form, numerator: 0, denominator: 0, conditionallyWitnessed: 0, declared: 0, unknown: 'the saved policy selects object-trace, and this evidence holds no object-trace MC/DC; it never falls back to LLVM' };
+  } else {
+    let ok = 0, total = 0;
+    for (const f of ev.functions) for (const d of f.decisions) for (const c of d.conditions) {
+      total++;
+      if (c.independenceCovered || (S.res && resFor(condKey(f.id, d, c.index)))) ok++;
+    }
+    const unplaced = ev.summary.decisionsUnplaced || 0;
+    v = { source: 'llvm', form: null, numerator: ok, denominator: total, conditionallyWitnessed: 0, declared: null,
+      unknown: unplaced ? `${unplaced} MC/DC decision record(s) could not be placed and are unproven` : total === 0 ? 'the evidence carries no MC/DC records' : null };
+  }
+  v.threshold = threshold; v.thresholdFrom = thresholdFrom;
+  v.passed = threshold == null ? null : (!v.unknown && omMeets(v.numerator, v.denominator, threshold));
+  return v;
+}
+function omFraction(v) { return v.unknown ? 'not attested' : `${v.numerator}/${v.denominator} (${omPct(v.numerator, v.denominator)})`; }
+function omScope(v) {
+  return v.form != null && v.declared != null
+    ? `object-trace MC/DC (${v.form}): conditions of ${v.declared} declared decision${v.declared === 1 ? '' : 's'}, not reconciled against the build`
+    : 'LLVM MC/DC: conditions proven or justified';
+}
+function omVerdict(v) { return v.threshold != null && v.passed != null ? `, ${v.passed ? 'passed' : 'failed'} against ${v.threshold}% (${v.thresholdFrom})` : ''; }
+function omText(v) {
+  let s = `${omFraction(v)}${omVerdict(v)} · ${omScope(v)}`;
+  if (v.unknown) s += `; no fraction can be attested: ${v.unknown}`;
+  if (v.conditionallyWitnessed > 0) s += `; ${v.conditionallyWitnessed} more conditionally witnessed, resting on an exclusion, not counted`;
+  return s;
+}
+
+/// Each condition's result as `ObjectMcdc::derive` gives it: proven only
+/// when every copy has a pair and no exclusion was relied on; conditionally
+/// witnessed when every copy has one and an exclusion was; otherwise, and
+/// always for a refused, copy-less or unapproved decision, unproven.
+function omDerive(o, d, form, c) {
+  const approved = !!(o.configuration && o.configuration.approval);
+  const all = d.copies.length > 0 && d.copies.every(cp => cp.witnesses.some(w => w.form === form && w.condition === c && w.pair));
+  if (d.refused || !approved || o.refusedInput || !all) return 'unproven';
+  return d.reliedOn.length ? 'conditionallyWitnessed' : 'proven';
+}
+function omResult(d, form, c) { const r = d.results.find(x => x.form === form && x.condition === c); return r ? r.result : 'unproven'; }
+
+/// Null when the stored results and fraction are what the witnesses give;
+/// otherwise what disagrees. Shown as an error in place of any number.
+function omRecheck(o) {
+  if (!o) return null;
+  const counts = { proven: 0, conditionallyWitnessed: 0 };
+  let denominator = 0;
+  for (const d of o.decisions) {
+    const n = d.conditions.length;
+    denominator += n;
+    // ObjectMcdc::check compares the complete result vector with derive():
+    // one row per condition, in increasing index order within each form.
+    if (!Array.isArray(d.results) || d.results.length !== OM_FORMS.length * n) {
+      return `decision ${d.id}: expected one result per condition under each MC/DC form`;
+    }
+    let i = 0;
+    for (const form of OM_FORMS) {
+      for (let c = 0; c < n; c++) {
+        const row = d.results[i++];
+        if (row?.form !== form || row.condition !== c) {
+          return `decision ${d.id}: expected the result for condition ${c + 1} under ${form} here`;
+        }
+        const derived = omDerive(o, d, form, c);
+        if (row.result !== derived) {
+          return `decision ${d.id}: condition ${c + 1} under ${form} is stored as ${row.result}, but its witnesses give ${derived}`;
+        }
+        if (form === o.policy.form && derived !== 'unproven') counts[derived]++;
+      }
+    }
+  }
+  const unknown = !!(o.refusedInput || !o.decisions.length);
+  const got = o.deciding;
+  if (!got || got.numerator !== counts.proven || got.denominator !== denominator ||
+      got.conditionallyWitnessed !== counts.conditionallyWitnessed || !!got.unknown !== unknown) {
+    return 'the stored deciding fraction disagrees with the declared conditions and their witnesses';
+  }
+  return null;
+}
+/// The object-trace section re-derived, whatever the policy (review of
+/// d437262): null when it agrees with itself, else what disagrees. While it
+/// disagrees no object count, result or verdict is shown anywhere. Cached
+/// per evidence document: it reads nothing a review can change.
+const omCheckCache = new WeakMap();
+function omError() {
+  const o = S.ev && S.ev.objectMcdc;
+  if (!o) return null;
+  if (!omCheckCache.has(o)) omCheckCache.set(o, omRecheck(o));
+  return omCheckCache.get(o);
+}
+/// The deciding view for this page, or `{ error }` when the object-trace
+/// section it would read does not re-derive. The LLVM fraction is computed
+/// afresh: a review saved here changes it at once.
+function omView() {
+  if (omObjectDecides() && omError()) return { error: omError() };
+  return omDeciding(S.ev, S.minMcdc);
+}
+const omObjectDecides = () => !!(S.ev.mcdcPolicy && S.ev.mcdcPolicy.source === 'object-trace');
+function omCls(v) { return v.error ? 'unc' : v.passed == null ? '' : v.passed ? 'cov' : 'unc'; }
+
+/// A function's object-trace decisions: those anchored to it. Indexed once
+/// per evidence document, not filtered per function.
+const omByFnCache = new WeakMap();
+function omDecisionsOf(f) {
+  const o = S.ev.objectMcdc;
+  if (!o) return [];
+  if (!omByFnCache.has(o)) {
+    const m = new Map();
+    for (const d of o.decisions) if (d.functionId != null) { if (!m.has(d.functionId)) m.set(d.functionId, []); m.get(d.functionId).push(d); }
+    omByFnCache.set(o, m);
+  }
+  return omByFnCache.get(o).get(f.id) || [];
+}
+/// Proven and conditionally witnessed conditions of `ds` under the policy
+/// form: the function's share of the deciding fraction.
+function omCounts(ds) {
+  const form = S.ev.objectMcdc.policy.form;
+  let n = 0, p = 0, cw = 0;
+  for (const d of ds) for (const c of d.conditions) { n++; const r = omResult(d, form, c.index); if (r === 'proven') p++; else if (r === 'conditionallyWitnessed') cw++; }
+  return { n, p, cw };
+}
+/// The object-code points to mark in body `ob`, by address. Only a body
+/// read from the campaign's flight ELF is marked (review of d437262): with
+/// several objects, another object's body can hold the same symbol at the
+/// same address, and marking it would put the flight's measurement on code
+/// that was never traced. A body that records no object is not marked.
+function omBodyIsFlight(ob) { const o = S.ev.objectMcdc; return !!(o && ob && ob.objectSha256 && ob.objectSha256 === o.campaign.elfSha256); }
+function omPointsAt(ob) {
+  const out = new Map(); const o = S.ev.objectMcdc;
+  if (!o || !ob || !omBodyIsFlight(ob) || omError()) return out;
+  for (const d of o.decisions) for (const cp of d.copies) if (cp.symbol === ob.symbol) for (const p of cp.points) {
+    if (!out.has(p.addr)) out.set(p.addr, []);
+    out.get(p.addr).push({ d, cp, p });
+  }
+  return out;
+}
+function omOpen(d, cp) {
+  S.omFocus = { decision: d.id, copy: cp ? cp.id : null };
+  if (d.functionId != null) navigate(`#/fn/${d.functionId}/mcdc`);
+  else navigate('#/overview');
+}
+
+const OM_RESULT_WORDS = { proven: 'proven', conditionallyWitnessed: 'conditionally witnessed — not counted', unproven: 'unproven' };
+const OM_RESULT_CLS = { proven: 'ok', conditionallyWitnessed: 'cw', unproven: 'bad' };
+function omValue(v) {
+  if (v === 'notEvaluated') return '—';
+  if (v && v.observed != null) return v.observed ? 'T' : 'F';
+  if (v && v.fixed != null) return (v.fixed ? 'T' : 'F') + ' (fixed)';
+  return '?';
+}
+const omRef = r => `${r.runId} · records ${r.records[0]}–${r.records[1]}`;
+const omSameRef = (a, b) => a.runId === b.runId && a.copy === b.copy && a.records[0] === b.records[0] && a.records[1] === b.records[1];
+function omCheck(c) {
+  if (c.state === 'passed') return h('span', { class: 'ok', title: `passed ${c.count} time(s)` }, `passed ×${c.count}`);
+  return h('span', { class: c.state === 'failed' ? 'bad' : 'muted', title: c.reason || '' }, `${c.state}: ${c.reason || ''}`);
+}
+
+/// One declared decision: its state, each condition's result per form with
+/// every copy's witnesses, the selected copy's points and per-start checks,
+/// and the evaluations (§9.1, §9.2).
+function omDecisionBox(o, d) {
+  const box = h('div', { class: 'dec om-dec', 'data-om': d.id });
+  const flight = !o.refusedInput;
+  const form = o.policy.form;
+  const counts = omCounts([d]);
+  const head = h('div', { class: 'dec-head' },
+    h('span', {}, 'Decision ', h('b', { class: 'mono' }, d.id)),
+    h('code', {}, d.text),
+    h('span', { class: 'muted' }, `${d.file}:${d.conditions[0] ? d.conditions[0].line : '?'}`));
+  if (d.refused) head.append(h('span', { class: 'st bad om-state', 'data-state': 'refused' }, `refused at mapping (${d.refused.code})`));
+  else if (o.refusedInput) head.append(h('span', { class: 'st bad om-state', 'data-state': 'input-refused' }, 'unproven: the object-trace input was refused'));
+  else {
+    // append() would print a null; h() is what drops one.
+    head.append(h('span', { class: 'st ' + (counts.p === counts.n ? 'ok' : 'bad') }, `${counts.p}/${counts.n} proven under ${form}`));
+    if (counts.cw) head.append(h('span', { class: 'st cw' }, `+${counts.cw} conditionally witnessed, not counted`));
+  }
+  box.append(head);
+  box.append(h('p', { class: flight ? 'om-label' : 'om-label bad' }, flight ? `${OM_FLIGHT_LABEL}. Executed under QEMU, an emulator, not the target computer.` : `Not a flight-object result: the object-trace input was refused (${o.refusedInput}).`));
+  if (d.refused) box.append(h('p', { class: 'bad' }, `${d.refused.code}: ${d.refused.detail}`));
+  if (d.functionId == null) box.append(h('p', { class: 'muted' }, `Not anchored to a function: ${d.anchor || 'no one function holds all its copies'}.`));
+  if (d.reliedOn.length) {
+    const ex = new Map(o.exclusions.map(x => [x.identity, x]));
+    box.append(h('div', { class: 'om-excl' }, h('b', {}, 'Rests on exclusion(s): '), 'every witnessed condition is conditionally witnessed and is not counted.',
+      h('ul', {}, d.reliedOn.map(id => { const x = ex.get(id); return h('li', {}, x ? `${hex(x.addr)}–${hex(x.addr + x.len)} (${x.len} B): ${x.reason} · evidence ${x.evidence} · author ${x.author} · reviewer ${x.reviewer} · ${x.date}` : id); }))));
+  }
+  // The selected copy: the one the Object tab opened, else the first.
+  const focus = S.omFocus && S.omFocus.decision === d.id ? S.omFocus.copy : null;
+  let sel = d.copies.find(c => c.id === focus) || d.copies[0] || null;
+  const detail = h('div', {});
+  const draw = () => {
+    detail.replaceChildren();
+    // Conditions per form, with the selected copy's pair (and how many of
+    // the copies have one).
+    const ct = h('table', { class: 'tt om-conds' }, h('tr', {}, h('th', {}, '#'), h('th', {}, 'where'), OM_FORMS.map(fm => h('th', {}, fm, fm === form ? ' (deciding)' : ''))));
+    for (const c of d.conditions) {
+      ct.append(h('tr', {}, h('td', {}, `C${c.index + 1}`), h('td', { class: 'mono' }, `${c.line}:${c.cols[0]}–${c.cols[1]}`),
+        OM_FORMS.map(fm => {
+          const r = omResult(d, fm, c.index);
+          const w = sel && sel.witnesses.find(x => x.form === fm && x.condition === c.index);
+          const have = d.copies.filter(cp => cp.witnesses.some(x => x.form === fm && x.condition === c.index && x.pair)).length;
+          return h('td', { class: 'om-res ' + OM_RESULT_CLS[r], 'data-form': fm, 'data-cond': c.index },
+            h('span', {}, OM_RESULT_WORDS[r]),
+            h('div', { class: 'muted' }, `${have}/${d.copies.length} cop${d.copies.length === 1 ? 'y has' : 'ies have'} a pair`),
+            sel ? h('div', { class: 'mono om-pair', onmouseenter: () => w && w.pair && omHl(detail, w.pair, true), onmouseleave: () => w && w.pair && omHl(detail, w.pair, false) },
+              w && w.pair ? `${sel.id}: ${omRef(w.pair[0])} & ${omRef(w.pair[1])}` : `${sel.id}: no pair`) : null);
+        })));
+    }
+    detail.append(h('div', { class: 'sub-h' }, 'Conditions'), ct);
+    if (!sel) { detail.append(h('div', { class: 'empty' }, d.refused ? 'Refused at mapping: no compiled copy was traced.' : 'No compiled copy.')); return; }
+    detail.append(h('div', { class: 'sub-h' }, `Copy ${sel.id} (symbol ${sel.symbol}) — points`),
+      h('div', { class: 'mono om-points' }, sel.points.map(p => `${hex(p.addr)} ${p.role}${p.condition != null ? ' C' + (p.condition + 1) : ''}`).join(' · ')));
+    const bt = h('table', { class: 'tt om-boots' }, h('tr', {}, ['start', 'ran', 'complete', 'incomplete', '1 outcome', '2 operands', '3 path', '4 template', '5 entry'].map(t => h('th', {}, t))));
+    for (const b of sel.boots) {
+      const state = b.contradicted ? 'contradicted' : b.executed ? 'ran' : 'never-ran';
+      bt.append(h('tr', { 'data-state': state }, h('td', { class: 'mono' }, b.runId),
+        h('td', { class: b.contradicted ? 'bad' : b.executed ? '' : 'muted' }, b.contradicted ? `contradicted: ${b.contradicted}` : b.executed ? 'yes' : 'never executed in this start'),
+        h('td', {}, b.complete), h('td', { class: b.incomplete ? 'jus' : '' }, b.incomplete ? `${b.incomplete} incomplete` : '0'),
+        ['outcome', 'operands', 'path', 'template', 'entry'].map(k => h('td', {}, omCheck(b.checks[k])))));
+    }
+    detail.append(h('div', { class: 'sub-h' }, 'Per start: execution and the five checks'), bt);
+    const evs = d.evaluations.filter(e => e.id.copy === sel.id);
+    const et = h('table', { class: 'tt om-evals' }, h('tr', {}, h('th', {}, 'evaluation'), d.conditions.map(c => h('th', {}, `C${c.index + 1}`)), h('th', {}, 'outcome'), h('th', {}, 'test'), h('th', {}, 'ordinal'), h('th', {}, 'start'), h('th', {}, 'eligible')));
+    for (const e of evs) {
+      et.append(h('tr', { 'data-ref': JSON.stringify(e.id) }, h('td', { class: 'mono' }, `${e.id.records[0]}–${e.id.records[1]}`),
+        e.values.map(x => { const t = omValue(x); return h('td', { class: t === '—' ? 'D' : t[0] }, t); }),
+        h('td', { class: e.outcome ? 'T' : 'F' }, e.outcome ? 'T' : 'F'), h('td', { class: 'mono' }, e.test), h('td', {}, e.ordinal), h('td', { class: 'mono' }, e.id.runId),
+        h('td', { class: e.eligible ? 'ok' : 'bad' }, e.eligible ? 'yes' : `no: ${e.reason || ''}`)));
+    }
+    if (!evs.length) et.append(h('tr', {}, h('td', { colspan: d.conditions.length + 6, class: 'D' }, 'no complete evaluation of this copy')));
+    detail.append(h('div', { class: 'sub-h' }, `Evaluations of ${sel.id} (${evs.length})`), et);
+  };
+  if (d.copies.length > 1) {
+    const seg = h('div', { class: 'seg om-copies', title: 'the compiled copy whose points, checks and evaluations are shown' });
+    // By copy identity, never by symbol: two copies may share one (review
+    // of d437262), and the button's text must not decide which is selected.
+    const buttons = d.copies.map(cp => h('button', { class: cp === sel ? 'on' : '', 'data-copy': cp.id, title: `symbol ${cp.symbol}`, onclick: () => { sel = cp; buttons.forEach((b, k) => { b.className = d.copies[k] === sel ? 'on' : ''; }); draw(); } }, cp.id));
+    seg.append(...buttons);
+    box.append(seg);
+  }
+  draw();
+  box.append(detail);
+  return box;
+}
+function omHl(root, pair, on) {
+  for (const tr of root.querySelectorAll ? root.querySelectorAll('tr[data-ref]') : []) {
+    const r = JSON.parse(tr.dataset.ref || tr.getAttribute('data-ref'));
+    if (pair.some(p => omSameRef(p, r))) tr.classList.toggle('pair', on);
+  }
+}
+
+/// The MC/DC tab's "Object code, measured" section (§9.1).
+function renderObjectMcdc(wrap, f) {
+  const ds = omDecisionsOf(f);
+  if (!ds.length) return;
+  const o = S.ev.objectMcdc;
+  wrap.append(h('div', { class: 'sub-h om-h' }, 'Object code, measured', h('span', { class: 'muted' }, omObjectDecides() ? ' — decides MC/DC under the saved policy' : ' — informational: the saved policy selects LLVM')));
+  // Under either policy: evidence that does not re-derive shows no result,
+  // count or verdict, only why (review of d437262).
+  const err = omError();
+  if (err) { wrap.append(omErrorBox(err)); return; }
+  for (const d of ds) wrap.append(omDecisionBox(o, d));
+  omScrollToFocus(wrap);
+}
+function omErrorBox(err) {
+  return h('div', { class: 'om-error bad' }, `The object-code MC/DC in this evidence does not re-derive: ${err}. No object-code result, count or verdict is shown.${omObjectDecides() ? '' : ' The LLVM MC/DC, which decides under the saved policy, is unaffected.'}`);
+}
+/// Bring the decision the Object tab opened into view, once.
+function omScrollToFocus(root) {
+  const f = S.omFocus; if (!f) return;
+  setTimeout(() => {
+    const el = [...(root.querySelectorAll ? root.querySelectorAll('.om-dec') : [])].find(x => x.dataset.om === f.decision);
+    if (el && el.scrollIntoView) el.scrollIntoView({ block: 'start' });
+  }, 0);
+}
+
+/// The overview's campaign panel: the deciding line, the categories of
+/// §9.4 per form, and every declared decision, anchored or not (§9.3, 9.4).
+function renderObjectMcdcOverview(o) {
+  const om = S.ev.objectMcdc;
+  if (!om && !omObjectDecides()) return;
+  const v = omView();
+  o.append(h('h2', {}, 'Object-code MC/DC, measured under QEMU'));
+  const err = omError();
+  if (err) { o.append(omErrorBox(err)); return; }
+  if (v && v.source === 'object-trace') o.append(h('p', { class: 'om-deciding ' + omCls(v) }, h('b', {}, 'Deciding: '), omText(v)));
+  if (!om) { o.append(h('p', { class: 'bad' }, 'The saved [mcdc] policy selects object-trace, and this evidence holds no object-trace MC/DC: no fraction is attested, and LLVM’s is not used in its place.')); return; }
+  if (!omObjectDecides()) {
+    const d = om.deciding;
+    o.append(h('p', { class: 'muted' }, `Informational: ${d.unknown ? 'not attested' : `${d.numerator}/${d.denominator} (${omPct(d.numerator, d.denominator)})`} under ${om.policy.form}; the saved policy selects ${om.policy.source}, so this fraction does not decide.`));
+  }
+  o.append(h('p', { class: om.refusedInput ? 'bad' : 'om-label' }, om.refusedInput ? `The object-trace input was refused: ${om.refusedInput}. No decision is credited.` : `${OM_FLIGHT_LABEL}: the flight ELF ${om.campaign.elfSha256.slice(0, 12)}… is this evidence's object. Executed under QEMU, an emulator, not the target computer.`));
+  const cf = om.configuration;
+  if (cf && !cf.approval) o.append(h('p', { class: 'bad' }, 'The recorded QEMU and plugin configuration matches no approval entry: no condition is credited.'));
+  // Categories, per form.
+  const per = OM_FORMS.map(fm => omCategories(om, fm));
+  const t = h('table', { class: 'tbl om-cats' }, h('tr', {}, h('th', {}, 'category'), OM_FORMS.map(fm => h('th', {}, fm, fm === om.policy.form ? ' (deciding form)' : '')), h('th', {}, 'note')));
+  per[0].forEach((c, i) => t.append(h('tr', {}, h('td', {}, c.name), per.map(col => col[i].count == null ? h('td', { class: 'muted' }, 'not available') : h('td', {}, col[i].count)), h('td', { class: 'muted' }, c.note))));
+  o.append(t);
+  // Every declared decision; the unanchored ones open here.
+  const list = h('table', { class: 'tbl om-list', style: 'margin-top:8px' }, h('tr', {}, h('th', {}, 'decision'), h('th', {}, 'where'), h('th', {}, 'state'), h('th', {}, 'function')));
+  for (const d of om.decisions) {
+    const c = omCounts([d]);
+    const state = d.refused ? `refused (${d.refused.code})` : om.refusedInput ? 'input refused' : `${c.p}/${c.n} proven${c.cw ? ` · +${c.cw} conditionally witnessed` : ''}`;
+    list.append(h('tr', { 'data-om': d.id }, h('td', { class: 'mono' }, d.id, ' ', h('code', {}, d.text)), h('td', { class: 'mono' }, `${d.file}:${d.conditions[0] ? d.conditions[0].line : '?'}`),
+      h('td', { class: d.refused || om.refusedInput ? 'bad' : c.p === c.n ? 'ok' : c.cw ? 'cw' : 'bad' }, state),
+      h('td', {}, d.functionId != null ? h('a', { class: 'lnk', onclick: () => omOpen(d, null) }, fn(d.functionId).name) : h('span', { class: 'muted' }, `not anchored: ${d.anchor || ''}`))));
+  }
+  o.append(list);
+  for (const d of om.decisions.filter(d => d.functionId == null)) o.append(omDecisionBox(om, d));
+  omScrollToFocus(o);
+}
+
+/// BF-OMCDC-071's categories as `ObjectMcdc::categories` gives them (§9.4).
+function omCategories(o, form) {
+  const n = o.decisions.length;
+  const code = c => o.decisions.filter(d => d.refused && d.refused.code === c).length;
+  const accepted = o.refusedInput ? [] : o.decisions.filter(d => !d.refused);
+  const byReason = {};
+  for (const d of o.decisions) if (d.refused) byReason[d.refused.code] = (byReason[d.refused.code] || 0) + 1;
+  const reasons = Object.keys(byReason).sort();
+  const refusedNote = o.refusedInput ? `every declared decision: the object-trace input was refused (${o.refusedInput})` : reasons.length ? reasons.map(c => `${c} ${byReason[c]}`).join(' · ') : 'none';
+  const neverRan = accepted.filter(d => !d.copies.some(c => c.boots.some(b => b.executed))).length;
+  const results = r => o.decisions.reduce((k, d) => k + d.results.filter(x => x.form === form && x.result === r).length, 0);
+  return [
+    { name: 'inventoried', count: n, note: 'declared in the decision file, not reconciled against the build' },
+    { name: 'accepted', count: accepted.length, note: 'mapped and bound to the campaign' },
+    { name: 'refused', count: o.refusedInput ? n : reasons.reduce((k, c) => k + byReason[c], 0), note: refusedNote },
+    { name: 'absent', count: code('absent-in-object'), note: 'absent-in-object: mapping found no code in the flight ELF' },
+    { name: 'not traced', count: neverRan + code('not-traced'), note: 'accepted, but no compiled copy ran in any test\'s start' },
+    { name: 'outcome-check-dependent', count: code('outcome-check-dependent'), note: 'an outcome-shared condition without operand recomputation: no credit' },
+    { name: 'conditions proven', count: results('proven'), note: 'counted in the deciding form\'s fraction' },
+    { name: 'conditions conditionally witnessed', count: results('conditionallyWitnessed'), note: 'every copy has a pair, but the inventory rests on an exclusion: shown, never counted' },
+    { name: 'conditions unproven', count: results('unproven'), note: 'no valid pair in every compiled copy, or the decision or input refused' },
+    { name: 'justified', count: 0, note: '0 by policy: the saved policy allows no justification categories (justifications = [])' },
+    { name: 'not analysed', count: null, note: 'not available in this milestone: there is no compiler-side inventory to compare the declared set with' },
+    { name: 'not flight code', count: null, note: 'not available in this milestone' },
+  ];
+}
+
 function renderMcdc(body, f) {
   const fl = file(f.fileId); const wrap = h('div', { class: 'mcdc' });
-  if (!f.decisions.length && !f.branches.length) { wrap.append(h('div', { class: 'empty' }, 'No decisions in this function.')); body.append(wrap); return; }
+  // For a Rust function the object-code section is the tab (§9.1); it goes
+  // first, and LLVM's records, when there are any, follow it.
+  renderObjectMcdc(wrap, f);
+  if (!f.decisions.length && !f.branches.length) { if (!omDecisionsOf(f).length) wrap.append(h('div', { class: 'empty' }, 'No decisions in this function.')); body.append(wrap); return; }
+  if (omDecisionsOf(f).length && f.decisions.length) wrap.append(h('div', { class: 'sub-h om-h' }, 'Source regions (LLVM)', h('span', { class: 'muted' }, omObjectDecides() ? ' — informational: the saved policy decides on the object trace' : '')));
   const srcText = (l1, c1, l2, c2) => { if (l1 === l2) return (fl.text[l1 - 1] || '').slice(c1 - 1, c2 - 1); return (fl.text[l1 - 1] || '').slice(c1 - 1) + ' … ' + (fl.text[l2 - 1] || '').slice(0, c2 - 1); };
   f.decisions.forEach((d, di) => {
     const ok = d.mcdcCovered; const n = d.conditions.length;

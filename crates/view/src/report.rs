@@ -11,7 +11,7 @@ use std::fmt::Write;
 
 /// HTML-escape. Covers `'` and `/` as well as the usual four so the result is
 /// safe in attribute context too, not only in text.
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -108,6 +108,22 @@ fn s2o_unmatched_why(s2o: &butterfly_model::S2oIndex, e: &Resolution) -> &'stati
 }
 
 pub fn render_with_warnings(ev: &Evidence, res: &Resolutions, reqs: Option<&butterfly_model::reqtext::Requirements>, variant: Option<&str>, req_stale: &[String]) -> String {
+    render_judged(ev, res, reqs, variant, req_stale, None)
+}
+
+/// As [`render_with_warnings`], with the MC/DC threshold the deciding
+/// fraction is judged against when one was given on the command line
+/// (`report --min-mcdc N`, `serve --min-mcdc N`): it replaces the saved
+/// policy's, and the report says so (object-mcdc-cli-and-viewer.md §5).
+pub fn render_judged(
+    ev: &Evidence,
+    res: &Resolutions,
+    reqs: Option<&butterfly_model::reqtext::Requirements>,
+    variant: Option<&str>,
+    req_stale: &[String],
+    min_mcdc: Option<f64>,
+) -> String {
+    let deciding = butterfly_ingest::gate::deciding(ev, res, min_mcdc, "--min-mcdc");
     let r: BTreeMap<&str, &Resolution> = res.entries.iter().map(|e| (e.key.as_str(), e)).collect();
     // A source-to-object review, credited only from the key that is this
     // function's alone (#22); the index is built once for every lookup.
@@ -162,7 +178,24 @@ pub fn render_with_warnings(ev: &Evidence, res: &Resolutions, reqs: Option<&butt
     }
     tile(&mut o, format!("{} <small>{}/{}</small>", pct(s.lines_covered, s.lines_total), s.lines_covered, s.lines_total), "statement coverage · obj 7");
     tile(&mut o, format!("{} <small>{}/{}</small>", pct(s.branches_covered, s.branches_total), s.branches_covered, s.branches_total), "decision outcomes · obj 6");
-    tile(&mut o, format!("{}/{}", s.decisions_mcdc_covered, s.decisions_total), "MC/DC decisions · obj 5");
+    // The fraction that decides, beside the threshold it was judged against
+    // (§5). Evidence with no saved policy and no threshold given shows the
+    // LLVM tile alone, as before.
+    let object_decides = deciding.as_ref().is_some_and(|v| v.source == "object-trace");
+    if let Some(v) = &deciding {
+        let cls = match v.passed {
+            Some(true) => " ok",
+            Some(false) => " bad",
+            None => "",
+        };
+        let beside = if v.conditionally_witnessed > 0 { format!(" <small>+{} conditionally witnessed, not counted</small>", v.conditionally_witnessed) } else { String::new() };
+        let _ = write!(o, "<div class=\"tile deciding\"><b class=\"{cls}\">{}{}</b>{beside}MC/DC, deciding · {}</div>", esc(&v.fraction()), esc(&v.verdict()), esc(&v.scope()));
+    }
+    tile(
+        &mut o,
+        format!("{}/{}", s.decisions_mcdc_covered, s.decisions_total),
+        if object_decides { "MC/DC decisions (LLVM, informational) · obj 5" } else { "MC/DC decisions · obj 5" },
+    );
     tile(
         &mut o,
         format!("{} <small>{}/{}</small>", pct(s.instructions_projected_covered, s.instructions_total), s.instructions_projected_covered, s.instructions_total),
@@ -476,6 +509,16 @@ pub fn render_with_warnings(ev: &Evidence, res: &Resolutions, reqs: Option<&butt
         }
     }
 
+    // ---- object-code MC/DC (§9) ----
+    // A conditional section, numbered among those present.
+    if let Some(om) = &ev.object_mcdc {
+        section(&mut o, "Object-code MC/DC, measured under QEMU (A-7 obj 5; BF-OMCDC-070, 071, 074, 076)");
+        crate::report_omcdc::body(&mut o, ev, om, deciding.as_ref());
+    } else if object_decides {
+        section(&mut o, "Object-code MC/DC, measured under QEMU (A-7 obj 5; BF-OMCDC-070, 071, 074, 076)");
+        let _ = write!(o, "<div class=\"banner bad\">The saved [mcdc] policy selects object-trace, and this evidence holds no object-trace MC/DC: no fraction is attested, and LLVM's is not used in its place.</div>");
+    }
+
     // ---- baseline ----
     section(&mut o, "Analysis baseline (§4.4.2.c)");
     if let Some(b) = &ev.baseline {
@@ -541,10 +584,31 @@ pub fn render_with_warnings(ev: &Evidence, res: &Resolutions, reqs: Option<&butt
 
     // ---- per function ----
     section(&mut o, "Functions");
-    let _ = write!(o, "<table><tr><th>function</th><th>file:line</th><th>requirements</th><th>calls</th><th>lines</th><th>outcomes</th><th>MC/DC</th><th>v(G)</th><th>object proj.</th>{}<th>gaps (unres/total)</th><th>source→object review</th></tr>", if ev.measured.is_some() { "<th>object meas.</th><th>outcomes meas.</th>" } else { "" });
+    // Under an object-trace policy LLVM's column is informational, and says
+    // so; with object-trace evidence each function's share has a column.
+    let mcdc_head = format!(
+        "<th>{}</th>{}",
+        if object_decides { "MC/DC (LLVM, informational)" } else { "MC/DC" },
+        ev.object_mcdc.as_ref().map(|om| format!("<th>object MC/DC share ({})</th>", esc(&om.policy.form))).unwrap_or_default()
+    );
+    let _ = write!(o, "<table><tr><th>function</th><th>file:line</th><th>requirements</th><th>calls</th><th>lines</th><th>outcomes</th>{}<th>v(G)</th><th>object proj.</th>{}<th>gaps (unres/total)</th><th>source→object review</th></tr>", mcdc_head, if ev.measured.is_some() { "<th>object meas.</th><th>outcomes meas.</th>" } else { "" });
     for f in &ev.functions {
         let file = &ev.files[f.file_id];
         let br = f.branches.len() * 2;
+        // Each function's object-trace share: a contribution, not a verdict
+        // (review of d437262). Shown when the section re-derived on load.
+        let share = ev.object_mcdc.as_ref().map(|om| {
+            let mine: Vec<_> = om.decisions.iter().filter(|d| d.function_id == Some(f.id)).collect();
+            let n: usize = mine.iter().map(|d| d.conditions.len()).sum();
+            use butterfly_model::object_mcdc::Outcome;
+            let count = |o: Outcome| mine.iter().flat_map(|d| d.results.iter()).filter(|r| r.form == om.policy.form && r.result == o).count();
+            let (p, cw) = (count(Outcome::Proven), count(Outcome::ConditionallyWitnessed));
+            match (n, cw) {
+                (0, _) => "<td>—</td>".to_string(),
+                (_, 0) => format!("<td>{p}/{n}</td>"),
+                _ => format!("<td>{p}/{n} <small class=warn>+{cw} conditionally witnessed</small></td>"),
+            }
+        });
         let brc: usize = f.branches.iter().map(|b| (b.true_count > 0) as usize + (b.false_count > 0) as usize).sum();
         let conds: usize = f.decisions.iter().map(|d| d.conditions.len()).sum();
         let condc: usize = f.decisions.iter().flat_map(|d| d.conditions.iter()).filter(|c| c.independence_covered).count();
@@ -568,7 +632,7 @@ pub fn render_with_warnings(ev: &Evidence, res: &Resolutions, reqs: Option<&butt
         };
         let _ = write!(
             o,
-            "<tr><td class=mono>{}</td><td class=mono>{}:{}</td><td class=mono>{}</td>{}<td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>{}<td{}>{}/{}</td><td>{}</td></tr>",
+            "<tr><td class=mono>{}</td><td class=mono>{}:{}</td><td class=mono>{}</td>{}<td>{}</td><td>{}</td><td>{}</td>{}<td>{}</td><td>{}</td>{}<td{}>{}/{}</td><td>{}</td></tr>",
             esc(&f.name),
             esc(&file.display),
             f.line_start,
@@ -577,6 +641,7 @@ pub fn render_with_warnings(ev: &Evidence, res: &Resolutions, reqs: Option<&butt
             lines,
             if br > 0 { format!("{brc}/{br}") } else { "—".into() },
             if conds > 0 { format!("{condc}/{conds}") } else { "—".into() },
+            share.unwrap_or_default(),
             f.complexity.cyclomatic_object.map(|c| c.to_string()).unwrap_or("—".into()),
             if f.object.is_some() { format!("{}/{}{variants}", sum(|ob| ob.instr_projected_covered), sum(|ob| ob.instr_total)) } else { "—".into() },
             if ev.measured.is_some() {

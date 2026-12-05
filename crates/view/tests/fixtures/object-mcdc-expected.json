@@ -1,0 +1,579 @@
+{
+  "image-g": {
+    "categories": {
+      "masking": [
+        {
+          "count": 1,
+          "name": "inventoried",
+          "note": "declared in the decision file, not reconciled against the build"
+        },
+        {
+          "count": 1,
+          "name": "accepted",
+          "note": "mapped and bound to the campaign"
+        },
+        {
+          "count": 0,
+          "name": "refused",
+          "note": "none"
+        },
+        {
+          "count": 0,
+          "name": "absent",
+          "note": "absent-in-object: mapping found no code in the flight ELF"
+        },
+        {
+          "count": 0,
+          "name": "not traced",
+          "note": "accepted, but no compiled copy ran in any test's start"
+        },
+        {
+          "count": 0,
+          "name": "outcome-check-dependent",
+          "note": "an outcome-shared condition without operand recomputation: no credit"
+        },
+        {
+          "count": 0,
+          "name": "conditions proven",
+          "note": "counted in the deciding form's fraction"
+        },
+        {
+          "count": 2,
+          "name": "conditions conditionally witnessed",
+          "note": "every copy has a pair, but the inventory rests on an exclusion: shown, never counted"
+        },
+        {
+          "count": 0,
+          "name": "conditions unproven",
+          "note": "no valid pair in every compiled copy, or the decision or input refused"
+        },
+        {
+          "count": 0,
+          "name": "justified",
+          "note": "0 by policy: the saved policy allows no justification categories (justifications = [])"
+        },
+        {
+          "count": null,
+          "name": "not analysed",
+          "note": "not available in this milestone: there is no compiler-side inventory to compare the declared set with"
+        },
+        {
+          "count": null,
+          "name": "not flight code",
+          "note": "not available in this milestone"
+        }
+      ],
+      "unique-cause": [
+        {
+          "count": 1,
+          "name": "inventoried",
+          "note": "declared in the decision file, not reconciled against the build"
+        },
+        {
+          "count": 1,
+          "name": "accepted",
+          "note": "mapped and bound to the campaign"
+        },
+        {
+          "count": 0,
+          "name": "refused",
+          "note": "none"
+        },
+        {
+          "count": 0,
+          "name": "absent",
+          "note": "absent-in-object: mapping found no code in the flight ELF"
+        },
+        {
+          "count": 0,
+          "name": "not traced",
+          "note": "accepted, but no compiled copy ran in any test's start"
+        },
+        {
+          "count": 0,
+          "name": "outcome-check-dependent",
+          "note": "an outcome-shared condition without operand recomputation: no credit"
+        },
+        {
+          "count": 0,
+          "name": "conditions proven",
+          "note": "counted in the deciding form's fraction"
+        },
+        {
+          "count": 2,
+          "name": "conditions conditionally witnessed",
+          "note": "every copy has a pair, but the inventory rests on an exclusion: shown, never counted"
+        },
+        {
+          "count": 0,
+          "name": "conditions unproven",
+          "note": "no valid pair in every compiled copy, or the decision or input refused"
+        },
+        {
+          "count": 0,
+          "name": "justified",
+          "note": "0 by policy: the saved policy allows no justification categories (justifications = [])"
+        },
+        {
+          "count": null,
+          "name": "not analysed",
+          "note": "not available in this milestone: there is no compiler-side inventory to compare the declared set with"
+        },
+        {
+          "count": null,
+          "name": "not flight code",
+          "note": "not available in this milestone"
+        }
+      ]
+    },
+    "deciding": "0/2 (0%) · object-trace MC/DC (masking): conditions of 1 declared decision, not reconciled against the build; 2 more conditionally witnessed, resting on an exclusion, not counted",
+    "decidingAt50": "0/2 (0%), failed against 50% (--min-mcdc) · object-trace MC/DC (masking): conditions of 1 declared decision, not reconciled against the build; 2 more conditionally witnessed, resting on an exclusion, not counted"
+  },
+  "mixed": {
+    "categories": {
+      "masking": [
+        {
+          "count": 1,
+          "name": "inventoried",
+          "note": "declared in the decision file, not reconciled against the build"
+        },
+        {
+          "count": 1,
+          "name": "accepted",
+          "note": "mapped and bound to the campaign"
+        },
+        {
+          "count": 0,
+          "name": "refused",
+          "note": "none"
+        },
+        {
+          "count": 0,
+          "name": "absent",
+          "note": "absent-in-object: mapping found no code in the flight ELF"
+        },
+        {
+          "count": 0,
+          "name": "not traced",
+          "note": "accepted, but no compiled copy ran in any test's start"
+        },
+        {
+          "count": 0,
+          "name": "outcome-check-dependent",
+          "note": "an outcome-shared condition without operand recomputation: no credit"
+        },
+        {
+          "count": 1,
+          "name": "conditions proven",
+          "note": "counted in the deciding form's fraction"
+        },
+        {
+          "count": 0,
+          "name": "conditions conditionally witnessed",
+          "note": "every copy has a pair, but the inventory rests on an exclusion: shown, never counted"
+        },
+        {
+          "count": 1,
+          "name": "conditions unproven",
+          "note": "no valid pair in every compiled copy, or the decision or input refused"
+        },
+        {
+          "count": 0,
+          "name": "justified",
+          "note": "0 by policy: the saved policy allows no justification categories (justifications = [])"
+        },
+        {
+          "count": null,
+          "name": "not analysed",
+          "note": "not available in this milestone: there is no compiler-side inventory to compare the declared set with"
+        },
+        {
+          "count": null,
+          "name": "not flight code",
+          "note": "not available in this milestone"
+        }
+      ],
+      "unique-cause": [
+        {
+          "count": 1,
+          "name": "inventoried",
+          "note": "declared in the decision file, not reconciled against the build"
+        },
+        {
+          "count": 1,
+          "name": "accepted",
+          "note": "mapped and bound to the campaign"
+        },
+        {
+          "count": 0,
+          "name": "refused",
+          "note": "none"
+        },
+        {
+          "count": 0,
+          "name": "absent",
+          "note": "absent-in-object: mapping found no code in the flight ELF"
+        },
+        {
+          "count": 0,
+          "name": "not traced",
+          "note": "accepted, but no compiled copy ran in any test's start"
+        },
+        {
+          "count": 0,
+          "name": "outcome-check-dependent",
+          "note": "an outcome-shared condition without operand recomputation: no credit"
+        },
+        {
+          "count": 1,
+          "name": "conditions proven",
+          "note": "counted in the deciding form's fraction"
+        },
+        {
+          "count": 0,
+          "name": "conditions conditionally witnessed",
+          "note": "every copy has a pair, but the inventory rests on an exclusion: shown, never counted"
+        },
+        {
+          "count": 1,
+          "name": "conditions unproven",
+          "note": "no valid pair in every compiled copy, or the decision or input refused"
+        },
+        {
+          "count": 0,
+          "name": "justified",
+          "note": "0 by policy: the saved policy allows no justification categories (justifications = [])"
+        },
+        {
+          "count": null,
+          "name": "not analysed",
+          "note": "not available in this milestone: there is no compiler-side inventory to compare the declared set with"
+        },
+        {
+          "count": null,
+          "name": "not flight code",
+          "note": "not available in this milestone"
+        }
+      ]
+    },
+    "deciding": "1/2 (50%), failed against 90% (butterfly.toml) · object-trace MC/DC (masking): conditions of 1 declared decision, not reconciled against the build",
+    "decidingAt50": "1/2 (50%), passed against 50% (--min-mcdc) · object-trace MC/DC (masking): conditions of 1 declared decision, not reconciled against the build"
+  },
+  "percent": [
+    [
+      1,
+      16,
+      "6.3%"
+    ],
+    [
+      1,
+      8,
+      "12.5%"
+    ],
+    [
+      1,
+      3,
+      "33.3%"
+    ],
+    [
+      2,
+      3,
+      "66.7%"
+    ],
+    [
+      1,
+      2,
+      "50%"
+    ],
+    [
+      1,
+      1600,
+      "0.1%"
+    ],
+    [
+      3,
+      1600,
+      "0.2%"
+    ],
+    [
+      5,
+      32,
+      "15.6%"
+    ],
+    [
+      1,
+      6,
+      "16.7%"
+    ],
+    [
+      0,
+      7,
+      "0%"
+    ],
+    [
+      7,
+      7,
+      "100%"
+    ]
+  ],
+  "same-symbol": {
+    "categories": {
+      "masking": [
+        {
+          "count": 1,
+          "name": "inventoried",
+          "note": "declared in the decision file, not reconciled against the build"
+        },
+        {
+          "count": 1,
+          "name": "accepted",
+          "note": "mapped and bound to the campaign"
+        },
+        {
+          "count": 0,
+          "name": "refused",
+          "note": "none"
+        },
+        {
+          "count": 0,
+          "name": "absent",
+          "note": "absent-in-object: mapping found no code in the flight ELF"
+        },
+        {
+          "count": 0,
+          "name": "not traced",
+          "note": "accepted, but no compiled copy ran in any test's start"
+        },
+        {
+          "count": 0,
+          "name": "outcome-check-dependent",
+          "note": "an outcome-shared condition without operand recomputation: no credit"
+        },
+        {
+          "count": 2,
+          "name": "conditions proven",
+          "note": "counted in the deciding form's fraction"
+        },
+        {
+          "count": 0,
+          "name": "conditions conditionally witnessed",
+          "note": "every copy has a pair, but the inventory rests on an exclusion: shown, never counted"
+        },
+        {
+          "count": 0,
+          "name": "conditions unproven",
+          "note": "no valid pair in every compiled copy, or the decision or input refused"
+        },
+        {
+          "count": 0,
+          "name": "justified",
+          "note": "0 by policy: the saved policy allows no justification categories (justifications = [])"
+        },
+        {
+          "count": null,
+          "name": "not analysed",
+          "note": "not available in this milestone: there is no compiler-side inventory to compare the declared set with"
+        },
+        {
+          "count": null,
+          "name": "not flight code",
+          "note": "not available in this milestone"
+        }
+      ],
+      "unique-cause": [
+        {
+          "count": 1,
+          "name": "inventoried",
+          "note": "declared in the decision file, not reconciled against the build"
+        },
+        {
+          "count": 1,
+          "name": "accepted",
+          "note": "mapped and bound to the campaign"
+        },
+        {
+          "count": 0,
+          "name": "refused",
+          "note": "none"
+        },
+        {
+          "count": 0,
+          "name": "absent",
+          "note": "absent-in-object: mapping found no code in the flight ELF"
+        },
+        {
+          "count": 0,
+          "name": "not traced",
+          "note": "accepted, but no compiled copy ran in any test's start"
+        },
+        {
+          "count": 0,
+          "name": "outcome-check-dependent",
+          "note": "an outcome-shared condition without operand recomputation: no credit"
+        },
+        {
+          "count": 2,
+          "name": "conditions proven",
+          "note": "counted in the deciding form's fraction"
+        },
+        {
+          "count": 0,
+          "name": "conditions conditionally witnessed",
+          "note": "every copy has a pair, but the inventory rests on an exclusion: shown, never counted"
+        },
+        {
+          "count": 0,
+          "name": "conditions unproven",
+          "note": "no valid pair in every compiled copy, or the decision or input refused"
+        },
+        {
+          "count": 0,
+          "name": "justified",
+          "note": "0 by policy: the saved policy allows no justification categories (justifications = [])"
+        },
+        {
+          "count": null,
+          "name": "not analysed",
+          "note": "not available in this milestone: there is no compiler-side inventory to compare the declared set with"
+        },
+        {
+          "count": null,
+          "name": "not flight code",
+          "note": "not available in this milestone"
+        }
+      ]
+    },
+    "deciding": "2/2 (100%) · object-trace MC/DC (masking): conditions of 1 declared decision, not reconciled against the build",
+    "decidingAt50": "2/2 (100%), passed against 50% (--min-mcdc) · object-trace MC/DC (masking): conditions of 1 declared decision, not reconciled against the build"
+  },
+  "states": {
+    "categories": {
+      "masking": [
+        {
+          "count": 2,
+          "name": "inventoried",
+          "note": "declared in the decision file, not reconciled against the build"
+        },
+        {
+          "count": 1,
+          "name": "accepted",
+          "note": "mapped and bound to the campaign"
+        },
+        {
+          "count": 1,
+          "name": "refused",
+          "note": "shape-differs 1"
+        },
+        {
+          "count": 0,
+          "name": "absent",
+          "note": "absent-in-object: mapping found no code in the flight ELF"
+        },
+        {
+          "count": 0,
+          "name": "not traced",
+          "note": "accepted, but no compiled copy ran in any test's start"
+        },
+        {
+          "count": 0,
+          "name": "outcome-check-dependent",
+          "note": "an outcome-shared condition without operand recomputation: no credit"
+        },
+        {
+          "count": 1,
+          "name": "conditions proven",
+          "note": "counted in the deciding form's fraction"
+        },
+        {
+          "count": 0,
+          "name": "conditions conditionally witnessed",
+          "note": "every copy has a pair, but the inventory rests on an exclusion: shown, never counted"
+        },
+        {
+          "count": 2,
+          "name": "conditions unproven",
+          "note": "no valid pair in every compiled copy, or the decision or input refused"
+        },
+        {
+          "count": 0,
+          "name": "justified",
+          "note": "0 by policy: the saved policy allows no justification categories (justifications = [])"
+        },
+        {
+          "count": null,
+          "name": "not analysed",
+          "note": "not available in this milestone: there is no compiler-side inventory to compare the declared set with"
+        },
+        {
+          "count": null,
+          "name": "not flight code",
+          "note": "not available in this milestone"
+        }
+      ],
+      "unique-cause": [
+        {
+          "count": 2,
+          "name": "inventoried",
+          "note": "declared in the decision file, not reconciled against the build"
+        },
+        {
+          "count": 1,
+          "name": "accepted",
+          "note": "mapped and bound to the campaign"
+        },
+        {
+          "count": 1,
+          "name": "refused",
+          "note": "shape-differs 1"
+        },
+        {
+          "count": 0,
+          "name": "absent",
+          "note": "absent-in-object: mapping found no code in the flight ELF"
+        },
+        {
+          "count": 0,
+          "name": "not traced",
+          "note": "accepted, but no compiled copy ran in any test's start"
+        },
+        {
+          "count": 0,
+          "name": "outcome-check-dependent",
+          "note": "an outcome-shared condition without operand recomputation: no credit"
+        },
+        {
+          "count": 1,
+          "name": "conditions proven",
+          "note": "counted in the deciding form's fraction"
+        },
+        {
+          "count": 0,
+          "name": "conditions conditionally witnessed",
+          "note": "every copy has a pair, but the inventory rests on an exclusion: shown, never counted"
+        },
+        {
+          "count": 2,
+          "name": "conditions unproven",
+          "note": "no valid pair in every compiled copy, or the decision or input refused"
+        },
+        {
+          "count": 0,
+          "name": "justified",
+          "note": "0 by policy: the saved policy allows no justification categories (justifications = [])"
+        },
+        {
+          "count": null,
+          "name": "not analysed",
+          "note": "not available in this milestone: there is no compiler-side inventory to compare the declared set with"
+        },
+        {
+          "count": null,
+          "name": "not flight code",
+          "note": "not available in this milestone"
+        }
+      ]
+    },
+    "deciding": "1/3 (33.3%), failed against 50% (butterfly.toml) · object-trace MC/DC (masking): conditions of 2 declared decisions, not reconciled against the build",
+    "decidingAt50": "1/3 (33.3%), failed against 50% (--min-mcdc) · object-trace MC/DC (masking): conditions of 2 declared decisions, not reconciled against the build"
+  }
+}

@@ -30,6 +30,12 @@ fn demo_c_end_to_end() {
         assert!(names.contains(&n), "missing {n}");
     }
     let f = |n: &str| ev.functions.iter().find(|f| f.name == n).unwrap();
+    // Every body names the object it was read from (review of d437262):
+    // one of the provenance inputs with role `object`.
+    let objects: Vec<&str> = ev.provenance.inputs.iter().filter(|i| i.role == "object").map(|i| i.sha256.as_str()).collect();
+    for b in ev.functions.iter().flat_map(|f| f.objects()) {
+        assert!(b.object_sha256.as_deref().is_some_and(|s| objects.contains(&s)), "{} names no object input: {:?}", b.symbol, b.object_sha256);
+    }
     // coverage facts from the fixture's run
     assert_eq!(f("legacy_scale").count, 0);
     assert_eq!(f("mode_permits_engage").decisions.len(), 1);

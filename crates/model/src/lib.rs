@@ -1455,6 +1455,15 @@ pub struct ObjectFn {
     /// function (any `origin` other than inlined), by origin.
     #[serde(default)]
     pub compiler_generated: BTreeMap<String, usize>,
+    /// The SHA-256 of the object this body was disassembled from: one of the
+    /// provenance inputs with role `object`. Ingest takes a function's body
+    /// from the first object that holds its symbol, so with several objects
+    /// a body is not necessarily the flight ELF's even at the same address;
+    /// this is what ties a body to a campaign (object-mcdc-cli-and-viewer.md
+    /// §9.3, review of d437262). None in evidence written before it was
+    /// recorded: such a body is tied to no object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -82,6 +82,7 @@ fn opts(token: Option<&str>, read_only: bool, root: &Path) -> ServeOptions {
         allow_unauthenticated_remote: false,
         source_root: Some(root.to_path_buf()),
         repo: None,
+        min_mcdc: None,
     }
 }
 
@@ -940,6 +941,7 @@ fn req_f_a_non_loopback_bind_needs_both_flags_whichever_is_missing() {
         allow_unauthenticated_remote: false,
         source_root: None,
         repo: None,
+        min_mcdc: None,
     };
     for (allow_remote, insecure_http) in [(false, false), (false, true), (true, false)] {
         let o = ServeOptions { allow_remote, insecure_http, ..base.clone() };

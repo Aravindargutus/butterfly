@@ -128,6 +128,10 @@ enum Cmd {
         /// Sidecar file for coverage-resolution annotations.
         #[arg(long, default_value = "resolutions.json")]
         resolutions: PathBuf,
+        /// Judge the deciding MC/DC fraction against this percentage instead
+        /// of the saved [mcdc] threshold; the viewer and report say so.
+        #[arg(long, value_name = "PERCENT", value_parser = parse_pct)]
+        min_mcdc: Option<f64>,
         #[command(flatten)]
         net: ServeFlags,
     },
@@ -246,6 +250,10 @@ enum Cmd {
         requirements: Option<PathBuf>,
         #[arg(short, long, default_value = "butterfly-report.html")]
         out: PathBuf,
+        /// Judge the deciding MC/DC fraction against this percentage instead
+        /// of the saved [mcdc] threshold; the report says so.
+        #[arg(long, value_name = "PERCENT", value_parser = parse_pct)]
+        min_mcdc: Option<f64>,
     },
     /// Freeze an analysis baseline (compiler, options, constructs, per-function
     /// fingerprints) from an evidence file. Later ingests compare against it
@@ -601,6 +609,7 @@ fn serve_options(f: ServeFlags) -> Result<butterfly_view::ServeOptions> {
         allow_unauthenticated_remote: f.allow_unauthenticated_remote,
         source_root: f.source_root,
         repo: f.repo,
+        min_mcdc: None,
     };
     opts.check()?;
     Ok(opts)
@@ -955,19 +964,23 @@ fn main() -> Result<()> {
                 Ok(())
             }
         }
-        Cmd::Serve { evidence, resolutions, net } => {
-            let opts = serve_options(net)?;
+        Cmd::Serve { evidence, resolutions, min_mcdc, net } => {
+            let mut opts = serve_options(net)?;
+            opts.min_mcdc = min_mcdc;
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(butterfly_view::serve(evidence, resolutions, opts))
         }
-        Cmd::Report { evidence, resolutions, requirements, out } => {
+        Cmd::Report { evidence, resolutions, requirements, out, min_mcdc } => {
             let text = read_evidence_text(&evidence)?;
             let ev: butterfly_model::Evidence = serde_json::from_str(&text)?;
             ev.validate().map_err(|e| anyhow::anyhow!("{}: inconsistent evidence — {e}", evidence.display()))?;
             ev.check_summary_derivation().map_err(|e| anyhow::anyhow!("{}: {e}", evidence.display()))?;
             let (res, from) = load_resolutions(&evidence, &ev, resolutions)?;
             let reqs = load_report_requirements(&evidence, requirements)?;
-            let html = butterfly_view::report::render(&ev, &res, reqs.as_ref(), None);
+            let html = butterfly_view::report::render_judged(&ev, &res, reqs.as_ref(), None, &[], min_mcdc);
+            if let Some(v) = butterfly_ingest::gate::deciding(&ev, &res, min_mcdc, "--min-mcdc") {
+                eprintln!("mcdc        : {}", v.text());
+            }
             if let Some(q) = &reqs {
                 let missing = ev
                     .functions
