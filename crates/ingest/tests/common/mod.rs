@@ -82,6 +82,8 @@ pub fn evidence(files: Vec<SourceFile>, functions: Vec<Function>) -> Evidence {
         baseline: None,
         changes: None,
         test_results: None,
+        object_mcdc: None,
+        mcdc_policy: None,
     }
 }
 

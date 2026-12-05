@@ -1685,6 +1685,10 @@ pub struct ElfMapping {
     build: BuildRecord,
     decoder: String,
     excluded: Vec<Exclusion>,
+    /// The exclusions the inventory relied on: each covered code that the
+    /// inventory would otherwise have refused, as code of unknown source or
+    /// an instance with no readable declaration (plan §4.5).
+    relied_on: Vec<Exclusion>,
     plan: Plan,
     identities: Vec<CopyIdentity>,
 }
@@ -1713,6 +1717,14 @@ impl ElfMapping {
     /// line table alone).
     pub fn excluded(&self) -> &[Exclusion] {
         &self.excluded
+    }
+    /// The exclusions the inventory relied on: a subset of [`Self::excluded`]
+    /// in the order given. Credit that rests on any of them is conditional.
+    /// The inventory examines the whole image, so an exclusion over code of
+    /// unknown source is relied on by every decision mapped from it; only
+    /// one covering nothing the check examines (inert code) is not.
+    pub fn relied_on(&self) -> &[Exclusion] {
+        &self.relied_on
     }
     pub fn plan(&self) -> &Plan {
         &self.plan
@@ -1819,6 +1831,15 @@ pub fn map_elf_with(
         Some(p) if p.col == 0 && source == Some(p.file.as_str()) && spec.conds.iter().any(|c| c.line == p.line) => Some("no column on a condition's line"),
         Some(_) => None,
     };
+    // The exclusions the inventory relied on: each one that covered code the
+    // inventory would otherwise have refused (plan §4.5). Only these make the
+    // decision's credit conditional.
+    let relied = std::cell::RefCell::new(std::collections::BTreeSet::<usize>::new());
+    let rely = |addr: u64| -> bool {
+        let covering: Vec<usize> = excluded.iter().enumerate().filter(|(_, e)| e.covers(addr)).map(|(i, _)| i).collect();
+        relied.borrow_mut().extend(covering.iter().copied());
+        !covering.is_empty()
+    };
     let complete = |source: Option<&str>| -> Result<(), Refused> {
         let mut unknown = Vec::new();
         for f in &functions {
@@ -1826,7 +1847,7 @@ pub fn map_elf_with(
                 .insns
                 .iter()
                 .filter_map(|x| Some((x, unresolved(x.addr, source)?)))
-                .filter(|(x, why)| !inert(x) && !excluded.iter().any(|e| e.covers(x.addr)) && (source.is_some() || *why != LINE_0))
+                .filter(|(x, why)| !inert(x) && (source.is_some() || *why != LINE_0) && !rely(x.addr))
                 .collect();
             if let Some((x, why)) = open.first() {
                 unknown.push(format!("{} ({} of {} instructions; {:#x}: {why})", f.symbol, open.len(), f.insns.len(), x.addr));
@@ -2000,7 +2021,7 @@ pub fn map_elf_with(
         let start = n.ranges[0].0;
         // An instance whose declaration cannot be read, in a unit that does
         // not name the decision's source, is no instance of its function.
-        if n.file.is_empty() && !excluded.iter().any(|e| e.covers(start)) && elf.unit_names(start, &source) != Some(false) {
+        if n.file.is_empty() && elf.unit_names(start, &source) != Some(false) && !rely(start) {
             return refuse(
                 "inventory-incomplete",
                 format!(
@@ -2039,6 +2060,7 @@ pub fn map_elf_with(
         build: build.clone(),
         decoder: decoded.decoder,
         excluded: excluded.to_vec(),
+        relied_on: relied.into_inner().into_iter().map(|i| excluded[i].clone()).collect(),
         plan,
         identities,
     })

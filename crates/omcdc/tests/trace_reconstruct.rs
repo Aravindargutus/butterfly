@@ -7,7 +7,7 @@
 use butterfly_omcdc::cc::{Cc, ValueFn};
 use butterfly_omcdc::decision::parse;
 use butterfly_omcdc::pairs::{pairs, Form};
-use butterfly_omcdc::reconstruct::{reconstruct_records as reconstruct, Incomplete, Plan, Role};
+use butterfly_omcdc::reconstruct::{reconstruct_records as reconstruct, CheckState, Incomplete, Plan, Role};
 use butterfly_omcdc::trace::{bind, read, sha256_hex, Boundary, Header, Manifest, Qualified, Record, ResultRecord, Results, TraceError, Writer};
 
 const BOUNDARY: u64 = 0x4000_1000;
@@ -292,10 +292,19 @@ fn outcome_and_path_checks_contradict_a_wrong_mapping() {
     let rec = reconstruct(&plan(), BOUNDARY, &recs, &r).unwrap();
     assert!(rec.contradicted["copy-0"].starts_with("outcome check"));
     assert!(rec.evaluations.is_empty());
+    // Each check's result is kept (object-mcdc-cli-and-viewer.md §9.2): the
+    // path held, the outcome check failed, the template does not apply.
+    let c = &rec.checks["copy-0"];
+    assert_eq!(c.path, CheckState::Passed(1));
+    assert!(matches!(&c.outcome, CheckState::Failed(why) if why.starts_with("outcome check")), "{c:?}");
+    assert!(matches!(c.template, CheckState::Inapplicable(_)), "{c:?}");
     // Path check: a=F, yet b's control-dependent point ran.
     let recs = vec![begin(1), pt(A, GT_FALSE), pt(B, LT_TRUE), out(false), end(1), run_end()];
     let rec = reconstruct(&plan(), BOUNDARY, &recs, &r).unwrap();
     assert!(rec.contradicted["copy-0"].starts_with("path check"));
+    let c = &rec.checks["copy-0"];
+    assert!(matches!(&c.path, CheckState::Failed(why) if why.starts_with("path check")), "{c:?}");
+    assert!(matches!(c.outcome, CheckState::Unavailable(_)), "the outcome is not checked on a broken path: {c:?}");
     // A contradicted copy loses even its good evaluations.
     let mut recs = vec![begin(1)];
     recs.extend(eval_records(false, true));
@@ -395,10 +404,13 @@ fn a_point_without_its_lead_contradicts_the_mapping() {
     let ok = run(vec![cmp(5), pt(A, five), out(true)], vec![cmp(0), pt(A, zero), out(false)]);
     assert!(ok.contradicted.is_empty(), "{:?}", ok.contradicted);
     assert_eq!(ok.evaluations.len(), 2);
+    let c = &ok.checks["copy-0"];
+    assert_eq!((&c.entry, &c.operands, &c.outcome), (&CheckState::Passed(2), &CheckState::Passed(2), &CheckState::Passed(2)), "{c:?}");
     // The branch alone (entered past the compare): the copy earns nothing,
     // in this test or the other.
     let skipped = run(vec![cmp(5), pt(A, five), out(true)], vec![pt(A, zero), out(false)]);
     assert!(skipped.contradicted["copy-0"].contains("entry check"), "{:?}", skipped.contradicted);
+    assert!(matches!(&skipped.checks["copy-0"].entry, CheckState::Failed(why) if why.contains("control entered past them")), "{:?}", skipped.checks);
     assert!(skipped.evaluations.is_empty());
     // The compare ran earlier, and something else traced ran in between.
     let stale = run(vec![cmp(5), out(true), pt(A, five), out(true)], vec![]);
@@ -409,6 +421,11 @@ fn a_point_without_its_lead_contradicts_the_mapping() {
     // The compare ran, of 5, but the flags at the branch are those of 0.
     let wrong = run(vec![cmp(5), pt(A, zero), out(false)], vec![]);
     assert!(wrong.contradicted["copy-0"].contains("the compare at"), "{:?}", wrong.contradicted);
+    // The lead ran in order (entry held); the compare's flags are not the
+    // branch's (the operand check failed).
+    let c = &wrong.checks["copy-0"];
+    assert_eq!(c.entry, CheckState::Passed(1));
+    assert!(matches!(&c.operands, CheckState::Failed(why) if why.contains("the compare at")), "{c:?}");
     // A lead must belong to a condition point.
     let mut bad = p.clone();
     bad.leads.insert(OUT, Lead { addrs: vec![lead], compare: None });

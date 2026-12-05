@@ -23,6 +23,7 @@ pub mod helper;
 pub mod impact;
 pub mod jumptable;
 pub mod monarch;
+pub mod object_mcdc;
 pub mod objectcode;
 pub mod ozone;
 pub mod pertest;
@@ -113,6 +114,15 @@ pub struct IngestOptions {
     pub tests: Vec<PathBuf>,
     /// `.su` files from `-fstack-usage`.
     pub stack_usage: Vec<PathBuf>,
+    /// A Monarch campaign's evidence folder, planned by `butterfly omcdc
+    /// plan`: object-code MC/DC (object-mcdc-cli-and-viewer.md §4).
+    pub object_mcdc: Option<PathBuf>,
+    /// Where to write that campaign's archive (§7.2).
+    pub object_mcdc_archive: Option<PathBuf>,
+    /// The folder `butterfly-rustc-record` wrote the build's rustc
+    /// invocations into: what establishes the build's optimisation level
+    /// (BF-OMCDC-083).
+    pub rustc_args: Option<PathBuf>,
     /// Frozen analysis baseline to compare against (`butterfly baseline`).
     pub baseline: Option<PathBuf>,
     /// Project configuration (`butterfly.toml`): requirement-tag patterns.
@@ -855,8 +865,16 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     let tags = config.finder()?;
 
     // --- coverage --------------------------------------------------------
-    let cov_text = read_input(&opts.coverage_json, limits::Kind::Coverage, &lim, by_name(&opts.coverage_json, "--coverage"))?;
-    inputs.push(artifact("coverage-json", &opts.coverage_json, cov_text.as_bytes()));
+    // Object-code MC/DC alone needs no source coverage: an empty export
+    // stands in, and provenance says so.
+    let no_coverage = opts.coverage_json.as_os_str().is_empty() && opts.object_mcdc.is_some();
+    let cov_text = if no_coverage {
+        r#"{"data":[{"files":[],"functions":[],"totals":{}}],"type":"llvm.coverage.json.export","version":"2.0.1"}"#.to_string()
+    } else {
+        let t = read_input(&opts.coverage_json, limits::Kind::Coverage, &lim, by_name(&opts.coverage_json, "--coverage"))?;
+        inputs.push(artifact("coverage-json", &opts.coverage_json, t.as_bytes()));
+        t
+    };
     // Which front end: the export says which tool produced it, so this is
     // not a guess and not a flag the operator has to remember (#45).
     let cov = if gcov::looks_like(&cov_text) { gcov::parse(&cov_text)? } else { coverage::parse(&cov_text)? };
@@ -3240,6 +3258,8 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         baseline: None,
         changes: None,
         test_results,
+        object_mcdc: None,
+        mcdc_policy: None,
     };
     // Whether the Monarch results belong to this build: its objects, by
     // digest, and its source revision (#17).
@@ -3253,6 +3273,76 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         }
         if let Some(tr) = ev.test_results.as_mut() {
             tr.binding = Some(b);
+        }
+    }
+
+    // --- object-code MC/DC (object-mcdc-cli-and-viewer.md §4-§7) -----------
+    if let Some(dir) = &opts.object_mcdc {
+        let (Some(cp), Some(ct)) = (&cfg_path, &cfg_text) else {
+            anyhow::bail!("--object-mcdc needs the project's butterfly.toml (--config), with its [object_mcdc] section");
+        };
+        let results = opts.monarch_results.as_ref().ok_or_else(|| anyhow::anyhow!("--object-mcdc needs the campaign's Monarch results (--monarch-results)"))?;
+        let om = butterfly_omcdc::project::read_config(ct)?.object_mcdc.ok_or_else(|| anyhow::anyhow!("--object-mcdc: {} has no [object_mcdc] section", cp.display()))?;
+        let beside = |rel: &str| cp.parent().unwrap_or(Path::new(".")).join(rel);
+        let read = |p: &Path| std::fs::read(p).with_context(|| p.display().to_string());
+        let (folder, extra_names) = object_mcdc::read_folder(dir)?;
+        // The flight ELF: the object of this ingest whose digest the campaign
+        // pins.
+        let pinned = folder.get(butterfly_omcdc::tools::CAMPAIGN_FILE).and_then(|b| butterfly_omcdc::tools::CampaignRecord::read(b).ok()).map(|r| r.elf_sha256);
+        let mut image = None;
+        for o in &opts.objects {
+            let bytes = read(o)?;
+            if pinned.as_deref().is_some_and(|d| butterfly_omcdc::elf::FlightElf::parse(&bytes).is_ok_and(|e| e.digest() == d)) {
+                image = Some(bytes);
+            }
+        }
+        let inputs = object_mcdc::Inputs {
+            folder,
+            extra_names,
+            results: read(results)?,
+            sections: object_mcdc::sections_of(ct)?,
+            decisions: read(&beside(&om.decisions))?,
+            exclusions: om.exclusions.as_deref().map(|e| read(&beside(e))).transpose()?,
+            approvals: read(&beside(&om.approvals))?,
+            image,
+            rustc_args: opts.rustc_args.as_deref().map(object_mcdc::read_rustc_args).transpose()?,
+            functions: ev.functions.iter().map(|f| (f.id, f.name.clone(), f.mangled.clone())).collect(),
+        };
+        let objdump = match &opts.llvm_bin {
+            Some(b) => b.join("llvm-objdump"),
+            None => butterfly_omcdc::tools::default_objdump()
+                .ok_or_else(|| anyhow::anyhow!("--object-mcdc needs llvm-objdump: install the llvm-tools component, or pass --llvm-bin"))?,
+        };
+        let section = object_mcdc::collect(&inputs, &objdump)?;
+        if let Some(archive) = &opts.object_mcdc_archive {
+            let id = object_mcdc::write_archive(archive, &inputs)?;
+            anyhow::ensure!(id == section.campaign.archive_index_sha256, "the archive written is not the one the evidence names");
+        }
+        if no_coverage {
+            ev.provenance.caveats.push("No source coverage export was given: this evidence holds object-code MC/DC only, and no source function is analysed.".into());
+        }
+        // Each source's identity as the containment check resolved it: the
+        // real path of the descriptor read, relative to the canonical root;
+        // none for a file outside it or with other names (review of be8cc98).
+        // Only under the root the operator gave with --source-root: without
+        // one, no file's identity is established (BF-OMCDC-070; review of
+        // b9468c2), whatever the working directory.
+        let identity: HashMap<String, PathBuf> = bound
+            .read
+            .iter()
+            .filter(|_| opts.source_root.is_some())
+            .filter(|(name, _)| !bound.outside.contains(name) && !bound.linked.iter().any(|(n, _)| n == *name))
+            .filter_map(|(name, (real, _))| Some((name.clone(), real.strip_prefix(&bound.root).ok()?.to_path_buf())))
+            .collect();
+        ev.provenance.caveats.extend(object_mcdc::disagreements(&ev, &section, &identity));
+        ev.object_mcdc = Some(section);
+    }
+    // The deciding policy, saved whenever the project wrote one, so the gate
+    // decides from the evidence alone (BF-OMCDC-076).
+    if let Some(ct) = &cfg_text {
+        let sections = butterfly_omcdc::project::read_config(ct)?;
+        if sections.policy_given || ev.object_mcdc.is_some() {
+            ev.mcdc_policy = Some(object_mcdc::policy_of(&sections.policy));
         }
     }
 
@@ -3783,6 +3873,7 @@ fn build_decision(m: &coverage::RawMcdc, branches: &[Branch]) -> Decision {
             true_count: b.map(|b| b.true_count).unwrap_or(0),
             false_count: b.map(|b| b.false_count).unwrap_or(0),
             independence_covered: m.condition_covered.get(i).copied().unwrap_or(false),
+            end: b.map(|b| (b.line_end, b.col_end)),
             pair: find_pair(&vectors, i),
         });
     }

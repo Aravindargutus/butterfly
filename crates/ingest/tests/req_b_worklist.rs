@@ -29,7 +29,7 @@ fn br(line: u32, col: u32, t: u64, f: u64) -> Branch {
 }
 
 fn cond(index: usize, line: u32, col: u32, t: u64, f: u64, covered: bool) -> Condition {
-    Condition { index, line, col, true_count: t, false_count: f, independence_covered: covered, pair: None }
+    Condition { end: None, index, line, col, true_count: t, false_count: f, independence_covered: covered, pair: None }
 }
 
 const TEXT: &[&str] = &[

@@ -384,7 +384,7 @@ Applicants should expect idiomatic, pattern-heavy Rust to be largely `not-analys
 - **BF-OMCDC-074.** The viewer shows, per decision:
   - the verdict;
   - point maps with roles and every copy;
-  - the four checks;
+  - the five checks (052);
   - the vectors with their tests;
   - both forms.
 
@@ -592,7 +592,7 @@ A JSON header; fixed-size binary records, with a register vector sized by the pl
 1. Group records by key and object region (BF-OMCDC-050).
 2. Close each evaluation at its outcome point.
 3. Build the vector (051).
-4. Run the four checks (052).
+4. Run the five checks (052).
 5. Apply the credit conditions (053) and the test filter (055).
 6. Compute pairs for both forms (054).
 

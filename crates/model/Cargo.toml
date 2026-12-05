@@ -10,6 +10,9 @@ repository.workspace = true
 # A function's object-code fingerprint, which a review is checked against, is a SHA-256 (#22).
 sha2.workspace = true
 serde.workspace = true
+# Object-code MC/DC: its pairs are re-checked against their form's rule on
+# every load (object_mcdc.rs).
+butterfly-omcdc = { path = "../omcdc" }
 
 [dev-dependencies]
 # round-tripping the model against Serde's own defaults

@@ -244,7 +244,7 @@ mod tests {
             conditions: cols
                 .iter()
                 .enumerate()
-                .map(|(i, &col)| Condition { index: i, line, col, true_count: 0, false_count: 0, independence_covered: false, pair: None })
+                .map(|(i, &col)| Condition { end: None, index: i, line, col, true_count: 0, false_count: 0, independence_covered: false, pair: None })
                 .collect(),
             ..Default::default()
         }

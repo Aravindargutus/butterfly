@@ -115,15 +115,26 @@ jobs:
         run: |
           set -euo pipefail
           name="butterfly-${VERSION}-x86_64-unknown-linux-gnu"
+          # The recorder the object-code MC/DC quickstart builds through
+          # (Cargo's RUSTC_WRAPPER, BF-OMCDC-083), from the same build.
+          recorder="butterfly-rustc-record-${VERSION}-x86_64-unknown-linux-gnu"
           mkdir -p dist
           cp target/release/butterfly "dist/${name}"
+          cp target/release/butterfly-rustc-record "dist/${recorder}"
           cd dist
           # `sha256sum -c <file>.sha256` verifies it as-is; the name inside is
           # bare so it checks wherever the two files are downloaded to.
-          sha256sum "${name}" > "${name}.sha256"
-          cat "${name}.sha256"
-          sha256sum -c "${name}.sha256"
+          for f in "${name}" "${recorder}"; do
+            sha256sum "${f}" > "${f}.sha256"
+            cat "${f}.sha256"
+            sha256sum -c "${f}.sha256"
+          done
+          # The staged files themselves run: the CLI names its build, and the
+          # recorder, as a wrapper, runs the compiler it is given unchanged.
+          test "$(./"${name}" --version)" = "butterfly ${VERSION} (commit $(git rev-parse 'HEAD^{commit}'), clean tree)"
+          ./"${recorder}" rustc --version | grep -q '^rustc '
           echo "ASSET=dist/${name}" >> "$GITHUB_ENV"
+          echo "RECORDER=dist/${recorder}" >> "$GITHUB_ENV"
 
       # --verify-tag: refuse to publish unless the tag actually exists on the
       # remote, so a release cannot be created from a ref that was deleted
@@ -146,10 +157,14 @@ jobs:
           commit \`${GITHUB_SHA}\` on ubuntu-24.04. There is no macOS or Windows
           binary; build from source with \`cargo install --path crates/cli\`.
 
-          Verify the download:
+          With it, \`butterfly-rustc-record\`: the Cargo \`RUSTC_WRAPPER\` the
+          object-code MC/DC quickstart builds the flight image through.
+
+          Verify the downloads:
 
           \`\`\`
           sha256sum -c butterfly-${VERSION}-x86_64-unknown-linux-gnu.sha256
+          sha256sum -c butterfly-rustc-record-${VERSION}-x86_64-unknown-linux-gnu.sha256
           \`\`\`
 
           What changed: [CHANGELOG.md](${repo_at_tag}/CHANGELOG.md).
@@ -168,4 +183,6 @@ jobs:
             --title "butterfly ${VERSION}" \
             --notes-file dist/notes.md \
             "${ASSET}" \
-            "${ASSET}.sha256"
+            "${ASSET}.sha256" \
+            "${RECORDER}" \
+            "${RECORDER}.sha256"

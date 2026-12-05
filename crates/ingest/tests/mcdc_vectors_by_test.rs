@@ -21,7 +21,7 @@ use butterfly_model::*;
 /// instrumented, executed line so line-attribution has something to check
 /// against without tripping the contradiction guard.
 fn evidence_with_decision() -> Evidence {
-    let cond = |i| Condition { index: i, line: 2, col: 7, true_count: 1, false_count: 1, independence_covered: true, pair: None };
+    let cond = |i| Condition { end: None, index: i, line: 2, col: 7, true_count: 1, false_count: 1, independence_covered: true, pair: None };
     let decision = Decision {
         line: 2,
         col: 7,

@@ -5,15 +5,25 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+# `cargo run` runs the butterfly CLI; the recorder is run by Cargo itself.
+default-run = "butterfly"
 
 [[bin]]
 name = "butterfly"
 path = "src/main.rs"
 
+# Cargo's RUSTC_WRAPPER for object-code MC/DC: records each rustc invocation
+# without loss (BF-OMCDC-083).
+[[bin]]
+name = "butterfly-rustc-record"
+path = "src/bin/butterfly-rustc-record.rs"
+
 [dependencies]
 butterfly-model = { path = "../model" }
 butterfly-ingest = { path = "../ingest" }
 butterfly-view = { path = "../view" }
+butterfly-omcdc = { path = "../omcdc" }
+tempfile.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true

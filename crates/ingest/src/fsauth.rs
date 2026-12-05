@@ -291,6 +291,55 @@ impl HeldDir {
         remove_tree_at(&self.file, name)
     }
 
+    /// The bytes of the regular file `name` here, opened relative to this
+    /// descriptor with `O_NOFOLLOW`: a symlink, a directory or anything else
+    /// that is not a regular file is refused.
+    pub fn read(&self, name: &std::ffi::OsStr) -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let c = cstr(name)?;
+        let fd = unsafe { libc::openat(self.file.as_raw_fd(), c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut f = unsafe { File::from_raw_fd(fd) };
+        if !f.metadata()?.is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a regular file", self.path.join(name).display())));
+        }
+        let mut b = Vec::new();
+        f.read_to_end(&mut b)?;
+        Ok(b)
+    }
+
+    /// Publish `bytes` at `name` here: written to an exclusively created
+    /// temporary file in this directory, flushed, and renamed over `name`
+    /// through this descriptor, then the directory flushed. A reader sees the
+    /// old entry or the new one; a link at `name` is replaced, never written
+    /// through; nothing else here is touched. On failure `name` is as it was.
+    pub fn publish(&self, name: &std::ffi::OsStr, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let cname = cstr(name)?;
+        let (tmp, mut f) = create_exclusive_at(&self.file, name)?;
+        let mut write = || -> std::io::Result<()> {
+            f.write_all(bytes)?;
+            f.flush()?;
+            f.sync_all()?;
+            cvt(unsafe { libc::renameat(self.file.as_raw_fd(), tmp.as_ptr(), self.file.as_raw_fd(), cname.as_ptr()) })?;
+            Ok(())
+        };
+        match write() {
+            Ok(()) => {
+                let _ = self.file.sync_all();
+                Ok(())
+            }
+            Err(e) => {
+                unsafe { libc::unlinkat(self.file.as_raw_fd(), tmp.as_ptr(), 0) };
+                Err(e)
+            }
+        }
+    }
+
     /// An empty directory at `name` here, whatever was there, held open in
     /// turn.
     pub fn fresh_subdir(&self, name: &std::ffi::OsStr) -> std::io::Result<HeldDir> {
