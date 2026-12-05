@@ -1,0 +1,12 @@
+# The complete set of §5.4 fixture 2: every record and link a level C
+# project needs, for the limits component of examples/c-per-test.
+#
+# Read only by `butterfly trace check`. The [trace] section is what opts
+# this directory in; nothing else in Butterfly reads it.
+[trace]
+level = "C"
+
+[trace.files]
+requirements = ["requirements.yaml"]
+cases = ["cases.yaml"]
+procedures = ["procedures.yaml"]

@@ -138,6 +138,7 @@ cargo uninstall butterfly
 | `doctor <dir>` | check a build directory *before* ingesting it: is everything butterfly needs here, and if not, what should the build produce instead — with the fix named beside it, per build system where the build system is the cause and per toolchain where it is not. Exit 3 when something would make the evidence **wrong** rather than merely thinner. |
 | `claims <evidence>` | compare the requirements document's own traceability claims with what the build measured. Exit 3 when they disagree, `--json` for machines. |
 | `requirements <input…>` | **optional.** read low-level requirement text from YAML, CSV or Markdown into `requirements.json` beside the evidence, so a `@satisfies` tag can show what it refers to. A directory is walked for `llr.yaml`, `llr.csv` and `llr.md` (and `.yml`/`.markdown`). Kept out of the evidence deliberately: prose is owned by the requirements tool and baselined on its own schedule. |
+| `trace check` | **opt-in.** DO-178C trace data from your own YAML records: system, high-level and low-level requirements, test cases and procedures. Checks every record and link and gives each trace obligation one outcome under a profile and your software level. Exit 3 for CI, `--json` for machines. Active only with a `[trace]` section in `butterfly.toml`; see [Trace data](#trace-data-butterfly-trace-check). |
 
 `ingest <dir>` discovers what it needs: the llvm-cov export, the
 non-instrumented binary, `build-info.txt`, `*.su` stack files, a `*trace*.log`,
@@ -1037,6 +1038,90 @@ unverified requirement as traced — the one outcome worse than a false alarm.
 
 butterfly never edits the requirements file. Saying where the two accounts
 differ is this tool's business; deciding which is wrong is not.
+
+## Trace data (`butterfly trace check`)
+
+DO-178C §11.21 asks for trace data in both directions between system
+requirements, high-level requirements, low-level requirements, source code,
+test cases, test procedures and test results. `butterfly trace check` reads
+the records you already keep in YAML and reports, for each item, whether
+each of those associations holds. It does not decide compliance. Which
+objectives apply depends on your software level, and you check the mapping
+against your controlled copy of DO-178C.
+
+It is an add-on. Nothing changes until `butterfly.toml` has a `[trace]`
+section; it writes no file; and no other command reads anything from it. A
+`trace.json` left beside the evidence or in the build directory changes no
+output of `ingest`, `requirements`, `summary`, `claims`, `check`, `report`
+or `doctor` (`crates/cli/tests/trace_legacy_unchanged.rs`).
+
+```toml
+[trace]
+level = "C"                  # required: A, B, C or D. There is no default.
+
+[trace.files]                # globs, relative to this file; each must match
+requirements = ["reqs/*.yaml"]
+cases = ["tests/cases.yaml"]
+procedures = ["tests/procedures.yaml"]
+```
+
+A YAML file holds `requirements:`, `test_cases:` and `test_procedures:`
+lists. A requirement's `type` is `system`, `high-level`, `low-level` or
+`derived`; an HLR names its system parents in `parents`, and an LLR its HLR
+parents. The legacy `traceability.parent` of
+[`examples/c-per-test/llr.yaml`](examples/c-per-test/llr.yaml) is read too,
+but not together with `parents`. A test case `verifies` requirements and
+says whether it is `normal` or `robustness`. A procedure `implements` cases
+and lists the tests it `executes`, each with the cases it exercises.
+
+```sh
+butterfly trace check                     # ./butterfly.toml, development profile
+butterfly trace check --profile release   # a release baseline
+butterfly trace check --json
+```
+
+Each finding has a code (`TR-I-*` for records, `TR-L-*` for links, `TR-S-*`
+for the profile), a file and a line. Only a path that does not exist is an
+empty match. A directory a glob cannot read is an error naming it. So is a
+symbolic link a wildcard would have to go through: like ingest (#341),
+trace reads what a wildcard finds only as the file at that name, through
+the directory it found it in, held open, so a directory swapped for a link
+or another directory mid-check is never read through. A path you write out
+in full, or the part of a pattern before its first wildcard, follows links
+as written. Every obligation gets exactly one
+outcome: *satisfied*, *declared*, *gap*, *not checked* or *not applicable*.
+"Not checked" is never counted as a pass. The summary always gives the count
+of each outcome, so a passing check states what it did not look at:
+
+```text
+35 satisfied · 0 declared · 0 gaps · 22 not checked (no evidence given; no results given) · 5 not applicable
+```
+
+- **`verified_by`** names the document and version that verify a
+  requirement by analysis or review. Write it on one line as
+  `SVR-12 rev C`, or as `{ doc: SVR-12, version: C }`. Anything else, such
+  as free text or a document with no version, gives no credit.
+- **Only an active record discharges.** Statuses are classed as active
+  (`approved`, `accepted`, `implemented`, `verified`), planned, draft
+  (`proposed`, `in-work`) or retired (`deleted`, `rejected`, `obsolete`). A
+  draft is shown and discharges nothing. A retired record is a tombstone,
+  and a link to one is an error. Set your own statuses in `[trace.status]`.
+- **`development`** fails on record and link errors and on required gaps.
+  It lowers the robustness-case and undocumented-code obligations to
+  warnings. A planned item, and an active one waiting only on planned
+  ones, is *not applicable*; a parent still `TBD-*` is *not checked* with a
+  warning. **`release`** also fails on *not checked*, on draft records and
+  on planned records (`TR-S-03`), even where the level turns their
+  obligations off.
+- **The level decides which obligations are required.** At level D the
+  HLR-to-LLR, LLR and code obligations are off (`O-HLR-DOWN`, `O-LLR-UP`,
+  `O-LLR-CODE`, `O-CODE-REQ`, and the LLR test-case obligations). `[trace.profile.<name>.obligations]` overrides
+  any of them: `"O-HLR-DOWN" = "required"`.
+
+This is the first part of the trace work. Code links, test results and
+their binding to the analysed build come next. Until then, the
+obligations that need them (`O-LLR-CODE`, `O-TC-RUN`, `O-TP-RUN`,
+`O-CODE-REQ`) are *not checked*, so `release` cannot pass yet.
 
 ## GCC coverage (gcov)
 
