@@ -1,0 +1,45 @@
+
+copies-B.elf:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+0000000040080448 <guarded>:
+40080448:      	sub	sp, sp, #0x20
+4008044c:      	str	w3, [sp]
+40080450:      	str	w1, [sp, #0x4]
+40080454:      	mov	w8, w2
+40080458:      	str	w8, [sp, #0x8]
+4008045c:      	str	w0, [sp, #0x10]
+40080460:      	str	w1, [sp, #0x14]
+40080464:      	strb	w2, [sp, #0x1b]
+40080468:      	str	w3, [sp, #0x1c]
+4008046c:      	subs	w8, w0, #0x1
+40080470:      	b.ne	0x40080484 <guarded+0x3c>
+40080474:      	b	0x40080478 <guarded+0x30>
+40080478:      	ldr	w8, [sp, #0x8]
+4008047c:      	tbnz	w8, #0x0, 0x40080494 <guarded+0x4c>
+40080480:      	b	0x40080484 <guarded+0x3c>
+40080484:      	ldr	w8, [sp, #0x4]
+40080488:      	subs	w8, w8, #0x7
+4008048c:      	b.eq	0x400804b0 <guarded+0x68>
+40080490:      	b	0x400804bc <guarded+0x74>
+40080494:      	ldr	w8, [sp]
+40080498:      	subs	w8, w8, #0x4
+4008049c:      	b.lt	0x40080484 <guarded+0x3c>
+400804a0:      	b	0x400804a4 <guarded+0x5c>
+400804a4:      	mov	w8, #0x1                // =1
+400804a8:      	str	w8, [sp, #0xc]
+400804ac:      	b	0x400804d8 <guarded+0x90>
+400804b0:      	ldr	w8, [sp, #0x8]
+400804b4:      	tbnz	w8, #0x0, 0x400804c8 <guarded+0x80>
+400804b8:      	b	0x400804bc <guarded+0x74>
+400804bc:      	mov	w8, #0x7                // =7
+400804c0:      	str	w8, [sp, #0xc]
+400804c4:      	b	0x400804d8 <guarded+0x90>
+400804c8:      	ldr	w8, [sp]
+400804cc:      	subs	w8, w8, #0x3
+400804d0:      	b.gt	0x400804a4 <guarded+0x5c>
+400804d4:      	b	0x400804bc <guarded+0x74>
+400804d8:      	ldr	w0, [sp, #0xc]
+400804dc:      	add	sp, sp, #0x20
+400804e0:      	ret

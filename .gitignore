@@ -56,3 +56,5 @@ report.html
 node_modules/
 **/*[Aa]udit*.md
 /docs/qualification/DO-330-assessment.md
+
+/docs/ref/

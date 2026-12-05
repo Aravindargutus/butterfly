@@ -1,0 +1,26 @@
+
+milestone.elf:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+0000000040080384 <decide>:
+40080384:      	sub	sp, sp, #0x10
+40080388:      	str	w1, [sp]
+4008038c:      	str	w0, [sp, #0x8]
+40080390:      	str	w1, [sp, #0xc]
+40080394:      	subs	w8, w0, #0x0
+40080398:      	b.gt	0x400803ac <decide+0x28>
+4008039c:      	b	0x400803a0 <decide+0x1c>
+400803a0:      	mov	w8, #0x7                // =7
+400803a4:      	str	w8, [sp, #0x4]
+400803a8:      	b	0x400803c8 <decide+0x44>
+400803ac:      	ldr	w8, [sp]
+400803b0:      	subs	w8, w8, #0x9
+400803b4:      	b.gt	0x400803a0 <decide+0x1c>
+400803b8:      	b	0x400803bc <decide+0x38>
+400803bc:      	mov	w8, #0x1                // =1
+400803c0:      	str	w8, [sp, #0x4]
+400803c4:      	b	0x400803c8 <decide+0x44>
+400803c8:      	ldr	w0, [sp, #0x4]
+400803cc:      	add	sp, sp, #0x10
+400803d0:      	ret
