@@ -562,6 +562,18 @@ caveat = "Verified locally, not in hosted CI, and only on a host that has QEMU (
 tracking = [164]
 
 [[row]]
+id = "rust.object-mcdc"
+area = "language"
+group = "Rust"
+name = "Object-code MC/DC: unique-cause and masking pairs measured from a QEMU trace, bound to a Monarch test"
+state = "caveats"
+example = "object-mcdc"
+evidence = "examples/object-mcdc/monarch/src/main.rs:28"
+pattern = 'if a > 0 && b < 10'
+proof = "crates/omcdc/tests/monarch_campaign.rs::one_monarch_test_proves_a_decision_in_one_start"
+caveat = "The example is not built in CI: its tests build it themselves and need qemu-system-aarch64 11.0.3 with plugins and the plugin header, and the campaign a Monarch checkout with --evidence (MONARCH_DIR); without them they print SKIPPED. Verified on AArch64 macOS and Linux hosts. A library with tests only: no butterfly command, report section or viewer tab. Each decision is described to the mapper (source line, columns, comparison); Rust at -Copt-level=0 only; AArch64 under QEMU (virt, Cortex-A57) in one approved configuration; a pair comes from one Monarch test, as Monarch starts the target once per test. The trace is from QEMU, an emulator and not the target; butterfly is not a qualified tool."
+
+[[row]]
 id = "rust.panic-path-measured"
 area = "language"
 group = "Rust"
