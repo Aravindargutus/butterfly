@@ -173,6 +173,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "toml",
 ]
@@ -203,6 +204,18 @@ name = "butterfly-model"
 version = "0.2.0"
 dependencies = [
  "butterfly-testsupport",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "butterfly-omcdc"
+version = "0.2.0"
+dependencies = [
+ "butterfly-omcdc",
+ "gimli",
+ "object",
  "serde",
  "serde_json",
  "sha2",

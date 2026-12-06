@@ -367,9 +367,9 @@ by any hosted run.
 <!-- butterfly:matrix -->
 <!-- Generated from support/matrix.toml by scripts/showcase/matrix-docs.cjs. Do not edit by hand. -->
 
-92 rows from [`support/matrix.toml`](support/matrix.toml), which a test checks textually against the examples, evidence lines and proof tests they name: **22 supported**, **61 handled with caveats**, **9 not supported**. The caveat column is the point of the table: a row says what was shown, on which example, and what was not. The [showcase](docs/showcase/index.html) renders the same rows beside what each feature looks like.
+93 rows from [`support/matrix.toml`](support/matrix.toml), which a test checks textually against the examples, evidence lines and proof tests they name: **22 supported**, **62 handled with caveats**, **9 not supported**. The caveat column is the point of the table: a row says what was shown, on which example, and what was not. The [showcase](docs/showcase/index.html) renders the same rows beside what each feature looks like.
 
-<details><summary><b>language</b> — 49 rows: 9 supported, 35 with caveats, 5 not supported</summary>
+<details><summary><b>language</b> — 50 rows: 9 supported, 36 with caveats, 5 not supported</summary>
 
 | what | state | caveat, or why it is not supported | example | proof |
 |---|---|---|---|---|
@@ -417,6 +417,7 @@ by any hosted run.
 | Dispatch through a table of fn pointers<br><code>rust.fn-pointer-table</code> | Handled, with caveats | The call is an indirect-branch gap whose candidates are the functions its caller takes the address of and those held in any data it reads, each table read as far as its symbol extends; here the caller takes no address, so they are the table's. An ELF symbol has a size, so on x86-64 Linux they are exactly the three; a Mach-O symbol has none, so on macOS the table is read up to the next data symbol and the candidates take in the std vtables after it. That the table's entries are among them, and are held by the table, is asserted on macOS/AArch64 and x86-64 Linux only. In a position-independent ELF image the table's words are `R_*_RELATIVE` relocations the file holds as zero; they are read through the relocation, and until #325 G1 they were not, so on Linux the call had no candidates. | `rust-lib` | `crates/ingest/tests/e2e_rust_constructs.rs::the_task_table_dispatch_is_an_indirect_call` |
 | A `no_std`, `no_main` bare-metal image (aarch64-unknown-none-softfloat), analysed beside a host build of the same crate<br><code>rust.no-std-bare-metal</code> | Handled, with caveats | Verified locally, not in hosted CI, and only on a host that has QEMU (see feature.measured-coverage). A bare-metal image has no filesystem to write a profile to, so the source coverage comes from an instrumented host build and is matched to the target image by demangled name: sound only while both compile the same source the same way, and anything behind cfg(target_os = "none") has no projection at all. Tracked in #164. | `rust-qemu` | `crates/ingest/tests/e2e_rust_qemu.rs::a_qemu_trace_yields_measured_instruction_and_outcome_coverage` |
 | The Level A route: object-level branch outcomes measured from a trace, where rustc supplies no MC/DC<br><code>rust.level-a-route</code> | Handled, with caveats | Verified locally, not in hosted CI, and only on a host that has QEMU (see feature.measured-coverage). Measured object branch outcomes are not MC/DC: whether they satisfy objective 5 for a given compiler and options is the argument CAST-17 describes, and it is the applicant's to make. The trace is from QEMU, an emulator and not the target, on one CPU; butterfly is not a qualified tool. Tracked in #164. | `rust-qemu` | `crates/ingest/tests/e2e_rust_qemu.rs::the_trace_confirms_what_was_never_run` |
+| Object-code MC/DC: unique-cause and masking pairs measured from a QEMU trace, bound to a Monarch test<br><code>rust.object-mcdc</code> | Handled, with caveats | The example is not built in CI: its tests build it themselves and need qemu-system-aarch64 11.0.3 with plugins and the plugin header, and the campaign a Monarch checkout with --evidence (MONARCH_DIR); without them they print SKIPPED. Verified on AArch64 macOS and Linux hosts. A library with tests only: no butterfly command, report section or viewer tab. Each decision is described to the mapper (source line, columns, comparison); Rust at -Copt-level=0 only; AArch64 under QEMU (virt, Cortex-A57) in one approved configuration; a pair comes from one Monarch test, as Monarch starts the target once per test. The trace is from QEMU, an emulator and not the target; butterfly is not a qualified tool. | `object-mcdc` | `crates/omcdc/tests/monarch_campaign.rs::one_monarch_test_proves_a_decision_in_one_start` |
 | Bounds- and overflow-check panic paths: projected covered by their line, measured never executed<br><code>rust.panic-path-measured</code> | Handled, with caveats | Verified locally, not in hosted CI, and only on a host that has QEMU (see feature.measured-coverage). At -Copt-level=0 only. The trace shows the panic paths did not run; it does not show whether they need to be, so they remain object code with no source counterpart for a reviewer to account for (see rust.runtime-check for their classification). Tracked in #164. | `rust-qemu` | `crates/ingest/tests/e2e_rust_qemu.rs::the_trace_contradicts_the_projection_on_the_panic_paths` |
 | An indirect call through a fn-pointer table, resolved to the targets a trace actually reached<br><code>rust.indirect-call-measured</code> | Handled, with caveats | Verified locally, not in hosted CI, and only on a host that has QEMU (see feature.measured-coverage). The measured targets are those of one traced campaign, not the set the call can reach: a candidate the trace never reached (cmd_hold here) stays address-taken, not proven unreachable. Tracked in #164. | `rust-qemu` | `crates/ingest/tests/e2e_rust_qemu.rs::the_trace_confirms_what_was_never_run` |
 | Generic functions and their monomorphised copies<br><code>rust.generics</code> | Handled, with caveats | Each copy (`limit::<i32>`, `limit::<u64>`) is a function of its own, with its own symbol, branch record, line figures and object-code projection. The file's source view is the sum over the copies, as llvm-cov makes it: a line reads covered there if any copy ran it. Copies that share one name (the same crate built twice) are merged into one function instead. | `rust-constructs` | `crates/ingest/tests/rust_constructs.rs::each_monomorphised_copy_is_projected_from_its_own_record` |
@@ -649,6 +650,57 @@ knowable from such a list); a requirement implemented but exercised by no
 test; and functions carrying no requirement tag at all — the §6.4.4.3.c
 question. `examples/c-per-test` demonstrates all three, one of each, by
 design.
+
+### Per-test coverage from a Monarch run
+
+```sh
+butterfly ingest build --source-root . \
+  --monarch-results monarch.jsonl --monarch-profiles coverage-profiles
+```
+
+A Monarch run made with `--coverage-profiles DIR` keeps each test's LLVM profile in
+a directory of its own and records it in the results file with its size,
+SHA-256, and whether it can be trusted; Monarch measures nothing. Given that
+directory (or a copy of it), Butterfly makes the coverage itself, with the
+`llvm-profdata` and `llvm-cov` the operator chooses: `--llvm-bin`, then
+`BUTTERFLY_LLVM_BIN`, then `LLVM_BIN`, then the local toolchains Butterfly
+discovers. They must be those of the compiler that wrote the profiles, as
+llvm-profdata refuses a raw profile of another format version. The
+`llvm_bin` a build's build-info records is data from the build under
+analysis: compared with the tools run and noted when it differs, never run.
+The tools are recorded with their version and SHA-256, with every profile,
+in provenance:
+
+- **The aggregate** is the merge of every profile that was collected, whose
+  process exited, and that is the file the record names. It is the coverage
+  every count in the evidence comes from, so the build directory supplies no
+  coverage export, and `--tests` is not given. The profiles are given to
+  `llvm-profdata` in a list file, so a large run is not limited by the
+  host's command-line length.
+- **Each test's own coverage** comes from its profile alone, attributed as a
+  test run named by the Monarch test's identity, when the profile is also
+  fork-free: a process created by `fork` keeps the test's profile name and
+  can write into it. Every such test is credited whatever its verdict; the
+  requirements matrix and the report show the verdict beside it.
+- **A profile belongs to its test** only when its path is exactly
+  `<sha256 of the test's identity>/<pid>.profraw` inside DIR, opened through
+  DIR and the test's directory with no link followed at either, read once,
+  and checked against the recorded size and digest before the tools see
+  those same bytes. The coverage binary is likewise exported from the
+  snapshot whose digest binds the run. One that is not used keeps its reason:
+  `absent`, `unreadable`, `not-exited`, `fork-free-not-established` (Monarch
+  did not establish that no fork occurred), `digest-mismatch`,
+  `missing-file`, or `wrong-path`.
+- **Bound to this build.** A coverage run's executable is the instrumented
+  binary its coverage is exported from, which Butterfly never analyses as
+  object code; so the run is bound when Monarch's executable is that
+  coverage binary (in the build directory, by SHA-256) and its commit is the
+  source revision.
+
+Refused, naming why: a run that recorded no profiles, one with no usable
+profile (with each test's reason; no evidence is written), one not bound to
+the build, profile records that disagree with each other, and the
+combination with `--tests` or a build coverage export.
 
 ## What to test next
 
@@ -1003,7 +1055,13 @@ looser matches. A `file::id` claim whose ID Monarch ran in another file, or
 names a test Monarch did not execute (for which it records no file), is
 listed as not checked (`monarch-file-unverified`). Monarch answers
 whether a test ran, cites the requirement and passed, not which lines it
-executed; that still needs per-test coverage.
+executed; that needs per-test coverage, which a Monarch run made with
+`--coverage-profiles` supplies through `--monarch-profiles` (see
+*Per-test coverage from a Monarch run*). Where the evidence has per-test
+coverage but none for a claimed test that Monarch ran, as when its profile
+was not attributed, the test's verdict is still checked and its reach is
+listed as not checked (`test-reach-not-checked`, with the profile's
+reason): a passing verdict alone does not make the requirement agree.
 
 A tag is checked against the document as well as the document against the
 tags: code claiming a requirement nobody wrote down is as much a hole in the

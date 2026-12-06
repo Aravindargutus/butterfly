@@ -79,6 +79,14 @@ enum Cmd {
         /// verdicts to record beside the coverage. Read whole or refused.
         #[arg(long = "monarch-results")]
         monarch_results: Option<PathBuf>,
+        /// The coverage directory of the Monarch run in --monarch-results,
+        /// made with `--coverage-profiles`, or a copy of it. The run's
+        /// profiles become the coverage: butterfly merges them, with
+        /// version-matched llvm-profdata and llvm-cov, into the aggregate,
+        /// and exports each eligible test's on its own. The build directory
+        /// then supplies no coverage export, and --tests is not given.
+        #[arg(long = "monarch-profiles", requires = "monarch_results")]
+        monarch_profiles: Option<PathBuf>,
         /// Frozen analysis baseline to compare against (see `baseline`).
         #[arg(long)]
         baseline: Option<PathBuf>,
@@ -861,14 +869,25 @@ fn main() -> Result<()> {
             requirements,
             tests,
             monarch_results,
+            monarch_profiles,
             baseline,
             config,
             out,
         } => {
-            let mut opts = match dir {
-                Some(d) => butterfly_ingest::discover(&d)?,
-                None => butterfly_ingest::IngestOptions::default(),
+            let mut opts = match (dir, &monarch_profiles) {
+                // the run's profiles are the coverage, so the build directory
+                // need not hold an export (and must not, #20)
+                (Some(d), Some(_)) => {
+                    let (mut o, found) = butterfly_ingest::discover_artifacts(&d)?;
+                    if let Some(c) = found {
+                        o.coverage_json = c;
+                    }
+                    o
+                }
+                (Some(d), None) => butterfly_ingest::discover(&d)?,
+                (None, _) => butterfly_ingest::IngestOptions::default(),
             };
+            opts.monarch_profiles = monarch_profiles;
             if let Some(c) = coverage {
                 opts.coverage_json = c;
             }
@@ -905,10 +924,13 @@ fn main() -> Result<()> {
             if config.is_some() {
                 opts.config = config;
             }
-            if opts.coverage_json.as_os_str().is_empty() {
+            if opts.coverage_json.as_os_str().is_empty() && opts.monarch_profiles.is_none() {
                 anyhow::bail!("no coverage export given: pass a build directory or --coverage");
             }
-            eprintln!("coverage : {}", opts.coverage_json.display());
+            match &opts.monarch_profiles {
+                Some(p) => eprintln!("profiles : {}", p.display()),
+                None => eprintln!("coverage : {}", opts.coverage_json.display()),
+            }
             for o in &opts.objects {
                 eprintln!("object   : {}", o.display());
             }
