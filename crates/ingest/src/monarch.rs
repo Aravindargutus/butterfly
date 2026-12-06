@@ -14,7 +14,7 @@
 //! without its summary (Monarch could not finish writing it, or stopped on a
 //! failure of its test environment) has no verdict to show and is refused too.
 
-use butterfly_model::monarch::{Disposition, Execution, Input, TestResult, TestResults, TestStatus, MONARCH_SCHEMA};
+use butterfly_model::monarch::{CoverageProfile, CoverageProfiles, Disposition, Execution, Input, TestResult, TestResults, TestStatus, MONARCH_SCHEMA};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -70,6 +70,39 @@ fn counts_of(v: &Value) -> Result<[u64; 5], String> {
     Ok(out)
 }
 
+/// A test's `coverage_profile` (Monarch TOR-MON-294 to 298, 303). Its
+/// fields' agreement with each other and with the run is checked with the
+/// rest, in TestResults::check.
+fn profile(p: &Value) -> Result<CoverageProfile, String> {
+    Ok(CoverageProfile {
+        file: text(p, "file")?,
+        state: text(p, "state")?,
+        exited: flag(p, "exited")?,
+        other_files: count(p, "other_files")?,
+        fork_free: flag(p, "fork_free")?,
+        // an explicit null is absent, as for the other optional fields
+        bytes: p.get("bytes").filter(|v| !v.is_null()).map(|_| count(p, "bytes")).transpose()?,
+        sha256: opt_text(p, "sha256")?,
+        reason: opt_text(p, "reason")?,
+    })
+}
+
+/// The header's and the summary's `coverage_profiles`: both or neither
+/// (Monarch TOR-MON-300 to 302).
+fn profiles_run(header: &Value, summary: &Value) -> Result<Option<CoverageProfiles>, String> {
+    match (header.get("coverage_profiles").filter(|v| !v.is_null()), summary.get("coverage_profiles").filter(|v| !v.is_null())) {
+        (None, None) => Ok(None),
+        (Some(h), Some(s)) => Ok(Some(CoverageProfiles {
+            directory: text(h, "directory").map_err(|e| format!("the header's coverage_profiles: {e}"))?,
+            collected: count(s, "collected").map_err(|e| format!("the summary's coverage_profiles: {e}"))?,
+            absent: count(s, "absent").map_err(|e| format!("the summary's coverage_profiles: {e}"))?,
+            unreadable: count(s, "unreadable").map_err(|e| format!("the summary's coverage_profiles: {e}"))?,
+        })),
+        (Some(_), None) => Err("the header records coverage_profiles, but the summary does not".into()),
+        (None, Some(_)) => Err("the summary records coverage_profiles, but the header does not".into()),
+    }
+}
+
 fn test(v: &Value) -> Result<TestResult, String> {
     let line = count(v, "line")?;
     Ok(TestResult {
@@ -97,6 +130,12 @@ fn test(v: &Value) -> Result<TestResult, String> {
                 })
             }
         },
+        coverage_profile: match v.get("coverage_profile") {
+            None | Some(Value::Null) => None,
+            Some(p) => Some(profile(p).map_err(|e| format!("coverage_profile: {e}"))?),
+        },
+        // Decided by ingest, from the profile files (#20).
+        coverage: None,
     })
 }
 
@@ -299,6 +338,7 @@ pub fn parse(bytes: &[u8], path: &str, sha256: &str) -> Result<TestResults, Stri
         tests,
         // Decided by ingest, which knows what was analysed (#17).
         binding: None,
+        coverage_profiles: profiles_run(&header, &summary).map_err(s)?,
     };
     // The summary's counts must be the test records' own.
     let executed = count(&summary, "executed").map_err(s)?;
