@@ -310,7 +310,7 @@ fn a_second_use_survives_a_call_or_passes_through_the_flags() {
     let e = second_use("bl\t0x100 <leaf>", "str\tw9, [x3]").unwrap_err();
     assert_eq!(e.code, "copy-unattributed", "{e:?}");
     assert!(e.detail.contains("str w9"), "{e:?}");
-    // A supervisor call may take x0-x8 as arguments.
+    // An instruction that names the shift's register reads it.
     let e = second_use("mov\tw9, w9", "nop").unwrap_err();
     assert_eq!(e.code, "copy-unattributed", "{e:?}");
     // A `cset` after the branch reads the mapped compare's flags: a second
@@ -338,6 +338,12 @@ fn a_second_use_survives_a_call_or_passes_through_the_flags() {
     let e = kept("w9", "lsr\tw10, w9, #0x1f", "str\tw10, [x3]").unwrap_err();
     assert_eq!(e.code, "copy-unattributed", "{e:?}");
     assert!(e.detail.contains("lsr w10"), "{e:?}");
+    // A supervisor call may take x0-x8 as arguments, without naming them
+    // (review of cb634ae: the case meant to show this named w9 instead).
+    let e = kept("w8", "svc\t#0x0", "nop").unwrap_err();
+    assert_eq!(e.code, "copy-unattributed", "{e:?}");
+    assert!(e.detail.contains("at the call at 0xc"), "{e:?}");
+    assert_eq!(kept("w9", "svc\t#0x0", "nop").unwrap().copies["f#neg"].len(), 1, "x9 is no argument");
     // Kept in x30, the result is read by the return itself.
     let e = kept("w30", "nop", "nop").unwrap_err();
     assert_eq!(e.code, "copy-unattributed", "{e:?}");
@@ -586,6 +592,9 @@ fn launch_args(extra: &[String], paused: bool) -> Vec<String> {
     args
 }
 
+/// An edit of a run's plan file ([`PLAN_EDIT`]).
+type PlanEdit = Box<dyn Fn(String) -> String>;
+
 thread_local! {
     /// Set by a test to have its next launch leave out -no-user-config.
     static WITHOUT_NO_USER_CONFIG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -594,6 +603,8 @@ thread_local! {
     /// Set by a test to have its next run started with the CPU stopped, and
     /// this run before the CPU is let go.
     static WHILE_PAUSED: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    /// Set by a test to have its next run's plan file edited.
+    static PLAN_EDIT: std::cell::RefCell<Option<PlanEdit>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The run itself: QEMU with the plugin, and the trace bound to its
@@ -615,7 +626,8 @@ fn run_bound(
     let plan = mapping.plan();
     let region = plan.image.clone().unwrap();
     let plan_file = dir.join(format!("{run}.plan"));
-    std::fs::write(&plan_file, plan.file_text()).unwrap();
+    let text = PLAN_EDIT.with(|e| e.borrow_mut().take()).map_or_else(|| plan.file_text(), |edit| edit(plan.file_text()));
+    std::fs::write(&plan_file, text).unwrap();
     let out = dir.join(format!("{run}.trace"));
     let _ = std::fs::remove_file(&out);
     let mut args = format!("{},plan={},boundary={boundary:x},text={:x}:{},out={},run={run}", plugin.display(), plan_file.display(), region.addr, region.len, out.display());
@@ -928,6 +940,18 @@ fn inventory_needs_established_sources_and_one_source_file() {
         assert_eq!(e.code, "inventory-incomplete", "{img}: {e:?}");
         assert!(e.detail.contains("sign_cold"), "{img}: {e:?}");
     }
+    // Columnless code on a condition's line is of unknown source, which a
+    // justification may cover, though the first pass, before the source is
+    // known, reads it as established (review of cb634ae).
+    let i = elf("S-col0");
+    let whole = justification(&i, "sign_cold");
+    // sign_cold's first instruction is the columnless one; its `ret` has a
+    // column, so it is not covered
+    let j = Exclusion { len: 4, sha256: i.code_digest(whole.addr, 4).unwrap(), ..whole };
+    // The justification is accepted; the copy inventory then finds the
+    // copy inlined there that no mapped evaluation accounts for.
+    let e = map_elf(&i, &od, &o0(), "signs.rs", &sign_spec(), std::slice::from_ref(&j)).unwrap_err();
+    assert_eq!(e.code, "copy-unattributed", "{e:?}");
     // A branchless copy the rows place on another line: the debug
     // information still lists sign_cold as a place `sign` was compiled into.
     let e = sign(&elf("S-moved")).unwrap_err();
@@ -1249,6 +1273,16 @@ fn a_separately_loaded_harness_and_the_trace_limit() {
     // a harness that stores into its own code (H-selfmod writes one
     // instruction back in place) leaves no trace either.
     assert!(run_qemu(&kernel, &tests_in, &loader, &m, &both, "harness-unguarded", &tests, &dir, &plugin, "").is_none());
+    // That is the check of the code that runs, not of the arguments (review
+    // of cb634ae): a plan and a guard that agree, and leave out the first
+    // word of the harness's code, where it starts, are refused when that
+    // word runs.
+    let (whole, narrow) = (format!("# harness-text {:x}:{}", text.addr, text.len), format!("{:x}:{}", text.addr + 4, text.len - 4));
+    assert_eq!(symbol(&tests_in, "_start"), text.addr, "the harness starts at its first word");
+    let edit = format!("# harness-text {narrow}");
+    PLAN_EDIT.with(|e| *e.borrow_mut() = Some(Box::new(move |t: String| t.replace(&whole, &edit))));
+    assert!(run_qemu(&kernel, &tests_in, &loader, &m, &both, "harness-narrowed", &tests, &dir, &plugin, &format!(",guard={narrow}")).is_none());
+    assert!(LAST_STDERR.with(|e| e.borrow().contains("is outside the verified code")), "refused for another reason");
     // This campaign executes only verified code. The writer must refuse a
     // mismatched configuration even when its excess permission is unused.
     let text = harness.text_region();
@@ -1260,6 +1294,7 @@ fn a_separately_loaded_harness_and_the_trace_limit() {
         ("repeated-flight", format!("{guard},text=40200000:4")),
     ] {
         assert!(run_qemu(&kernel, &tests_in, &loader, &m, &both, name, &tests, &dir, &plugin, &option).is_none(), "{name}");
+        assert!(LAST_STDERR.with(|e| e.borrow().contains("the executable ranges differ from the plan")), "{name}: refused for another reason");
     }
     let (selfmod_path, selfmod) = (sample().join("build/copies-H-selfmod.elf"), elf_of("H-selfmod").1);
     let ms = map_elf_with(&flight, &od, &o0(), "signs.rs", &sign_spec(), &[], Some(&selfmod)).unwrap();
@@ -1320,6 +1355,15 @@ fn a_separately_loaded_harness_and_the_trace_limit() {
     // One limit at both ends: with the environment at 1 MiB, `max_mb=2`
     // does not raise the writer's above what the ingest would refuse.
     assert!(run_qemu_at(&image, symbol(&image, "monarch_test_boundary"), &[], &m, &elf.segments(), "volume-1-2", &tests, &dir, &plugin, ",max_mb=2", Some("1")).is_none());
+    // Every max_mb= lowers the limit, not the last alone; a limit is a
+    // plain decimal number, never a signed one that wraps; and segments are
+    // complete, representable ranges (review of cb634ae).
+    assert!(run_qemu(&image, &image, &[], &m, &elf.segments(), "volume-1-then-2", &tests, &dir, &plugin, ",max_mb=1,max_mb=2").is_none(), "an earlier, lower limit was ignored");
+    for (n, extra) in [",max_mb=-18446744073709551615", ",max_mb=+2", ",seg=40000000:-18446744073709551615", ",seg=40000000:4096x"].iter().enumerate() {
+        assert!(run_qemu(&image, &image, &[], &m, &elf.segments(), &format!("bad-arg-{n}"), &tests, &dir, &plugin, extra).is_none(), "{extra}");
+        let refused = if extra.contains("max_mb") { "bad trace limit" } else { "seg=HEX:LEN" };
+        assert!(LAST_STDERR.with(|e| e.borrow().contains(refused)), "{extra}: refused for another reason");
+    }
     let size = std::fs::metadata(dir.join("volume-2.trace")).unwrap().len();
     assert!(size > 1 << 20 && size <= 2 << 20, "{size}");
     assert_eq!(flight_verdict(&rec, &m, &elf, Form::Masking).unwrap().proven, vec![true]);
@@ -1468,6 +1512,11 @@ fn plan_guards_cannot_authorize_board_startup_code() {
     let flight = elf_of("S").1;
     let harness = elf_of("H-board").1;
     let m = map_elf_with(&flight, &llvm("llvm-objdump"), &o0(), "signs.rs", &sign_spec(), &[], Some(&harness)).unwrap();
+    // Board code cannot be loaded beside the images at all: a second device,
+    // and a raw blob at an address, are refused at launch, before any guard
+    // is read, so no guard can make room for it. (That a guard which is not the plan's harness
+    // range is refused is shown with harness H, whose runs end without board
+    // code; review of cb634ae.)
     let board = dir.join("board-log.bin");
     std::fs::write(&board, 0xd65f03c0u32.to_le_bytes()).unwrap(); // ret
     let loader =
@@ -1478,6 +1527,7 @@ fn plan_guards_cannot_authorize_board_startup_code() {
     let enlarged = format!(",guard={:x}:{}", text.addr, 0x4020_0004 - text.addr);
     for (label, guards) in [("exact", exact.clone()), ("extra", format!("{exact},guard=40200000:4")), ("larger", enlarged), ("duplicate", format!("{exact}{exact}"))] {
         assert!(run_qemu(&kernel, &tests_in, &loader, &m, &segments, label, &[(1, "negative", "pass"), (2, "positive", "pass")], &dir, &plugin, &guards).is_none(), "{label}");
+        assert!(LAST_STDERR.with(|e| e.borrow().contains("the configuration cannot be established")), "{label}: refused for another reason");
     }
 }
 
@@ -1761,6 +1811,11 @@ fn only_a_qualified_configuration_is_reconstructed() {
         let none = run_bound(&image, boundary, &args(extra), &m, &elf.segments(), &format!("refused-{n}"), &tests, &dir, &plugin, "", None);
         assert!(none.is_none(), "{extra:?} left a trace");
         assert!(LAST_STDERR.with(|e| e.borrow().contains("butterfly-cond-trace: ")), "{extra:?}: refused by QEMU, not by the plugin");
+        // A second plugin is refused as such, not for the arguments it
+        // lacks (review of cb634ae).
+        if extra[0] == "-plugin" {
+            assert!(LAST_STDERR.with(|e| e.borrow().contains("more than one QEMU plugin")), "{extra:?}");
+        }
     }
     // Without -no-user-config QEMU also reads a default configuration file,
     // which can add devices and write guest memory whatever the command

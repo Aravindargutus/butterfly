@@ -151,8 +151,9 @@ fn cmn_flags_and_negative_constant_rewrites() {
     assert_eq!(check_rewrite(IntTy::I32, Rel::Ge, (-1i64) as u64, Rewrite::CmnImm { imm: 2, cc: Cc::Gt, width: 32 }), Ok(()));
     // The old model, `cmp` with a negated immediate, cannot even be encoded.
     assert_eq!(check_rewrite(IntTy::I32, Rel::Eq, (-8i64) as u64, Rewrite::CmpImm { imm: (-8i64) as u64, cc: Cc::Eq, width: 32 }), Err(RewriteError::NotEncodable));
-    // An addition's carry is not a subtraction's borrow: for unsigned x,
-    // `x >= 0xfffffff8` is not `cmn x, #8; hs` (that is "x + 8 carries").
+    // An addition's carry is not a subtraction's borrow, but for unsigned
+    // x, "x + 8 carries" is exactly `x >= 0xfffffff8`: `cmn x, #8; hs` is
+    // that compare, and not its negation.
     assert!(check_rewrite(IntTy::U32, Rel::Ge, 0xffff_fff8, Rewrite::CmnImm { imm: 8, cc: Cc::Hs, width: 32 }).is_ok());
     assert!(check_rewrite(IntTy::U32, Rel::Lt, 0xffff_fff8, Rewrite::CmnImm { imm: 8, cc: Cc::Hs, width: 32 }).is_err());
 }

@@ -280,9 +280,16 @@ fn owner(spec: &DecisionSpec, at: Option<(u32, u32)>) -> Result<Option<usize>, R
 /// straight-line code:
 /// - an instruction from [`FULL_GPR_WRITES`] whose destination is exactly
 ///   `w<reg>` or `x<reg>` is the definer: dominated;
-/// - any other instruction whose first operand is `w<reg>` or `x<reg>`
-///   refuses (a partial write such as `movk`/`bfi`, a compare such as
-///   `ccmp`, or something not modelled);
+/// - an instruction that names the register only where it is read (a store's
+///   data or address, a compare, a source operand of an instruction whose
+///   destinations [`dests`] knows) is walked past;
+/// - any other instruction that names it refuses: a partial write such as
+///   `movk`/`bfi`, a store-exclusive's status, an atomic's loaded value, a
+///   pair load's second register, or something not modelled (review of
+///   cb634ae: this list was once of the writes, and missed some); so does
+///   a base-register writeback, and any instruction that may use registers
+///   it does not name ([`explicit`]): `ld64b` writes x8–x15 naming x8
+///   alone, pointer authentication writes x30 or x17;
 /// - any branch, call (`bl*`, `blr*`, `svc`, `hvc`, `smc`), return or
 ///   exception return refuses: calls clobber x0–x18, and code after a `ret`
 ///   is not a successor of code before it;
@@ -296,7 +303,6 @@ fn owner(spec: &DecisionSpec, at: Option<(u32, u32)>) -> Result<Option<usize>, R
 /// Returns the first instruction of that straight-line run: the definer, or
 /// the function's entry.
 fn register_dominated(insns: &[Insn], at: usize, reg: u8, targets: &std::collections::BTreeSet<u64>) -> Option<usize> {
-    let names = [format!("w{reg}"), format!("x{reg}")];
     let mut j = at;
     while j > 0 {
         j -= 1;
@@ -305,33 +311,44 @@ fn register_dominated(insns: &[Insn], at: usize, reg: u8, targets: &std::collect
         if flow(d) != Flow::Next || matches!(m, "svc" | "hvc" | "smc" | "brk" | "hlt") {
             return None;
         }
-        let ops: Vec<&str> = d.ops.split(',').map(str::trim).collect();
-        let is_reg = |o: &str| names.iter().any(|n| n == o);
         // A base-register writeback (`[x0, #8]!`, `[x0], #8`) writes x0
         // whatever the instruction does with its first operand.
         let writeback = d.ops.replace(' ', "").contains(&format!("[x{reg}")) && (d.ops.trim_end().ends_with('!') || d.ops.contains("], "));
-        if writeback {
+        // An instruction that may use registers it does not name (`ld64b`
+        // writes x8–x15, `autiasp` x30, `autia1716` x17) refuses unless it
+        // is known to read only (review of cb634ae).
+        if writeback || !(explicit(d) || only_reads(m)) {
             return None;
         }
-        // Pair loads write their first two operands.
-        if (m.starts_with("ldp") || m.starts_with("ldnp") || m.starts_with("ldxp") || m.starts_with("ldaxp") || m.starts_with("casp")) && ops.iter().take(2).any(|o| is_reg(o)) {
-            return None;
+        let ops = gprs(&d.ops);
+        let n = dests(m);
+        if ops.iter().take(n).any(|(regs, bare)| *bare && regs.contains(&reg)) {
+            // A destination: the definer only if it is the one written in
+            // full and alone.
+            return (n == 1 && FULL_GPR_WRITES.contains(&m)).then_some(j);
         }
-        if ops.first().is_some_and(|o| is_reg(o)) {
-            // Stores read their first operand: not a definition, keep walking.
-            if m.starts_with("st") {
-                if targets.contains(&d.addr) {
-                    return None;
-                }
-                continue;
-            }
-            return FULL_GPR_WRITES.contains(&m).then_some(j);
+        if ops.iter().any(|(regs, _)| regs.contains(&reg)) && !(n > 0 || only_reads(m)) {
+            return None;
         }
         if targets.contains(&d.addr) {
             return None;
         }
     }
     (reg <= 7).then_some(0)
+}
+
+/// Whether `m` reads every general register it names and writes none: a
+/// plain or release store, a store-only atomic (`stadd`, `stsetl`, ...),
+/// a compare, or `nop`.
+fn only_reads(m: &str) -> bool {
+    const STORES: &[&str] = &[
+        "str", "stur", "strb", "sturb", "strh", "sturh", "stp", "stnp", "stlr", "stlrb", "stlrh", "stlur", "stlurb", "stlurh", "stllr", "stllrb", "stllrh", "sttr", "sttrb",
+        "sttrh",
+    ];
+    let lse = ["stadd", "stclr", "steor", "stset", "stsmax", "stsmin", "stumax", "stumin"]
+        .iter()
+        .any(|p| m.strip_prefix(p).is_some_and(|rest| matches!(rest, "" | "l" | "b" | "h" | "lb" | "lh")));
+    STORES.contains(&m) || lse || matches!(m, "cmp" | "cmn" | "tst" | "ccmp" | "ccmn" | "nop")
 }
 
 /// The general registers each comma-separated operand names: every `wN` or
@@ -1752,8 +1769,9 @@ impl ElfMapping {
 /// - Any candidate that does not map refuses the whole decision: its
 ///   uncertainty is never dropped.
 ///
-/// Inline chains are not read yet: an inlined copy is identified by its
-/// containing symbol and offsets.
+/// An inlined copy is identified by its containing symbol and offsets, and
+/// by its inline chain: every function instance the debug information says
+/// holds it, outermost first.
 pub fn map_elf(elf: &FlightElf, objdump: &std::path::Path, build: &BuildRecord, file: &str, spec: &DecisionSpec, excluded: &[Exclusion]) -> Result<ElfMapping, Refused> {
     map_elf_with(elf, objdump, build, file, spec, excluded, None)
 }
@@ -1831,7 +1849,14 @@ pub fn map_elf_with(
             if let Some((x, why)) = open.first() {
                 unknown.push(format!("{} ({} of {} instructions; {:#x}: {why})", f.symbol, open.len(), f.insns.len(), x.addr));
             }
-            if let Some((x, e)) = f.insns.iter().find_map(|x| Some((x, excluded.iter().find(|e| e.covers(x.addr) && unresolved(x.addr, source).is_none())?))) {
+            // Before the decision's source is known, a columnless row reads
+            // as established, though on a condition's line it is not; a
+            // justification covering one is judged on the second pass
+            // (review of cb634ae).
+            let maybe_unknown = |a: u64| source.is_none() && elf.line_of(a).is_some_and(|p| p.col == 0);
+            if let Some((x, e)) =
+                f.insns.iter().find_map(|x| Some((x, excluded.iter().find(|e| e.covers(x.addr) && unresolved(x.addr, source).is_none() && !maybe_unknown(x.addr))?)))
+            {
                 return refuse(
                     "justification-invalid",
                     format!(
@@ -1980,9 +2005,19 @@ pub fn map_elf_with(
     // generic arguments (two functions can be declared on one line).
     let key = |n: &'_ crate::elf::Instance| (n.file.clone(), n.line, n.name.split('<').next().unwrap_or("").to_string());
     let mut home: Option<(String, u32, String)> = None;
+    // The instance each copy is in: the innermost that holds it. A function
+    // inlined into itself holds its inner copy's code too, but not its own
+    // evaluation; of two the same size, the inner comes later in the debug
+    // information's order (review of cb634ae).
+    let mut holding = std::collections::BTreeSet::new();
     for (copy, addrs) in &placed {
-        let at = elf.instances().iter().filter(|n| n.file == source && n.line <= line && addrs.iter().all(|&a| n.contains(a))).min_by_key(|n| n.size());
-        let Some(at) = at else {
+        let at = elf
+            .instances()
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.file == source && n.line <= line && addrs.iter().all(|&a| n.contains(a)))
+            .min_by_key(|&(i, n)| (n.size(), std::cmp::Reverse(i)));
+        let Some((i, at)) = at else {
             return refuse(
                 "inventory-incomplete",
                 format!("the debug information names no function of {source} holding copy {copy}: the other places that function was compiled into cannot be listed"),
@@ -1994,13 +2029,24 @@ pub fn map_elf_with(
             }
             _ => home = Some(key(at)),
         }
+        holding.insert(i);
     }
     let symbol_at = |a: u64| functions.iter().find(|f| f.insns.iter().any(|x| x.addr == (a & !3))).map_or("?", |f| f.symbol.as_str());
-    for n in elf.instances() {
+    for (i, n) in elf.instances().iter().enumerate() {
         let start = n.ranges[0].0;
         // An instance whose declaration cannot be read, in a unit that does
-        // not name the decision's source, is no instance of its function.
-        if n.file.is_empty() && !excluded.iter().any(|e| e.covers(start)) && elf.unit_names(start, &source) != Some(false) {
+        // not name the decision's source, is no instance of its function;
+        // nor is one a justification covers. Every instruction of every range
+        // is judged, not its start alone, and so is the unit a declaration in
+        // another unit is in (review of cb634ae).
+        let justified = n.ranges.iter().all(|&(a, b)| (a & !3..b).step_by(4).all(|x| excluded.iter().any(|e| e.covers(x))));
+        let text = elf.text_region();
+        let in_text = |&(a, b): &(u64, u64)| (a.max(text.addr) & !3..b.min(text.addr + text.len)).step_by(4);
+        // The range's start too, where its own unit is recorded, though it
+        // may lie before `.text`.
+        let elsewhere = n.ranges.iter().any(|r| in_text(r).chain([r.0 & !3]).any(|x| elf.unit_names(x, &source) != Some(false)))
+            || n.declared_in.is_some_and(|o| elf.declaring_unit_names(o, &source) != Some(false));
+        if n.file.is_empty() && !justified && elsewhere {
             return refuse(
                 "inventory-incomplete",
                 format!(
@@ -2009,7 +2055,7 @@ pub fn map_elf_with(
                 ),
             );
         }
-        if home.as_ref() == Some(&key(n)) && !placed.iter().any(|(_, addrs)| addrs.iter().any(|&a| n.contains(a))) {
+        if home.as_ref() == Some(&key(n)) && !holding.contains(&i) {
             return refuse(
                 "copy-unattributed",
                 format!("{} (line {}) was also compiled into {} at {start:#x}, and no mapped copy of the decision is there: its evaluation is not where the line table places the condition", n.name, n.line, symbol_at(start)),

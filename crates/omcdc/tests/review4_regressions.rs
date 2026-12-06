@@ -112,13 +112,16 @@ fn merge_image_check_covers_roles_and_captures() {
     let before = a.digest();
     assert!(a.merge(plan("x#1", &"aa".repeat(32))).is_err());
     assert_eq!(a.digest(), before);
-    // (B) an imaged plan, then roles and a capture without image.
+    // (B) an imaged plan, then roles and a capture without image, at an
+    // address of their own, so that only the missing image refuses them
+    // (review of cb634ae: at 0x10 the capture conflicted with b's).
     let mut b = plan("b#0", &"aa".repeat(32));
     let mut c = Plan::default();
-    c.add(0x10, Role::Outcome { copy: "b#0".into(), value: ValueFn::Const(true), reg: 0, sp_delta: 0 });
-    c.capture.insert(0x10, 7);
+    c.add(0x50, Role::Outcome { copy: "b#0".into(), value: ValueFn::Const(true), reg: 0, sp_delta: 0 });
+    c.capture.insert(0x50, 7);
     let before = b.digest();
-    assert!(b.merge(c).is_err());
+    let e = b.merge(c).unwrap_err();
+    assert!(e.0.contains("without an image"), "{e:?}");
     assert_eq!(b.digest(), before);
     // An implicit x0 capture conflicts with an explicit x7 at the same address.
     let mut d = plan("d#0", &"aa".repeat(32));

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Draft E, the candidate requirements baseline. Nothing is implemented. External review of draft D (`object-mcdc-review-D.md`) added the acceptance cases H73–H88 and required six changes. Review of draft E (`object-mcdc-review-E.md`) approved the §11 prototype and required three corrections. All are applied here. |
+| Status | Draft F, the candidate requirements baseline, with the §11 prototype in `crates/omcdc`. External review of draft D (`object-mcdc-review-D.md`) added the acceptance cases H73–H88 and required six changes. Review of draft E (`object-mcdc-review-E.md`) approved the §11 prototype and required three corrections. All are applied here. |
 | Branch | `feat/rust-object-mcdc` (local) |
 | Feature | Source-level MC/DC for Rust (and C), measured on the flight object code by observing each condition's value in an emulator |
 | Requirement IDs | `BF-OMCDC-…`, drafts here. Each moves to `docs/requirements/object-mcdc.toml` with its test, as the PR gate requires. |
@@ -25,7 +25,7 @@ This feature works without instrumentation:
 2. **Dynamic:** a QEMU plugin records that state, plus the values the
    conditions are computed from, as the requirements-based tests run.
 3. **Reconstruction:** the ingest rebuilds each evaluation's vector under source
-   short-circuit semantics and checks it four independent ways (§6.4) before giving credit.
+   short-circuit semantics and checks it five independent ways (§6.4) before giving credit.
 
 It applies to C, and to other compilers with usable DWARF *column*
 information. Column support is a prerequisite: without it every condition is
@@ -384,7 +384,7 @@ Applicants should expect idiomatic, pattern-heavy Rust to be largely `not-analys
 - **BF-OMCDC-074.** The viewer shows, per decision:
   - the verdict;
   - point maps with roles and every copy;
-  - the four checks;
+  - the five checks;
   - the vectors with their tests;
   - both forms.
 
@@ -592,7 +592,7 @@ A JSON header; fixed-size binary records, with a register vector sized by the pl
 1. Group records by key and object region (BF-OMCDC-050).
 2. Close each evaluation at its outcome point.
 3. Build the vector (051).
-4. Run the four checks (052).
+4. Run the five checks (052).
 5. Apply the credit conditions (053) and the test filter (055).
 6. Compute pairs for both forms (054).
 

@@ -268,18 +268,24 @@ fn h73_boundaries_close_evaluations_and_orphans_earn_nothing() {
 #[test]
 fn boundary_order_and_plan_violations_are_refused() {
     let r = results("run-1", &[(1, "P", "pass"), (2, "Q", "pass")]);
-    let bad: Vec<Vec<Record>> = vec![
-        vec![begin(2), end(2), begin(1), end(1), run_end()],                     // out of order
-        vec![begin(1), end(1), begin(1), end(1), run_end()],                     // repeated
-        vec![begin(3), end(3), run_end()],                                       // not in results
-        vec![begin(1), begin(2), end(2), run_end()],                             // nested begin
-        vec![begin(1), end(1)],                                                  // no run end
-        vec![begin(1), end(1), run_end(), begin(2)],                             // after run end
-        vec![begin(1), Record::point(0xdead, EL1, SP, &[0]), end(1), run_end()], // unplanned address
-        vec![Record::boundary(0x9999, Boundary::Begin(1)), end(1), run_end()],   // aliased boundary
+    // Each case is a whole trace but for the one violation it names, and is
+    // refused for that violation (review of cb634ae: a case missing ordinal
+    // 2 was refused for that alone, whatever it was meant to show).
+    let whole = vec![begin(1), end(1), begin(2), end(2), run_end()];
+    assert!(reconstruct(&plan(), BOUNDARY, &whole, &r).is_ok(), "the control");
+    let bad: Vec<(Vec<Record>, &str)> = vec![
+        (vec![begin(2), end(2), begin(1), end(1), run_end()], "out of order or repeated"),
+        (vec![begin(1), end(1), begin(1), end(1), begin(2), end(2), run_end()], "out of order or repeated"),
+        (vec![begin(1), end(1), begin(2), end(2), begin(3), end(3), run_end()], "ordinal 3 is not in the results"),
+        (vec![begin(1), begin(2), end(2), end(1), run_end()], "inside an open test window"),
+        (vec![begin(1), end(1), begin(2), end(2)], "no run-end boundary"),
+        (vec![begin(1), end(1), begin(2), end(2), run_end(), begin(2)], "after the run's end boundary"),
+        (vec![begin(1), Record::point(0xdead, EL1, SP, &[0]), end(1), begin(2), end(2), run_end()], "0xdead is not in the plan"),
+        (vec![Record::boundary(0x9999, Boundary::Begin(1)), end(1), begin(2), end(2), run_end()], "the plan's boundary is"),
     ];
-    for (i, recs) in bad.iter().enumerate() {
-        assert!(reconstruct(&plan(), BOUNDARY, recs, &r).is_err(), "case {i} must be refused");
+    for (i, (recs, why)) in bad.iter().enumerate() {
+        let e = reconstruct(&plan(), BOUNDARY, recs, &r).unwrap_err();
+        assert!(e.0.contains(why), "case {i} must be refused for {why:?}: {e:?}");
     }
 }
 
