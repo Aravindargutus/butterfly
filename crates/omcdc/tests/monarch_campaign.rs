@@ -11,12 +11,13 @@
 //! `MONARCH_DIR`, or `monarch-public` beside this repository. Without one
 //! the test prints SKIPPED.
 
+use butterfly_omcdc::campaign::{CampaignMapping, Declared, Outcome};
 use butterfly_omcdc::cc::{IntTy, Rel};
 use butterfly_omcdc::elf::FlightElf;
-use butterfly_omcdc::map::{map_elf, BuildRecord, CondSpec, DecisionSpec, ElfMapping};
-use butterfly_omcdc::monarch::{bind_monarch, Evidence, MANIFEST};
+use butterfly_omcdc::map::{map_elf, BuildRecord, CondSpec, DecisionSpec};
+use butterfly_omcdc::monarch::{bind_listing, bind_monarch, Evidence, MANIFEST};
 use butterfly_omcdc::pairs::Form;
-use butterfly_omcdc::reconstruct::reconstruct;
+use butterfly_omcdc::reconstruct::{reconstruct, CheckState, Plan};
 use butterfly_omcdc::verdict::flight_verdict;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -70,6 +71,16 @@ fn spec(source: &str) -> DecisionSpec {
     DecisionSpec { copy: "in_range#if".into(), text: "a && b".into(), conds: vec![cond((8, 12), Rel::Gt, 0), cond((17, 22), Rel::Lt, 10)] }
 }
 
+/// The second decision of the example, `x < 0 || y > 5`.
+fn band_spec(source: &str) -> DecisionSpec {
+    let line = source.lines().position(|l| l.contains("if x < 0 || y > 5")).unwrap() as u32 + 1;
+    DecisionSpec {
+        copy: "in_band#if".into(),
+        text: "a || b".into(),
+        conds: vec![CondSpec { line, cols: (8, 12), ty: IntTy::I32, rel: Rel::Lt, k: 0 }, CondSpec { line, cols: (17, 21), ty: IntTy::I32, rel: Rel::Gt, k: 5 }],
+    }
+}
+
 /// Build the campaign's image with Monarch at `monarch`, in `dir`.
 fn build_image(monarch: &Path, dir: &Path, features: &[&str]) -> PathBuf {
     let example = repo().join("examples/object-mcdc");
@@ -77,7 +88,7 @@ fn build_image(monarch: &Path, dir: &Path, features: &[&str]) -> PathBuf {
     std::fs::create_dir_all(&krate).unwrap();
     let manifest = format!(
         "[package]\nname = \"omcdc-monarch-campaign\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[[bin]]\nname = \"campaign\"\npath = \"{main}\"\ntest = false\nbench = false\n\n\
-         [features]\ndrop_tf = []\n\n[dependencies]\nmonarch-test = {{ path = \"{m}/crates/monarch-test\", default-features = false, features = [\"target\"] }}\n\
+         [features]\ndrop_tf = []\npanic_test = []\n\n[dependencies]\nmonarch-test = {{ path = \"{m}/crates/monarch-test\", default-features = false, features = [\"target\"] }}\n\
          monarch-target = {{ path = \"{m}/crates/monarch-target\", features = [\"panic-handler\"] }}\n\n[profile.dev]\npanic = \"abort\"\n\n[workspace]\n",
         main = example.join("monarch/src/main.rs").display(),
         m = monarch.display()
@@ -117,10 +128,17 @@ struct Run {
     seconds: f64,
 }
 
-fn run_monarch(monarch_bin: &Path, image: &Path, mapping: &ElfMapping, elf: &FlightElf, plugin: &Path, dir: &Path, name: &str) -> Run {
+fn run_monarch(monarch_bin: &Path, image: &Path, plan: &Plan, elf: &FlightElf, plugin: &Path, dir: &Path, name: &str) -> Run {
+    run_monarch_expecting(monarch_bin, image, plan, elf, plugin, dir, name, true)
+}
+
+/// [`run_monarch`], for a run whose tests may not all pass (`all_pass`
+/// false: Monarch then exits with its failure status, and the run's
+/// evidence is still sealed).
+#[allow(clippy::too_many_arguments)]
+fn run_monarch_expecting(monarch_bin: &Path, image: &Path, plan: &Plan, elf: &FlightElf, plugin: &Path, dir: &Path, name: &str, all_pass: bool) -> Run {
     let evidence = dir.join(format!("evidence-{name}"));
     std::fs::create_dir_all(&evidence).unwrap();
-    let plan = mapping.plan();
     // The plan is part of the evidence: it is in the directory before the run.
     std::fs::write(evidence.join("plan.txt"), plan.file_text()).unwrap();
     let region = plan.image.clone().unwrap();
@@ -137,16 +155,20 @@ fn run_monarch(monarch_bin: &Path, image: &Path, mapping: &ElfMapping, elf: &Fli
     let runner = format!("qemu-system-aarch64 -M {} -cpu {} {RUNNER_OPTIONS} -kernel {{image}} -plugin {plugin_args}", common::MACHINE, common::CPU);
     let results = dir.join(format!("results-{name}.jsonl"));
     let began = Instant::now();
-    ok(
-        Command::new(monarch_bin)
-            .arg("--target-image")
-            .arg(image)
-            .args(["--target-runner", &runner, "--environment", "qemu-virt-cortex-a57", "--evidence"])
-            .arg(&evidence)
-            .arg("--results")
-            .arg(&results),
-        "the Monarch run",
-    );
+    let mut monarch = Command::new(monarch_bin);
+    monarch
+        .arg("--target-image")
+        .arg(image)
+        .args(["--target-runner", &runner, "--environment", "qemu-virt-cortex-a57", "--evidence"])
+        .arg(&evidence)
+        .arg("--results")
+        .arg(&results);
+    if all_pass {
+        ok(&mut monarch, "the Monarch run");
+    } else {
+        let out = monarch.output().unwrap();
+        assert!(!out.status.success(), "a run with a failing test fails:\n{}", String::from_utf8_lossy(&out.stdout));
+    }
     let seconds = began.elapsed().as_secs_f64();
     Run { results: std::fs::read(&results).unwrap(), manifest: std::fs::read(evidence.join(MANIFEST)).unwrap(), evidence, seconds }
 }
@@ -184,21 +206,24 @@ fn one_monarch_test_proves_a_decision_in_one_start() {
     let mapping = map_elf(&elf, &od, &o0, "monarch/src/main.rs", &spec(&source), &[]).expect("maps");
     assert_eq!(mapping.plan().copies["in_range#if"].len(), 1);
     assert_eq!(mapping.plan().boundary, elf.function("monarch_test_boundary").unwrap(), "the boundary is Monarch's own");
-    let run = run_monarch(&monarch_bin, &image, &mapping, &elf, &plugin, &dir, "full");
+    let run = run_monarch(&monarch_bin, &image, mapping.plan(), &elf, &plugin, &dir, "full");
     let evidence = Evidence::read(&run.manifest).unwrap();
-    assert_eq!(evidence.tests.len(), 2, "{:?}", evidence.tests);
-    let test = evidence.tests[0].id.clone();
-    assert!(test.ends_with("in_range_decides") && evidence.tests[1].id.ends_with("then_nothing"), "{:?}", evidence.tests);
-    let trace_name = format!("{}.trace", evidence.start(1));
+    // Three tests, each in its own start; their ordinals are Monarch's
+    // order, found by name.
+    assert_eq!(evidence.tests.len(), 3, "{:?}", evidence.tests);
+    let ordinal = |name: &str| evidence.tests.iter().find(|t| t.id.ends_with(name)).map(|t| t.ordinal as u32).unwrap_or_else(|| panic!("no test {name}: {:?}", evidence.tests));
+    let (r, nothing) = (ordinal("::in_range_decides"), ordinal("::then_nothing"));
+    let test = evidence.tests[r as usize - 1].id.clone();
+    let trace_name = format!("{}.trace", evidence.start(r));
     let trace = std::fs::read(run.evidence.join(&trace_name)).unwrap();
-    let bound = bind_monarch(&run.manifest, &run.results, 1, &trace_name, &trace, "plan.txt", mapping.plan()).expect("binds");
+    let bound = bind_monarch(&run.manifest, &run.results, r, &trace_name, &trace, "plan.txt", mapping.plan()).expect("binds");
     let rec = reconstruct(mapping.plan(), &bound, &qualified).expect("reconstructs");
     assert!(rec.contradicted.is_empty() && rec.incomplete.is_empty(), "{rec:?}");
     // Three evaluations, in the order the test makes them; each names the
     // Monarch test, at ordinal 1, as its witness.
     let seen: Vec<String> = rec.evaluations.iter().map(|e| e.values.iter().map(|v| v.value().map_or('-', |b| if b { 'T' } else { 'F' })).collect()).collect();
     assert_eq!(seen, ["TT", "TF", "F-"]);
-    assert!(rec.evaluations.iter().all(|e| e.id.test == test && e.id.ordinal == 1 && e.passed && e.traced), "{:?}", rec.evaluations);
+    assert!(rec.evaluations.iter().all(|e| e.id.test == test && e.id.ordinal == r && e.passed && e.traced), "{:?}", rec.evaluations);
     for form in [Form::UniqueCause, Form::Masking] {
         let fv = flight_verdict(&rec, &mapping, &elf, form).unwrap();
         assert_eq!((fv.proven.clone(), fv.exclusions.len()), (vec![true, true], 0), "{form:?}: {fv:?}");
@@ -215,9 +240,9 @@ fn one_monarch_test_proves_a_decision_in_one_start() {
     }
     // The second boot binds by itself, and reaches no evaluation: a boot
     // never lends its witnesses to another.
-    let second_name = format!("{}.trace", evidence.start(2));
+    let second_name = format!("{}.trace", evidence.start(nothing));
     let second = std::fs::read(run.evidence.join(&second_name)).unwrap();
-    let b2 = bind_monarch(&run.manifest, &run.results, 2, &second_name, &second, "plan.txt", mapping.plan()).expect("the second boot binds");
+    let b2 = bind_monarch(&run.manifest, &run.results, nothing, &second_name, &second, "plan.txt", mapping.plan()).expect("the second boot binds");
     let rec2 = reconstruct(mapping.plan(), &b2, &qualified).unwrap();
     assert!(rec2.evaluations.is_empty());
     assert_eq!(flight_verdict(&rec2, &mapping, &elf, Form::Masking).unwrap().proven, vec![false, false]);
@@ -232,23 +257,35 @@ fn one_monarch_test_proves_a_decision_in_one_start() {
         serde_json::to_vec(&e).unwrap()
     };
     let entry = |ordinal: u64, id: &str| butterfly_omcdc::monarch::EvidenceTest { ordinal, id: id.to_string() };
-    let (first_id, second_id) = (evidence.tests[0].id.clone(), evidence.tests[1].id.clone());
+    let all: Vec<_> = evidence.tests.clone();
+    let n = all.len() as u64;
+    let last = all[all.len() - 1].id.clone();
+    let with = |f: &dyn Fn(&mut Vec<butterfly_omcdc::monarch::EvidenceTest>)| {
+        let mut t = all.clone();
+        f(&mut t);
+        t
+    };
     let maps = [
-        ("missing", vec![entry(1, &first_id)]),
-        ("extra", vec![entry(1, &first_id), entry(2, &second_id), entry(3, &second_id)]),
-        ("duplicate", vec![entry(1, &first_id), entry(2, &second_id), entry(2, &second_id)]),
-        ("reordered", vec![entry(2, &second_id), entry(1, &first_id)]),
-        ("wrong id", vec![entry(1, &first_id), entry(2, "campaign::someone_else")]),
+        (
+            "missing",
+            with(&|t| {
+                t.pop();
+            }),
+        ),
+        ("extra", with(&|t| t.push(entry(n + 1, &last)))),
+        ("duplicate", with(&|t| t.push(entry(n, &last)))),
+        ("reordered", with(&|t| t.reverse())),
+        ("wrong id", with(&|t| *t.last_mut().unwrap() = entry(n, "campaign::someone_else"))),
     ];
     for (what, tests) in maps {
         let edited = reseal(Evidence { tests, ..evidence.clone() });
         assert!(Evidence::read(&edited).is_ok(), "{what}: the seal is valid");
-        let e = bind_monarch(&edited, &run.results, 1, &trace_name, &trace, "plan.txt", mapping.plan()).map(|_| ()).unwrap_err().0;
+        let e = bind_monarch(&edited, &run.results, r, &trace_name, &trace, "plan.txt", mapping.plan()).map(|_| ()).unwrap_err().0;
         assert!(e.contains("test map") || e.contains("ordinals 1 to"), "{what}: {e}");
-        println!("MAP {what}: ordinal 1 refused: {e}");
+        println!("MAP {what}: ordinal {r} refused: {e}");
     }
     // The unchanged map, sealed the same way, still binds.
-    assert!(bind_monarch(&reseal(evidence.clone()), &run.results, 1, &trace_name, &trace, "plan.txt", mapping.plan()).is_ok());
+    assert!(bind_monarch(&reseal(evidence.clone()), &run.results, r, &trace_name, &trace, "plan.txt", mapping.plan()).is_ok());
 
     // The configuration the campaign ran in, as its own trace header
     // records it, each digest checked against the binary it names.
@@ -267,7 +304,7 @@ fn one_monarch_test_proves_a_decision_in_one_start() {
     );
     let records = bound.trace().records.len();
     println!(
-        "MONARCH CAMPAIGN: 2 tests, 3 evaluations in the first; trace {} bytes ({} records); the list start left {} bytes; Monarch run {:.2} s",
+        "MONARCH CAMPAIGN: 3 tests, 3 evaluations in in_range_decides; trace {} bytes ({} records); the list start left {} bytes; Monarch run {:.2} s",
         trace.len(),
         records,
         std::fs::metadata(run.evidence.join(format!("{}.trace", evidence.start(0)))).map_or(0, |m| m.len()),
@@ -276,36 +313,132 @@ fn one_monarch_test_proves_a_decision_in_one_start() {
 
     // Another run of Monarch on the same image: its trace and its results
     // are of another invocation, and neither can stand in for this run's.
-    let again = run_monarch(&monarch_bin, &image, &mapping, &elf, &plugin, &dir, "again");
+    let again = run_monarch(&monarch_bin, &image, mapping.plan(), &elf, &plugin, &dir, "again");
     let other = Evidence::read(&again.manifest).unwrap();
     assert_ne!(other.invocation, evidence.invocation);
-    let other_name = format!("{}.trace", other.start(1));
+    let other_name = format!("{}.trace", other.start(r));
     let other_trace = std::fs::read(again.evidence.join(&other_name)).unwrap();
     let refused = |r: Result<_, butterfly_omcdc::trace::RunBinding>| r.map(|_: butterfly_omcdc::trace::Bound| ()).unwrap_err().0;
-    let e = refused(bind_monarch(&run.manifest, &again.results, 1, &trace_name, &trace, "plan.txt", mapping.plan()));
+    let e = refused(bind_monarch(&run.manifest, &again.results, r, &trace_name, &trace, "plan.txt", mapping.plan()));
     assert!(e.contains("results are not the ones"), "{e}");
-    let e = refused(bind_monarch(&run.manifest, &run.results, 1, &trace_name, &other_trace, "plan.txt", mapping.plan()));
+    let e = refused(bind_monarch(&run.manifest, &run.results, r, &trace_name, &other_trace, "plan.txt", mapping.plan()));
     assert!(e.contains("trace is not the"), "{e}");
-    let e = refused(bind_monarch(&run.manifest, &run.results, 1, &other_name, &other_trace, "plan.txt", mapping.plan()));
+    let e = refused(bind_monarch(&run.manifest, &run.results, r, &other_name, &other_trace, "plan.txt", mapping.plan()));
     assert!(e.contains("lists no file"), "{e}");
-    let e = refused(bind_monarch(&again.manifest, &run.results, 1, &other_name, &other_trace, "plan.txt", mapping.plan()));
+    let e = refused(bind_monarch(&again.manifest, &run.results, r, &other_name, &other_trace, "plan.txt", mapping.plan()));
     assert!(e.contains("results are not the ones"), "{e}");
     // The other run's own evidence binds, and proves the same.
-    let b2 = bind_monarch(&again.manifest, &again.results, 1, &other_name, &other_trace, "plan.txt", mapping.plan()).unwrap();
+    let b2 = bind_monarch(&again.manifest, &again.results, r, &other_name, &other_trace, "plan.txt", mapping.plan()).unwrap();
     assert_eq!(flight_verdict(&reconstruct(mapping.plan(), &b2, &qualified).unwrap(), &mapping, &elf, Form::Masking).unwrap().proven, vec![true, true]);
     // A manifest edited after sealing is refused.
     let edited = String::from_utf8(run.manifest.clone()).unwrap().replacen(&test, &format!("{test}x"), 1);
-    assert!(refused(bind_monarch(edited.as_bytes(), &run.results, 1, &trace_name, &trace, "plan.txt", mapping.plan())).contains("seal"));
+    assert!(refused(bind_monarch(edited.as_bytes(), &run.results, r, &trace_name, &trace, "plan.txt", mapping.plan())).contains("seal"));
+
+    // Several decisions, one campaign (object-mcdc-cli-and-viewer.md §4):
+    // both decisions mapped and their plans merged, traced in one Monarch
+    // run, each judged from its own test's start under the merged plan.
+    let (range, band) = (spec(&source), band_spec(&source));
+    let declared = |specs: &[&DecisionSpec]| specs.iter().map(|s| Declared { file: "monarch/src/main.rs".into(), spec: (*s).clone() }).collect::<Vec<_>>();
+    let campaign = CampaignMapping::map(&elf, &od, &o0, &declared(&[&range, &band]), &[]).expect("both decisions map");
+    let reversed = CampaignMapping::map(&elf, &od, &o0, &declared(&[&band, &range]), &[]).unwrap();
+    assert_eq!(campaign.plan().digest(), reversed.plan().digest(), "the order the decisions are declared in changes nothing");
+    // A declared decision that does not map is kept, refused, with its
+    // condition count; the plan is the others'.
+    let mut nowhere = band.clone();
+    nowhere.copy = "nowhere#if".into();
+    for c in &mut nowhere.conds {
+        c.line = 1;
+    }
+    let with_refused = CampaignMapping::map(&elf, &od, &o0, &declared(&[&range, &band, &nowhere]), &[]).unwrap();
+    assert!(matches!(with_refused.decisions().find(|d| d.0 == "nowhere#if"), Some((_, 2, Outcome::Refused(_)))));
+    assert_eq!(with_refused.plan().digest(), campaign.plan().digest());
+    let dup = CampaignMapping::map(&elf, &od, &o0, &declared(&[&range, &range]), &[]).unwrap_err();
+    assert_eq!(dup.code, "decision-duplicate");
+    let run = run_monarch(&monarch_bin, &image, campaign.plan(), &elf, &plugin, &dir, "campaign");
+    let evidence = Evidence::read(&run.manifest).unwrap();
+    for (name, id, other) in [("::in_range_decides", "in_range#if", "in_band#if"), ("::in_band_decides", "in_band#if", "in_range#if")] {
+        let o = evidence.tests.iter().find(|t| t.id.ends_with(name)).unwrap().ordinal as u32;
+        let tn = format!("{}.trace", evidence.start(o));
+        let tr = std::fs::read(run.evidence.join(&tn)).unwrap();
+        let bound = bind_monarch(&run.manifest, &run.results, o, &tn, &tr, "plan.txt", campaign.plan()).expect("binds");
+        let rec = reconstruct(campaign.plan(), &bound, &qualified).expect("reconstructs");
+        // The checks this start ran on the decision's copy, and on the other
+        // decision's copy, which it never reached.
+        let checks = |d: &str| campaign.plan().copies[d].iter().map(|c| rec.checks[c].clone()).collect::<Vec<_>>();
+        for c in checks(id) {
+            assert_eq!((&c.outcome, &c.path), (&CheckState::Passed(3), &CheckState::Passed(3)), "{id}: {c:?}");
+            assert!(matches!(c.entry, CheckState::Passed(_) | CheckState::Inapplicable(_)), "{id}: {c:?}");
+            assert!(matches!(c.template, CheckState::Inapplicable(_)), "{id}: {c:?}");
+            println!("CHECKS {id} in its own start: {c:?}");
+        }
+        for c in checks(other) {
+            assert!(matches!(c.outcome, CheckState::Unavailable(_)) && matches!(c.path, CheckState::Unavailable(_)), "{other}: {c:?}");
+        }
+        for form in [Form::UniqueCause, Form::Masking] {
+            assert_eq!(campaign.verdict(&rec, &elf, id, form).unwrap().proven, vec![true, true], "{id} {form:?}");
+            // The other decision is not evaluated in this test's start.
+            assert_eq!(campaign.verdict(&rec, &elf, other, form).unwrap().proven, vec![false, false], "{other} in {name}");
+        }
+        // The decision's own one-decision plan is not the plan this run was
+        // traced with, so the single-decision verdict refuses it.
+        assert!(butterfly_omcdc::verdict::flight_verdict(&rec, campaign.mapping(id).unwrap(), &elf, Form::Masking).is_err());
+        assert!(with_refused.verdict(&rec, &elf, "nowhere#if", Form::Masking).unwrap_err().contains("refused"));
+    }
+    println!("CAMPAIGN MAPPING: 2 decisions, 1 merged plan {}, both proven in their own starts", campaign.plan().digest());
+
+    // The listing start, ordinal 0 (object-mcdc-cli-and-viewer.md §6.2): it
+    // binds with no test record, in a qualified configuration, and gives no
+    // evaluations. bind_monarch has no test there to bind it to.
+    let listing_name = format!("{}.trace", evidence.start(0));
+    let listing = std::fs::read(run.evidence.join(&listing_name)).unwrap();
+    let l = bind_listing(&run.manifest, &run.results, &listing_name, &listing, "plan.txt", campaign.plan(), &qualified).expect("the listing binds");
+    assert_eq!((l.run_id.as_str(), l.configuration.as_str()), (evidence.start(0).as_str(), qualified[0].name.as_str()));
+    assert!(bind_monarch(&run.manifest, &run.results, 0, &listing_name, &listing, "plan.txt", campaign.plan()).unwrap_err().0.contains("no test with ordinal 0"));
+    assert!(bind_listing(&run.manifest, &run.results, &listing_name, &listing, "plan.txt", campaign.plan(), &[]).unwrap_err().0.contains("no qualified one"));
+    let first_name = format!("{}.trace", evidence.start(1));
+    let first = std::fs::read(run.evidence.join(&first_name)).unwrap();
+    assert!(bind_listing(&run.manifest, &run.results, &first_name, &first, "plan.txt", campaign.plan(), &qualified).unwrap_err().0.contains("not of this Monarch run's start"));
+
+    // A listing, passing tests and a panicked test in one run (§6.3): the
+    // panicked start binds, keeps its status and has its configuration
+    // checked, and is not reconstructed; the passing starts keep their own
+    // witnesses.
+    let image_p = build_image(&monarch, &dir, &["panic_test"]);
+    let elf_p = FlightElf::parse(&std::fs::read(&image_p).unwrap()).unwrap();
+    let campaign_p = CampaignMapping::map(&elf_p, &od, &o0, &declared(&[&range, &band]), &[]).expect("maps");
+    let run_p = run_monarch_expecting(&monarch_bin, &image_p, campaign_p.plan(), &elf_p, &plugin, &dir, "panic", false);
+    let evidence_p = Evidence::read(&run_p.manifest).unwrap();
+    let start_p = |name: &str| {
+        let o = evidence_p.tests.iter().find(|t| t.id.ends_with(name)).unwrap().ordinal as u32;
+        let tn = format!("{}.trace", evidence_p.start(o));
+        let tr = std::fs::read(run_p.evidence.join(&tn)).unwrap();
+        bind_monarch(&run_p.manifest, &run_p.results, o, &tn, &tr, "plan.txt", campaign_p.plan())
+    };
+    let listing_p = format!("{}.trace", evidence_p.start(0));
+    assert!(bind_listing(&run_p.manifest, &run_p.results, &listing_p, &std::fs::read(run_p.evidence.join(&listing_p)).unwrap(), "plan.txt", campaign_p.plan(), &qualified).is_ok());
+    let panicked = start_p("::panics_on_purpose").expect("a panicked start binds");
+    assert_eq!(panicked.results().records[0].status, "panic");
+    assert_eq!(panicked.configuration(&qualified).unwrap().name, qualified[0].name);
+    match reconstruct(campaign_p.plan(), &panicked, &qualified) {
+        Err(e) => println!("PANICKED START: not reconstructed; reconstruction would refuse it: {}", e.0),
+        Ok(r) => assert!(r.evaluations.iter().all(|e| !e.passed), "a panicked start's evaluations are never credited: {:?}", r.evaluations),
+    }
+    let passing = start_p("::in_range_decides").unwrap();
+    let rec = reconstruct(campaign_p.plan(), &passing, &qualified).expect("the passing start reconstructs");
+    for form in [Form::UniqueCause, Form::Masking] {
+        assert_eq!(campaign_p.verdict(&rec, &elf_p, "in_range#if", form).unwrap().proven, vec![true, true], "{form:?}");
+    }
 
     // Without the (true, false) call, `b < 10` has no pair: 1 of 2.
     let image = build_image(&monarch, &dir, &["drop_tf"]);
     let elf = FlightElf::parse(&std::fs::read(&image).unwrap()).unwrap();
     let mapping = map_elf(&elf, &od, &o0, "monarch/src/main.rs", &spec(&source), &[]).expect("maps");
-    let run = run_monarch(&monarch_bin, &image, &mapping, &elf, &plugin, &dir, "drop");
+    let run = run_monarch(&monarch_bin, &image, mapping.plan(), &elf, &plugin, &dir, "drop");
     let evidence = Evidence::read(&run.manifest).unwrap();
-    let trace_name = format!("{}.trace", evidence.start(1));
+    let r = evidence.tests.iter().find(|t| t.id.ends_with("::in_range_decides")).map(|t| t.ordinal as u32).unwrap();
+    let trace_name = format!("{}.trace", evidence.start(r));
     let trace = std::fs::read(run.evidence.join(&trace_name)).unwrap();
-    let bound = bind_monarch(&run.manifest, &run.results, 1, &trace_name, &trace, "plan.txt", mapping.plan()).unwrap();
+    let bound = bind_monarch(&run.manifest, &run.results, r, &trace_name, &trace, "plan.txt", mapping.plan()).unwrap();
     let rec = reconstruct(mapping.plan(), &bound, &qualified).unwrap();
     assert_eq!(rec.evaluations.len(), 2);
     for form in [Form::UniqueCause, Form::Masking] {

@@ -11,6 +11,9 @@ repository.workspace = true
 # against (#22), and the rule tying a Monarch profile to its test (#20).
 sha2.workspace = true
 serde.workspace = true
+# Object-code MC/DC: its pairs are re-checked against their form's rule on
+# every load (object_mcdc.rs).
+butterfly-omcdc = { path = "../omcdc" }
 
 [dev-dependencies]
 # round-tripping the model against Serde's own defaults

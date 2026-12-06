@@ -27,6 +27,26 @@ request, that is where to read the reasoning. A plain number is a pull
 request of the project's earlier repository; a linked number is an issue in
 this one.
 
+## [Unreleased]
+
+### Added
+
+- **Object-code MC/DC on the command line and in the evidence.**
+  `butterfly omcdc plugin` builds the QEMU trace plugin; `butterfly omcdc
+  plan` maps a project's declared decisions in a flight ELF and prepares a
+  campaign folder and the `--target-runner` value for `monarch --evidence`;
+  `butterfly omcdc configuration` prints the configuration a run recorded as
+  an approval entry; `butterfly ingest --object-mcdc` records the campaign's
+  object-code MC/DC, with an archive, and `butterfly omcdc replay`
+  re-derives it from that archive. The deciding policy is the project's
+  `[mcdc]` section (BF-OMCDC-070 to 085). The build's optimisation level
+  comes from `butterfly-rustc-record`, a Cargo `RUSTC_WRAPPER` that records
+  each rustc invocation without loss (`ingest --rustc-args`).
+
+### Changed
+
+- The evidence schema is `butterfly-evidence/2`; `/1` files are still read.
+
 ## [0.2.0] — unreleased
 
 The date is filled in when `v0.2.0` is tagged. Everything below is on `main`;

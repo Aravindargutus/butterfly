@@ -52,7 +52,9 @@ fn decision(line: u32, n: usize) -> Decision {
         col: 5,
         line_end: line,
         col_end: 30,
-        conditions: (0..n).map(|i| Condition { index: i, line, col: 5 + 10 * i as u32, true_count: 1, false_count: 1, independence_covered: false, pair: None }).collect(),
+        conditions: (0..n)
+            .map(|i| Condition { end: None, index: i, line, col: 5 + 10 * i as u32, true_count: 1, false_count: 1, independence_covered: false, pair: None })
+            .collect(),
         ..Default::default()
     }
 }

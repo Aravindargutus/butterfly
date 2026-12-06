@@ -24,6 +24,7 @@ pub mod impact;
 pub mod jumptable;
 pub mod monarch;
 pub mod monarch_cov;
+pub mod object_mcdc;
 pub mod objectcode;
 pub mod ozone;
 pub mod pertest;
@@ -114,6 +115,15 @@ pub struct IngestOptions {
     pub tests: Vec<PathBuf>,
     /// `.su` files from `-fstack-usage`.
     pub stack_usage: Vec<PathBuf>,
+    /// A Monarch campaign's evidence folder, planned by `butterfly omcdc
+    /// plan`: object-code MC/DC (object-mcdc-cli-and-viewer.md §4).
+    pub object_mcdc: Option<PathBuf>,
+    /// Where to write that campaign's archive (§7.2).
+    pub object_mcdc_archive: Option<PathBuf>,
+    /// The folder `butterfly-rustc-record` wrote the build's rustc
+    /// invocations into: what establishes the build's optimisation level
+    /// (BF-OMCDC-083).
+    pub rustc_args: Option<PathBuf>,
     /// Frozen analysis baseline to compare against (`butterfly baseline`).
     pub baseline: Option<PathBuf>,
     /// Project configuration (`butterfly.toml`): requirement-tag patterns.
@@ -397,6 +407,20 @@ struct Bound {
 /// placed at all (#248) -- is closed unread unless the operator passed
 /// `--allow-external-source`; a name that will not open, or that turns out
 /// not to be a regular file, is recorded and reported by the caller.
+/// Each source's identity as the containment check resolved it: the real
+/// path of the descriptor read, relative to the canonical root; none for a
+/// file outside it or with other names (review of be8cc98), and none at all
+/// without a `--source-root` the operator gave (BF-OMCDC-070).
+fn source_identities(bound: &Bound, root_given: bool) -> HashMap<String, PathBuf> {
+    bound
+        .read
+        .iter()
+        .filter(|_| root_given)
+        .filter(|(name, _)| !bound.outside.contains(name) && !bound.linked.iter().any(|(n, _)| n == *name))
+        .filter_map(|(name, (real, _))| Some((name.clone(), real.strip_prefix(&bound.root).ok()?.to_path_buf())))
+        .collect()
+}
+
 fn contained_sources(names: &[&str], source_root: Option<&Path>, allow_external: bool, limits: &limits::Limits) -> Result<Bound> {
     use std::io::Read;
 
@@ -952,14 +976,23 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     let tags = config.finder()?;
 
     // --- coverage --------------------------------------------------------
-    let cov_text = read_input(&opts.coverage_json, limits::Kind::Coverage, &lim, by_name(&opts.coverage_json, "--coverage"))?;
-    let mut cov_input = artifact("coverage-json", &opts.coverage_json, cov_text.as_bytes());
-    if let Some((dir, ..)) = &monarch_run {
-        // made here, in a private directory removed after ingest: named by
-        // what it is rather than by where it briefly was
-        cov_input.path = format!("llvm-cov export of the merged profiles in {}", dir.display());
-    }
-    inputs.push(cov_input);
+    // Object-code MC/DC alone needs no source coverage: an empty export
+    // stands in, and provenance says so. Coverage merged from a Monarch
+    // run's profiles stands in the export's place (#20).
+    let no_coverage = opts.coverage_json.as_os_str().is_empty() && opts.object_mcdc.is_some();
+    let cov_text = if no_coverage {
+        r#"{"data":[{"files":[],"functions":[],"totals":{}}],"type":"llvm.coverage.json.export","version":"2.0.1"}"#.to_string()
+    } else {
+        let t = read_input(&opts.coverage_json, limits::Kind::Coverage, &lim, by_name(&opts.coverage_json, "--coverage"))?;
+        let mut cov_input = artifact("coverage-json", &opts.coverage_json, t.as_bytes());
+        if let Some((dir, ..)) = &monarch_run {
+            // made here, in a private directory removed after ingest: named by
+            // what it is rather than by where it briefly was
+            cov_input.path = format!("llvm-cov export of the merged profiles in {}", dir.display());
+        }
+        inputs.push(cov_input);
+        t
+    };
     // Which front end: the export says which tool produced it, so this is
     // not a guess and not a flag the operator has to remember (#45).
     let cov = if gcov::looks_like(&cov_text) { gcov::parse(&cov_text)? } else { coverage::parse(&cov_text)? };
@@ -3346,6 +3379,8 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         baseline: None,
         changes: None,
         test_results,
+        object_mcdc: None,
+        mcdc_policy: None,
     };
     // Whether the Monarch results belong to this build: its objects, by
     // digest, and its source revision (#17).
@@ -3369,6 +3404,70 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         }
         if let Some(tr) = ev.test_results.as_mut() {
             tr.binding = Some(b);
+        }
+    }
+
+    // --- object-code MC/DC (object-mcdc-cli-and-viewer.md §4-§7) -----------
+    if let Some(dir) = &opts.object_mcdc {
+        let (Some(cp), Some(ct)) = (&cfg_path, &cfg_text) else {
+            anyhow::bail!("--object-mcdc needs the project's butterfly.toml (--config), with its [object_mcdc] section");
+        };
+        let results = opts.monarch_results.as_ref().ok_or_else(|| anyhow::anyhow!("--object-mcdc needs the campaign's Monarch results (--monarch-results)"))?;
+        let om = butterfly_omcdc::project::read_config(ct)?.object_mcdc.ok_or_else(|| anyhow::anyhow!("--object-mcdc: {} has no [object_mcdc] section", cp.display()))?;
+        let beside = |rel: &str| cp.parent().unwrap_or(Path::new(".")).join(rel);
+        let read = |p: &Path| std::fs::read(p).with_context(|| p.display().to_string());
+        let (folder, extra_names) = object_mcdc::read_folder(dir)?;
+        // The flight ELF: the object of this ingest whose digest the campaign
+        // pins.
+        let pinned = folder.get(butterfly_omcdc::tools::CAMPAIGN_FILE).and_then(|b| butterfly_omcdc::tools::CampaignRecord::read(b).ok()).map(|r| r.elf_sha256);
+        let mut image = None;
+        for o in &opts.objects {
+            let bytes = read(o)?;
+            if pinned.as_deref().is_some_and(|d| butterfly_omcdc::elf::FlightElf::parse(&bytes).is_ok_and(|e| e.digest() == d)) {
+                image = Some(bytes);
+            }
+        }
+        let inputs = object_mcdc::Inputs {
+            folder,
+            extra_names,
+            results: read(results)?,
+            sections: object_mcdc::sections_of(ct)?,
+            decisions: read(&beside(&om.decisions))?,
+            exclusions: om.exclusions.as_deref().map(|e| read(&beside(e))).transpose()?,
+            approvals: read(&beside(&om.approvals))?,
+            image,
+            rustc_args: opts.rustc_args.as_deref().map(object_mcdc::read_rustc_args).transpose()?,
+            functions: ev.functions.iter().map(|f| (f.id, f.name.clone(), f.mangled.clone())).collect(),
+        };
+        let objdump = match &opts.llvm_bin {
+            Some(b) => b.join("llvm-objdump"),
+            None => butterfly_omcdc::tools::default_objdump()
+                .ok_or_else(|| anyhow::anyhow!("--object-mcdc needs llvm-objdump: install the llvm-tools component, or pass --llvm-bin"))?,
+        };
+        let section = object_mcdc::collect(&inputs, &objdump)?;
+        if let Some(archive) = &opts.object_mcdc_archive {
+            let id = object_mcdc::write_archive(archive, &inputs)?;
+            anyhow::ensure!(id == section.campaign.archive_index_sha256, "the archive written is not the one the evidence names");
+        }
+        if no_coverage {
+            ev.provenance.caveats.push("No source coverage export was given: this evidence holds object-code MC/DC only, and no source function is analysed.".into());
+        }
+        // Each source's identity as the containment check resolved it: the
+        // real path of the descriptor read, relative to the canonical root;
+        // none for a file outside it or with other names (review of be8cc98).
+        // Only under the root the operator gave with --source-root: without
+        // one, no file's identity is established (BF-OMCDC-070; review of
+        // b9468c2), whatever the working directory.
+        let identity = source_identities(&bound, opts.source_root.is_some());
+        ev.provenance.caveats.extend(object_mcdc::disagreements(&ev, &section, &identity));
+        ev.object_mcdc = Some(section);
+    }
+    // The deciding policy, saved whenever the project wrote one, so the gate
+    // decides from the evidence alone (BF-OMCDC-076).
+    if let Some(ct) = &cfg_text {
+        let sections = butterfly_omcdc::project::read_config(ct)?;
+        if let Some(p) = object_mcdc::saved_policy(&sections, ev.object_mcdc.is_some()) {
+            ev.mcdc_policy = Some(p);
         }
     }
 
@@ -3923,6 +4022,7 @@ fn build_decision(m: &coverage::RawMcdc, branches: &[Branch]) -> Decision {
             true_count: b.map(|b| b.true_count).unwrap_or(0),
             false_count: b.map(|b| b.false_count).unwrap_or(0),
             independence_covered: m.condition_covered.get(i).copied().unwrap_or(false),
+            end: b.map(|b| (b.line_end, b.col_end)),
             pair: find_pair(&vectors, i),
         });
     }
@@ -4139,6 +4239,39 @@ mod tests {
     }
 
     use super::*;
+
+    /// The identities object-code MC/DC's file check relies on come from the
+    /// files ingest really read (review of 0440d16: the test of that check
+    /// built them by hand): an in-root file however spelt, never one read
+    /// from outside under --allow-external-source or one with other names,
+    /// and none without --source-root.
+    #[test]
+    fn a_source_has_an_identity_only_as_read_inside_the_root_it_was_given() {
+        let base = butterfly_testsupport::scratch_dir("source-identities");
+        let (root, outside) = (base.join("root"), base.join("elsewhere"));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("src/linked.rs"), "fn f() {}\n").unwrap();
+        std::fs::hard_link(root.join("src/linked.rs"), outside.join("other-name.rs")).unwrap();
+        std::fs::write(outside.join("ext.rs"), "fn g() {}\n").unwrap();
+        let name = |p: PathBuf| p.to_str().unwrap().to_string();
+        // one in-root file spelt three ways, the hard-linked one, and the
+        // one outside
+        let spellings = [name(root.join("src/main.rs")), name(root.join("./src/main.rs")), name(root.join("src/../src/main.rs"))];
+        let (linked, ext) = (name(root.join("src/linked.rs")), name(outside.join("ext.rs")));
+        let names: Vec<&str> = spellings.iter().chain([&linked, &ext]).map(String::as_str).collect();
+        let bound = contained_sources(&names, Some(&root), true, &limits::Limits::from_env()).unwrap();
+        assert!(bound.failed.is_empty(), "{:?}", bound.failed);
+        let ids = source_identities(&bound, true);
+        for n in &spellings {
+            assert_eq!(ids.get(n.as_str()), Some(&PathBuf::from("src/main.rs")), "{n}: {ids:?}");
+        }
+        assert!(bound.outside.contains(&ext) && !ids.contains_key(ext.as_str()), "read from outside: {ids:?}");
+        assert!(bound.linked.iter().any(|(n, _)| *n == linked) && !ids.contains_key(linked.as_str()), "it has another name: {ids:?}");
+        assert!(source_identities(&bound, false).is_empty(), "without --source-root, none");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     /// A block of one instruction per line in `lines`, the last carrying
     /// `last`, projected from `counts` (line -> count).

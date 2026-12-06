@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Dhakshnamoorthy Durgaraj
 
 mod builder;
+mod omcdc;
 mod run;
 
 use anyhow::{Context, Result};
@@ -27,6 +28,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Object-code MC/DC: build the trace plugin, plan a campaign, show a
+    /// run's configuration.
+    Omcdc {
+        #[command(subcommand)]
+        cmd: omcdc::OmcdcCmd,
+    },
     /// Parse compiler/coverage artifacts into an evidence database (JSON).
     Ingest {
         /// Build directory to auto-discover artifacts in (coverage export
@@ -87,6 +94,17 @@ enum Cmd {
         /// then supplies no coverage export, and --tests is not given.
         #[arg(long = "monarch-profiles", requires = "monarch_results")]
         monarch_profiles: Option<PathBuf>,
+        /// A Monarch campaign's evidence folder (planned by `butterfly omcdc
+        /// plan`): object-code MC/DC. Its archive is written beside the
+        /// output, as `<output>.archive`. With it, no coverage export is needed.
+        #[arg(long = "object-mcdc")]
+        object_mcdc: Option<PathBuf>,
+        /// The folder `butterfly-rustc-record` (Cargo's RUSTC_WRAPPER) wrote
+        /// the build's rustc invocations into, with BUTTERFLY_RUSTC_RECORD:
+        /// what establishes the build's optimisation level for
+        /// --object-mcdc. build-info.txt cannot record it without loss.
+        #[arg(long = "rustc-args")]
+        rustc_args: Option<PathBuf>,
         /// Frozen analysis baseline to compare against (see `baseline`).
         #[arg(long)]
         baseline: Option<PathBuf>,
@@ -315,6 +333,10 @@ enum Cmd {
         /// Floor on MC/DC conditions proven or justified, percent
         #[arg(long, value_parser = parse_pct)]
         min_mcdc: Option<f64>,
+        /// The project configuration (butterfly.toml): its [mcdc] policy must
+        /// be the one the evidence was ingested under (object-code MC/DC).
+        #[arg(long)]
+        config: Option<PathBuf>,
         /// Monarch results must be present and bound to this build: the
         /// executable and the source revision both match (#17).
         #[arg(long)]
@@ -855,6 +877,7 @@ fn read_sidecar_text(path: &std::path::Path) -> Result<String> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::Omcdc { cmd } => omcdc::run(cmd),
         Cmd::Ingest {
             dir,
             coverage,
@@ -870,6 +893,8 @@ fn main() -> Result<()> {
             tests,
             monarch_results,
             monarch_profiles,
+            object_mcdc,
+            rustc_args,
             baseline,
             config,
             out,
@@ -924,12 +949,21 @@ fn main() -> Result<()> {
             if config.is_some() {
                 opts.config = config;
             }
-            if opts.coverage_json.as_os_str().is_empty() && opts.monarch_profiles.is_none() {
+            if object_mcdc.is_some() {
+                opts.object_mcdc_archive = Some(out.with_extension("archive"));
+                opts.object_mcdc = object_mcdc;
+                opts.rustc_args = rustc_args;
+            }
+            if opts.coverage_json.as_os_str().is_empty() && opts.monarch_profiles.is_none() && opts.object_mcdc.is_none() {
                 anyhow::bail!("no coverage export given: pass a build directory or --coverage");
             }
             match &opts.monarch_profiles {
                 Some(p) => eprintln!("profiles : {}", p.display()),
+                None if opts.coverage_json.as_os_str().is_empty() => eprintln!("coverage : none (object-code MC/DC only)"),
                 None => eprintln!("coverage : {}", opts.coverage_json.display()),
+            }
+            if let Some(d) = &opts.object_mcdc {
+                eprintln!("omcdc    : {}", d.display());
             }
             for o in &opts.objects {
                 eprintln!("object   : {}", o.display());
@@ -1146,6 +1180,7 @@ fn main() -> Result<()> {
             min_lines,
             min_outcomes,
             min_mcdc,
+            config,
             require_test_results,
             max_requirements_without_passing_test,
             max_failed_requirements,
@@ -1157,6 +1192,76 @@ fn main() -> Result<()> {
             ev.validate().map_err(|e| anyhow::anyhow!("{}: inconsistent evidence — {e}", evidence.display()))?;
             ev.check_summary_derivation().map_err(|e| anyhow::anyhow!("{}: {e}", evidence.display()))?;
             let (res, _) = if no_resolutions { (butterfly_model::Resolutions::default(), None) } else { load_resolutions(&evidence, &ev, resolutions)? };
+            // The MC/DC policy (object-mcdc-cli-and-viewer.md §5): the one
+            // saved in the evidence decides. A project whose [mcdc] has
+            // changed since ingest fails.
+            let mut policy_breaches = Vec::new();
+            if let Some(cp) = &config {
+                let text = std::fs::read_to_string(cp).with_context(|| cp.display().to_string())?;
+                let sections = butterfly_omcdc::project::read_config(&text)?;
+                // By the rule ingest saved it by (review of 0440d16).
+                let now = butterfly_ingest::object_mcdc::saved_policy(&sections, ev.object_mcdc.is_some());
+                if now != ev.mcdc_policy {
+                    let show = |p: &Option<butterfly_model::object_mcdc::Policy>| match p {
+                        None => "none".to_string(),
+                        Some(p) => format!("source {}, form {}, threshold {:?}", p.source, p.form, p.threshold),
+                    };
+                    policy_breaches.push(butterfly_ingest::gate::Breach {
+                        kind: "policy-changed".into(),
+                        message: format!(
+                            "{}'s [mcdc] ({}) is not the policy this evidence was ingested under ({}): ingest again to judge under it",
+                            cp.display(),
+                            show(&now),
+                            show(&ev.mcdc_policy)
+                        ),
+                        function: None,
+                    });
+                }
+            }
+            // The threshold: --min-mcdc when given, else the saved policy's,
+            // for whichever source it selects. Either way it is said.
+            let saved_threshold = ev.mcdc_policy.as_ref().and_then(|p| p.threshold);
+            let min_mcdc = match (min_mcdc, saved_threshold) {
+                (Some(m), _) => {
+                    if ev.mcdc_policy.is_some() {
+                        eprintln!("mcdc     : threshold {m}% (--min-mcdc)");
+                    }
+                    Some(m)
+                }
+                (None, Some(t)) => {
+                    eprintln!("mcdc     : threshold {t}% (the saved [mcdc] policy)");
+                    Some(t)
+                }
+                (None, None) => None,
+            };
+            if let Some(p) = &ev.mcdc_policy {
+                if p.source == "object-trace" {
+                    match &ev.object_mcdc {
+                        None => eprintln!("mcdc     : the saved policy selects object-trace ({}), and this evidence holds none", p.form),
+                        Some(o) => match &o.deciding.unknown {
+                            Some(why) => eprintln!("mcdc     : object-trace ({}) fraction not attested: {why}", p.form),
+                            None => eprintln!(
+                                "mcdc     : object-trace ({}) decides: {}/{} conditions of {} declared decision(s), not reconciled against the build{}",
+                                p.form,
+                                o.deciding.numerator,
+                                o.deciding.denominator,
+                                o.decisions.len(),
+                                if o.deciding.conditionally_witnessed > 0 {
+                                    format!("; {} conditionally witnessed, not counted", o.deciding.conditionally_witnessed)
+                                } else {
+                                    String::new()
+                                }
+                            ),
+                        },
+                    }
+                } else {
+                    let (ok, total) = butterfly_ingest::gate::mcdc_counts(&ev, &res);
+                    eprintln!(
+                        "mcdc     : llvm decides: {ok}/{total} conditions proven or justified{}",
+                        if ev.object_mcdc.is_some() { "; the object-trace fraction is informational" } else { "" }
+                    );
+                }
+            }
 
             let th = butterfly_ingest::gate::Thresholds {
                 max_unresolved_gaps,
@@ -1182,6 +1287,8 @@ fn main() -> Result<()> {
                 eprintln!("note     : no thresholds given; nothing is gated");
             }
             let mut breaches = butterfly_ingest::gate::evaluate(&ev, &res, &th);
+            breaches.extend(policy_breaches);
+            let mut notes = Vec::new();
             if let Some(pp) = &no_regression {
                 let ptext = read_evidence_text(pp)?;
                 let prior: butterfly_model::Evidence = serde_json::from_str(&ptext).with_context(|| format!("{} is not a butterfly evidence file", pp.display()))?;
@@ -1201,12 +1308,22 @@ fn main() -> Result<()> {
                 // went looking for a sidecar the operator said not to look
                 // for (#213).
                 let (prior_res, _) = if no_resolutions { (butterfly_model::Resolutions::default(), None) } else { load_resolutions(pp, &prior, None)? };
+                notes = butterfly_ingest::gate::comparison_notes(&ev, &res, &prior, &prior_res);
                 breaches.extend(butterfly_ingest::gate::regressions(&ev, &res, &prior, &prior_res));
             }
 
             if json {
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "passed": breaches.is_empty(), "breaches": breaches }))?);
+                // `notes` only when a comparison gave some: the result object
+                // of every other run is unchanged.
+                let mut result = serde_json::json!({ "passed": breaches.is_empty(), "breaches": breaches });
+                if !notes.is_empty() {
+                    result["notes"] = serde_json::json!(notes);
+                }
+                println!("{}", serde_json::to_string_pretty(&result)?);
             } else {
+                for n in &notes {
+                    eprintln!("note     : {n}");
+                }
                 for b in &breaches {
                     eprintln!("BREACH  {:<18} {}", b.kind, b.message);
                 }
@@ -1952,6 +2069,22 @@ fn print_summary_with(ev: &butterfly_model::Evidence, res: &butterfly_model::Res
             b.functions_source_changed.len(),
             b.functions_object_changed.len()
         );
+    }
+    if let Some(o) = &ev.object_mcdc {
+        let d = &o.deciding;
+        let refused = o.decisions.iter().filter(|x| x.refused.is_some()).count();
+        match &d.unknown {
+            Some(why) => println!("omcdc      {} declared decision(s); no fraction attested: {why}", o.decisions.len()),
+            None => println!(
+                "omcdc      {}/{} conditions proven ({}, {} declared decision(s), {refused} refused){} · deciding source {}",
+                d.numerator,
+                d.denominator,
+                o.policy.form,
+                o.decisions.len(),
+                if d.conditionally_witnessed > 0 { format!(", {} conditionally witnessed", d.conditionally_witnessed) } else { String::new() },
+                o.policy.source
+            ),
+        }
     }
     if let Some(m) = &ev.measured {
         eprintln!(

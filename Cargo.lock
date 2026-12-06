@@ -167,6 +167,7 @@ dependencies = [
  "anyhow",
  "butterfly-ingest",
  "butterfly-model",
+ "butterfly-omcdc",
  "butterfly-testsupport",
  "butterfly-trace",
  "butterfly-view",
@@ -174,6 +175,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
  "toml",
 ]
@@ -184,6 +186,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "butterfly-model",
+ "butterfly-omcdc",
  "butterfly-testsupport",
  "cpp_demangle",
  "gimli",
@@ -203,6 +206,7 @@ dependencies = [
 name = "butterfly-model"
 version = "0.2.0"
 dependencies = [
+ "butterfly-omcdc",
  "butterfly-testsupport",
  "serde",
  "serde_json",
@@ -219,6 +223,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "toml",
 ]
 
 [[package]]

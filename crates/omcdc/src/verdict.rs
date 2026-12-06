@@ -246,8 +246,15 @@ impl FlightVerdict {
 ///   justification of code of unknown source, `proven` is all false and
 ///   the conditional result is `proven_if_accepted` (review of d5cef97).
 pub fn flight_verdict(rec: &Reconstruction, mapping: &ElfMapping, flight: &FlightElf, form: Form) -> Result<FlightVerdict, String> {
+    flight_verdict_under(rec, mapping, mapping.plan(), flight, form)
+}
+
+/// [`flight_verdict`], for a run traced with `plan`: the plan the
+/// reconstruction is bound to, which holds `mapping`'s decision unchanged
+/// (a campaign's merged plan, [`crate::campaign::CampaignMapping`]).
+pub(crate) fn flight_verdict_under(rec: &Reconstruction, mapping: &ElfMapping, plan: &Plan, flight: &FlightElf, form: Form) -> Result<FlightVerdict, String> {
     let decision = mapping.decision();
-    let dv = decision_verdict(mapping.plan(), decision, form, rec)?;
+    let dv = decision_verdict(plan, decision, form, rec)?;
     if mapping.elf_digest() != flight.digest() {
         return Err("the mapping is not of the flight ELF".into());
     }
@@ -258,19 +265,21 @@ pub fn flight_verdict(rec: &Reconstruction, mapping: &ElfMapping, flight: &Fligh
     // With a separately loaded harness: the flight ELF's, and that
     // harness's, and nothing else.
     let mut expected = flight.segments();
-    expected.extend(mapping.plan().harness.iter().flat_map(|h| h.segments.iter().cloned()));
+    expected.extend(plan.harness.iter().flat_map(|h| h.segments.iter().cloned()));
     expected.sort();
     if loaded != expected.as_slice() {
         return Err("flight identity unverified: the segments the run loaded are not the flight ELF's (BF-OMCDC-030); no flight credit".into());
     }
     let mut copies = BTreeMap::new();
-    for c in &mapping.plan().copies[decision] {
+    for c in &plan.copies[decision] {
         let symbol = mapping.symbol_of(c).ok_or_else(|| format!("copy {c} has no identity"))?.to_string();
         copies.insert(c.clone(), FlightCopy { symbol, matched: FlightMatch::Unique { traced: c.clone() }, status: Some(dv.status[c]), pairs: dv.per_copy[c].clone() });
     }
     let n = dv.proven.len();
     let proven_if_accepted: Vec<bool> = (0..n).map(|i| copies.values().all(|c: &FlightCopy| c.pairs[i].is_some())).collect();
-    let exclusions = mapping.excluded().to_vec();
+    // Conditional only on the exclusions the inventory relied on (plan
+    // §4.5): one that covered nothing the inventory examined changes nothing.
+    let exclusions = mapping.relied_on().to_vec();
     let proven = if exclusions.is_empty() { proven_if_accepted.clone() } else { vec![false; n] };
     Ok(FlightVerdict {
         decision: decision.to_string(),

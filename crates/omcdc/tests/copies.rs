@@ -915,6 +915,9 @@ fn inventory_needs_established_sources_and_one_source_file() {
     // its credit is never `proven`: it is reported apart.
     let m = cold(&g, std::slice::from_ref(&good)).unwrap();
     assert_eq!(copies(&m).len(), 2);
+    // It is recorded as relied on: it covered the code of unknown source the
+    // inventory would otherwise have refused (plan §4.5).
+    assert_eq!(m.relied_on(), std::slice::from_ref(&good));
     let rec = run_image("G", &g, &m, true, "copies-G", &b_tests("pass", "pass"), &dir, &plugin);
     let fv = flight_verdict(&rec, &m, &g, uc).unwrap();
     assert_eq!((fv.proven.clone(), fv.proven_if_accepted.clone()), (vec![false, false], vec![true, true]), "{fv:?}");
@@ -2030,4 +2033,132 @@ fn only_a_qualified_configuration_is_reconstructed() {
     let paused = common::qualified_with(&plugin, &common::options_of(&launch_args(&[], true)));
     assert!(reconstruct(m.plan(), &after, &[paused]).is_ok());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The declaration path alone (review of 8c0fbef, A8.6). In
+/// `files-decl_relied` the cold function's declaration is unreadable and its
+/// first instruction is a `nop` on line 0; the rest of its code is placed in
+/// library.rs. Without an exclusion the inventory is refused for the
+/// declaration. An exclusion of just that `nop` covers only inert code, so
+/// the instruction path never consults it; only the declaration path does,
+/// and the decision's credit becomes conditional. `files-decl_inert` is the
+/// same code with a readable declaration naming library.rs: no exclusion is
+/// needed there (nor admissible: the nop's source is established) and the
+/// decision is proven.
+#[test]
+fn an_exclusion_relied_on_only_for_an_unreadable_declaration_stays_conditional() {
+    let Some((dir, plugin)) = setup("decl-relied") else { return };
+    let source = "/fixture/signs.rs";
+    let objdump = llvm("llvm-objdump");
+    let nop_exclusion = |elf: &FlightElf| {
+        let cold = elf.function("sign_cold").unwrap().unwrap();
+        let first = elf.decode(&objdump).unwrap().functions.into_iter().find(|f| f.symbol == "sign_cold").unwrap().insns[0].clone();
+        assert_eq!((first.addr, first.mnem.as_str()), (cold, "nop"), "the fixture's cold function starts with a nop");
+        assert_eq!(elf.line_of(cold).map(|p| p.line), Some(0), "on line 0");
+        Exclusion {
+            addr: cold,
+            len: 4,
+            sha256: elf.code_digest(cold, 4).unwrap(),
+            reason: "start-up padding of a library function without a readable declaration".into(),
+            evidence: "REVIEW-0086".into(),
+            author: "an author".into(),
+            reviewer: "a reviewer".into(),
+            date: "2026-12-03".into(),
+        }
+    };
+    let tests = [(1, "negative", "pass"), (2, "positive", "pass")];
+
+    // The unreadable declaration: refused without the exclusion, for it.
+    let (_, elf) = elf_of("files-decl_relied");
+    let cold = elf.function("sign_cold").unwrap().unwrap();
+    assert!(elf.instances().iter().any(|i| i.contains(cold) && i.file.is_empty()), "its declaration is unreadable");
+    let e = map_elf(&elf, &objdump, &o0(), source, &sign_spec(), &[]).unwrap_err();
+    assert_eq!(e.code, "inventory-incomplete", "{e:?}");
+    assert!(e.detail.contains("does not say which source function"), "the declaration path refuses it: {e:?}");
+    // With the exclusion of the nop: mapped, and the exclusion relied on.
+    let ex = nop_exclusion(&elf);
+    let m = map_elf(&elf, &objdump, &o0(), source, &sign_spec(), std::slice::from_ref(&ex)).unwrap();
+    assert_eq!(m.relied_on(), std::slice::from_ref(&ex));
+    assert_eq!(m.plan().copies[m.decision()].iter().map(|c| m.symbol_of(c)).collect::<Vec<_>>(), vec![Some("sign_hot")]);
+    let r = run_image("files-decl_relied", &elf, &m, true, "files-decl_relied", &tests, &dir, &plugin);
+    for form in [Form::UniqueCause, Form::Masking] {
+        let v = flight_verdict(&r, &m, &elf, form).unwrap();
+        // Witnessed, yet conditional: zero deciding credit.
+        assert_eq!((v.proven.clone(), v.proven_if_accepted.clone()), (vec![false], vec![true]), "{form:?}: {v:?}");
+        assert_eq!(v.exclusions, vec![ex.clone()]);
+    }
+
+    // The control: a readable declaration; the same code and exclusion.
+    let (_, elf) = elf_of("files-decl_inert");
+    let cold = elf.function("sign_cold").unwrap().unwrap();
+    assert!(elf.instances().iter().any(|i| i.contains(cold) && i.file == "/fixture/library.rs"));
+    // Its unit names only library.rs, so the nop's line 0 is established as
+    // not the decision's source: no exclusion of it is admissible, and none
+    // is needed.
+    let ex = nop_exclusion(&elf);
+    let e = map_elf(&elf, &objdump, &o0(), source, &sign_spec(), std::slice::from_ref(&ex)).unwrap_err();
+    assert_eq!(e.code, "justification-invalid", "{e:?}");
+    let m = map_elf(&elf, &objdump, &o0(), source, &sign_spec(), &[]).unwrap();
+    assert!(m.relied_on().is_empty());
+    let r = run_image("files-decl_inert", &elf, &m, true, "files-decl_inert", &tests, &dir, &plugin);
+    for form in [Form::UniqueCause, Form::Masking] {
+        let v = flight_verdict(&r, &m, &elf, form).unwrap();
+        assert_eq!(v.proven, vec![true], "{form:?}: {v:?}");
+        assert!(v.exclusions.is_empty());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A real capture conflict between two declared decisions (review of
+/// 8c0fbef, A3.4): image K's `conflict`, where `x < 0`'s false outcome
+/// block is `y < 0`'s `tbnz w1` (see src/conflict.rs).
+#[test]
+fn two_decisions_needing_different_captures_at_one_address() {
+    use butterfly_omcdc::campaign::{CampaignMapping, Declared, Outcome};
+    if setup("capture-conflict").is_none() {
+        return;
+    }
+    let objdump = llvm("llvm-objdump");
+    let (_, elf) = elf_of("K");
+    let at = elf.function("conflict").unwrap().unwrap();
+    let spec =
+        |copy: &str, line: u32, reg_ty: IntTy| DecisionSpec { copy: copy.into(), text: "a".into(), conds: vec![CondSpec { line, cols: (4, 8), ty: reg_ty, rel: Rel::Lt, k: 0 }] };
+    let x = Declared { file: "conflict.rs".into(), spec: spec("conflict#x", 10, IntTy::I32) };
+    let y = Declared { file: "conflict.rs".into(), spec: spec("conflict#y", 11, IntTy::I32) };
+    // Each maps on its own: the conflict is only in the merge.
+    let alone = |d: &Declared| butterfly_omcdc::map::map_elf(&elf, &objdump, &o0(), &d.file, &d.spec, &[]);
+    let (mx, my) = (alone(&x).unwrap(), alone(&y).unwrap());
+    let point = at + 8; // cmp w1, #0
+    assert_eq!(my.plan().capture.get(&point), Some(&1), "y < 0 captures x1 at its compare: {:?}", my.plan().capture);
+    assert!(mx.plan().traced().contains(&point) && !mx.plan().capture.contains_key(&point), "x < 0's false outcome traces it with no register");
+    // Merged in id order whatever the declaration order: x first, y refused.
+    for declared in [vec![x.clone(), y.clone()], vec![y.clone(), x.clone()]] {
+        let c = CampaignMapping::map(&elf, &objdump, &o0(), &declared, &[]).unwrap();
+        let got: Vec<(&str, usize, Option<&str>)> = c
+            .decisions()
+            .map(|(id, n, o)| {
+                (
+                    id,
+                    n,
+                    match o {
+                        Outcome::Mapped(_) => None,
+                        Outcome::Refused(r) => Some(r.code),
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(got, vec![("conflict#x", 1, None), ("conflict#y", 1, Some("capture-conflict"))]);
+        let Outcome::Refused(r) = c.decisions().nth(1).unwrap().2 else { unreachable!() };
+        assert!(r.detail.contains(&format!("{point:#x} captures x0 in one plan and x1 in the other")), "{r:?}");
+        // The accepted plan is x's own: its captures, image and copies.
+        assert_eq!(c.plan().digest(), mx.plan().digest());
+        assert!(!c.plan().capture.contains_key(&point));
+        assert!(c.mapping("conflict#y").is_none());
+    }
+    // In the other id order, y is accepted and x refused.
+    let x2 = Declared { spec: DecisionSpec { copy: "conflict#z".into(), ..x.spec.clone() }, ..x.clone() };
+    let c = CampaignMapping::map(&elf, &objdump, &o0(), &[x2, y.clone()], &[]).unwrap();
+    let codes: Vec<Option<&str>> = c.decisions().map(|(_, _, o)| if let Outcome::Refused(r) = o { Some(r.code) } else { None }).collect();
+    assert_eq!(codes, vec![None, Some("capture-conflict")], "conflict#y, then conflict#z");
+    assert_eq!(c.plan().capture.get(&point), Some(&1));
 }

@@ -534,6 +534,12 @@ impl Bound {
         Bound { trace, results }
     }
 
+    /// The qualified configuration this start ran in, without reconstructing
+    /// it: for a start that gives no evaluations, such as one whose test did
+    /// not pass (object-mcdc-cli-and-viewer.md §6.3).
+    pub fn configuration<'a>(&self, qualified: &'a [Qualified]) -> Result<&'a Qualified, String> {
+        self.trace.header.qualified_as(qualified)
+    }
     pub fn trace(&self) -> &Trace {
         &self.trace
     }

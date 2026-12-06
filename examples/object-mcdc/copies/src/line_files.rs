@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Two objects compile the same decision. Only the location of file 2 in
 //! the cold object's DWARF 4 program changes across the supported images.
+//!
+//! `decl_relied` and `decl_inert` (review of 8c0fbef, A8.6): the cold
+//! function starts with a `nop` the line table places on line 0, and the
+//! rest of its code is placed in library.rs. In `decl_relied` its
+//! declaration names a file the table does not hold (as in `bad_decl`), so
+//! only an exclusion of that `nop` (its start) lets the inventory accept
+//! it: the declaration path alone relies on the exclusion. In `decl_inert`
+//! the declaration names library.rs, and the same exclusion is not needed.
 #![no_std]
 
 core::arch::global_asm!(
@@ -16,6 +24,9 @@ core::arch::global_asm!(
     sign_cold:
     .endif
 .Lbegin:
+    .if {lead_nop}
+    nop
+    .endif
     cmp w0,#0
     b.lt 1f
     mov w0,#0
@@ -106,6 +117,9 @@ core::arch::global_asm!(
     .endif
     .byte 0,9,2                     // DW_LNE_set_address
     .quad .Lbegin
+    .if {lead_nop}
+    .byte 3,0x7f,1,2,4              // line 0 for the nop, then +4 bytes
+    .endif
     .byte 4,{row_file},5,4,3,{line_delta},1 // file, column, advance line, copy
     .if {late}
         define_file                 // cannot repair the preceding row
@@ -123,13 +137,15 @@ core::arch::global_asm!(
     late = const cfg!(late) as u8,
     bad_dir = const cfg!(bad_dir) as u8,
     decl_only = const cfg!(decl_only) as u8,
+    lead_nop = const cfg!(any(decl_relied, decl_inert)) as u8,
     rooted = const cfg!(rooted) as u8,
     relative = const cfg!(any(relative, rooted)) as u8,
     vendor = const cfg!(any(vendor, vendor_zero, vendor_decl)) as u8,
-    line_delta = const if cfg!(vendor_zero) { 127 } else { 9 }, // signed LEB128 -1 or +9
+    // signed LEB128 -1, +10 (from line 0) or +9
+    line_delta = const if cfg!(vendor_zero) { 127 } else if cfg!(any(decl_relied, decl_inert)) { 10 } else { 9 },
     next_delta = const if cfg!(vendor_zero) { 0 } else { 2 },
-    row_file = const if cfg!(any(bad_decl, decl_only, bad_form, vendor_decl)) { 1 } else { 2 },
-    decl_file = const if cfg!(bad_row) { 1 } else { 2 },
+    row_file = const if cfg!(any(bad_decl, decl_only, bad_form, vendor_decl, decl_relied, decl_inert)) { 1 } else { 2 },
+    decl_file = const if cfg!(any(bad_row, decl_inert)) { 1 } else { 2 },
     decl_form = const if cfg!(bad_form) { 0x08 } else { 0x0b },
     bad_form = const cfg!(bad_form) as u8,
 );

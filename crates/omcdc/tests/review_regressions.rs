@@ -85,6 +85,7 @@ fn b3_two_points_of_one_condition_must_agree() {
     let disagree = vec![b(1), pt(A, GT_T), pt(A2, GT_F), pt(B, LT_T), out(false), e(1), run_end()];
     let rec = reconstruct_records(&plan(false), BOUNDARY, &disagree, &r).unwrap();
     assert!(rec.contradicted["c"].contains("disagree"), "{:?}", rec.contradicted);
+    assert!(matches!(&rec.checks["c"].path, butterfly_omcdc::reconstruct::CheckState::Failed(why) if why.contains("disagree")), "{:?}", rec.checks);
     assert!(rec.evaluations.is_empty());
     let agree = vec![b(1), pt(A, GT_T), pt(A2, GT_T), pt(B, LT_T), out(true), e(1), run_end()];
     let rec = reconstruct_records(&plan(false), BOUNDARY, &agree, &r).unwrap();

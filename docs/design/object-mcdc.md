@@ -384,7 +384,7 @@ Applicants should expect idiomatic, pattern-heavy Rust to be largely `not-analys
 - **BF-OMCDC-074.** The viewer shows, per decision:
   - the verdict;
   - point maps with roles and every copy;
-  - the five checks;
+  - the five checks (052);
   - the vectors with their tests;
   - both forms.
 
