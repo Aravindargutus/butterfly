@@ -1,0 +1,684 @@
+{
+  "schema": "butterfly-evidence/2",
+  "provenance": {
+    "tool": "butterfly",
+    "toolVersion": "t",
+    "toolCommit": "",
+    "toolDirty": null,
+    "createdUnix": 0,
+    "host": "",
+    "inputs": [],
+    "buildInfo": {},
+    "coverageExportVersion": "",
+    "objectFormat": "elf64-littleaarch64",
+    "arch": "",
+    "externalTools": [],
+    "caveats": [
+      "Object-code MC/DC is measured from a QEMU trace: an emulator, not the target computer."
+    ]
+  },
+  "summary": {
+    "files": 1,
+    "functions": 1,
+    "functionsExecuted": 1,
+    "functionsUnrecorded": 0,
+    "linesTotal": 4,
+    "linesCovered": 4,
+    "branchesTotal": 0,
+    "branchesCovered": 0,
+    "decisionsTotal": 1,
+    "decisionsMcdcCovered": 1,
+    "decisionsUnplaced": 0,
+    "conditionsTotal": 2,
+    "conditionsIndependenceCovered": 2,
+    "instructionsTotal": 6,
+    "instructionsProjectedCovered": 6,
+    "instructionsProjectedUncovered": 0,
+    "instructionsUnknown": 0,
+    "gapsTotal": 0,
+    "gapsByKind": {},
+    "stackWorstCase": null,
+    "stackWorstSymbol": null,
+    "stackUnbounded": 0,
+    "globals": 0,
+    "dataRefs": 0,
+    "instructionsMeasuredCovered": null,
+    "disagreements": 0,
+    "outcomeEdgesTotal": 0,
+    "outcomeEdgesMeasured": null,
+    "instructionsCompilerGenerated": 0,
+    "compilerGeneratedByOrigin": {}
+  },
+  "files": [
+    {
+      "id": 0,
+      "path": "/src root/src/main.rs",
+      "display": "src/main.rs",
+      "sha256": "",
+      "text": [
+        "fn guard(a: bool, b: bool) -> bool {",
+        "    if a && b { return true; }",
+        "    false",
+        "}"
+      ],
+      "lines": [
+        {
+          "count": 3
+        },
+        {
+          "count": 3
+        },
+        {
+          "count": 2
+        },
+        {
+          "count": 3
+        }
+      ],
+      "functionIds": [
+        0
+      ],
+      "linesTotal": 4,
+      "linesCovered": 4
+    }
+  ],
+  "functions": [
+    {
+      "id": 0,
+      "name": "guard",
+      "mangled": "_ZN4demo5guard17h0123456789abcdefE",
+      "fileId": 0,
+      "lineStart": 1,
+      "lineEnd": 4,
+      "count": 3,
+      "instantiations": 1,
+      "requirements": [],
+      "lineRequirements": {},
+      "linesTotal": 4,
+      "linesCovered": 4,
+      "branches": [],
+      "decisions": [
+        {
+          "line": 2,
+          "col": 8,
+          "lineEnd": 2,
+          "colEnd": 14,
+          "trueCount": 1,
+          "falseCount": 2,
+          "conditions": [
+            {
+              "index": 0,
+              "line": 2,
+              "col": 8,
+              "trueCount": 2,
+              "falseCount": 1,
+              "independenceCovered": true,
+              "end": [
+                2,
+                9
+              ],
+              "pair": null
+            },
+            {
+              "index": 1,
+              "line": 2,
+              "col": 13,
+              "trueCount": 2,
+              "falseCount": 1,
+              "independenceCovered": true,
+              "end": [
+                2,
+                14
+              ],
+              "pair": null
+            }
+          ],
+          "vectors": [],
+          "mcdcCovered": true
+        }
+      ],
+      "complexity": {
+        "cyclomaticObject": null,
+        "decisions": 0,
+        "conditions": 0,
+        "maxConditionsPerDecision": 0,
+        "objectBlocks": 0,
+        "objectEdges": 0,
+        "objectInstructions": 0,
+        "objectConditionalBranches": 0,
+        "callsOut": 0
+      },
+      "callees": [],
+      "callers": [],
+      "object": {
+        "symbol": "guard",
+        "address": 1074266112,
+        "size": 24,
+        "blocks": [
+          {
+            "id": 0,
+            "address": 1074266112,
+            "kind": "entry",
+            "instrs": [
+              {
+                "addr": 1074266112,
+                "mnemonic": "cmp",
+                "operands": "w0, #0x0",
+                "line": 2,
+                "fileId": 0,
+                "isStmt": true,
+                "projected": "covered",
+                "flags": [],
+                "gapIds": [],
+                "measured": null,
+                "inlined": null,
+                "origin": null
+              },
+              {
+                "addr": 1074266116,
+                "mnemonic": "b.eq",
+                "operands": "0x40080014",
+                "line": 2,
+                "fileId": 0,
+                "isStmt": true,
+                "projected": "covered",
+                "flags": [],
+                "gapIds": [],
+                "measured": null,
+                "inlined": null,
+                "origin": null
+              },
+              {
+                "addr": 1074266120,
+                "mnemonic": "cmp",
+                "operands": "w1, #0x0",
+                "line": 2,
+                "fileId": 0,
+                "isStmt": true,
+                "projected": "covered",
+                "flags": [],
+                "gapIds": [],
+                "measured": null,
+                "inlined": null,
+                "origin": null
+              },
+              {
+                "addr": 1074266124,
+                "mnemonic": "b.eq",
+                "operands": "0x40080014",
+                "line": 2,
+                "fileId": 0,
+                "isStmt": true,
+                "projected": "covered",
+                "flags": [],
+                "gapIds": [],
+                "measured": null,
+                "inlined": null,
+                "origin": null
+              },
+              {
+                "addr": 1074266128,
+                "mnemonic": "mov",
+                "operands": "w0, #0x1",
+                "line": 2,
+                "fileId": 0,
+                "isStmt": true,
+                "projected": "covered",
+                "flags": [],
+                "gapIds": [],
+                "measured": null,
+                "inlined": null,
+                "origin": null
+              },
+              {
+                "addr": 1074266132,
+                "mnemonic": "ret",
+                "operands": "",
+                "line": 3,
+                "fileId": 0,
+                "isStmt": true,
+                "projected": "covered",
+                "flags": [],
+                "gapIds": [],
+                "measured": null,
+                "inlined": null,
+                "origin": null
+              }
+            ],
+            "succs": [],
+            "lines": [
+              2,
+              3
+            ],
+            "projected": "covered",
+            "measured": null,
+            "note": null,
+            "inferredLines": [],
+            "diverges": null
+          }
+        ],
+        "gaps": [],
+        "instrTotal": 6,
+        "instrProjectedCovered": 6,
+        "instrProjectedUncovered": 0,
+        "instrUnknown": 0,
+        "instrMeasuredCovered": null,
+        "disagreements": [],
+        "outcomeEdgesTotal": 0,
+        "outcomeEdgesMeasured": null,
+        "unreachableBlocks": [],
+        "compilerGenerated": {},
+        "objectSha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "symbolId": null,
+      "dataRefs": [],
+      "constructs": {},
+      "inlined": [],
+      "foldedCalls": [],
+      "indirectCalls": [],
+      "pointerCallers": [],
+      "commits": [],
+      "origin": null
+    }
+  ],
+  "symbols": [],
+  "globals": [],
+  "image": null,
+  "measured": null,
+  "baseline": null,
+  "changes": null,
+  "objectMcdc": {
+    "policy": {
+      "source": "object-trace",
+      "form": "masking",
+      "scope": "declared",
+      "justifications": [],
+      "testImageEquivalence": false,
+      "threshold": 50.0
+    },
+    "campaign": {
+      "invocation": "inv",
+      "elfSha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "decisionsSha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "declaredSetSha256": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
+      "planSha256": "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+      "campaignSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "manifestSha256": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm",
+      "resultsSha256": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+      "decoderVersion": "LLVM version 22",
+      "decoderSha256": "oooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo",
+      "optLevel": "0",
+      "optLevelFrom": "the recorded rustc 1.97.1 arguments of the 3 crate(s) linked into the flight ELF",
+      "archiveIndexSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "configuration": {
+      "qemuSha256": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+      "pluginSha256": "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg",
+      "machine": "virt",
+      "cpu": "cortex-a57",
+      "options": "M;cpu",
+      "pluginApi": 6,
+      "approval": "omcdc-approved.toml entry 1"
+    },
+    "exclusions": [],
+    "boots": [
+      {
+        "runId": "inv-0",
+        "ordinal": 0,
+        "traced": false,
+        "reconstructed": false,
+        "note": "the listing start"
+      },
+      {
+        "runId": "inv-1",
+        "ordinal": 1,
+        "test": "t::guard",
+        "status": "pass",
+        "traced": true,
+        "reconstructed": true,
+        "note": "reconstructed"
+      },
+      {
+        "runId": "inv-2",
+        "ordinal": 2,
+        "test": "t::other",
+        "status": "pass",
+        "traced": true,
+        "reconstructed": true,
+        "note": "reconstructed"
+      },
+      {
+        "runId": "inv-3",
+        "ordinal": 3,
+        "test": "t::third",
+        "status": "pass",
+        "traced": true,
+        "reconstructed": true,
+        "note": "reconstructed"
+      }
+    ],
+    "decisions": [
+      {
+        "id": "guard#if",
+        "file": "src/main.rs",
+        "text": "a && b",
+        "conditions": [
+          {
+            "index": 0,
+            "line": 2,
+            "cols": [
+              8,
+              8
+            ]
+          },
+          {
+            "index": 1,
+            "line": 2,
+            "cols": [
+              13,
+              13
+            ]
+          }
+        ],
+        "functionId": 0,
+        "reliedOn": [],
+        "copies": [
+          {
+            "id": "guard#if@guard",
+            "symbol": "guard",
+            "points": [
+              {
+                "addr": 1074266116,
+                "role": "condition",
+                "condition": 0
+              },
+              {
+                "addr": 1074266124,
+                "role": "condition",
+                "condition": 1
+              },
+              {
+                "addr": 1074266128,
+                "role": "outcome"
+              }
+            ],
+            "boots": [
+              {
+                "runId": "inv-1",
+                "executed": true,
+                "complete": 2,
+                "incomplete": 1,
+                "checks": {
+                  "outcome": {
+                    "state": "passed",
+                    "count": 2
+                  },
+                  "operands": {
+                    "state": "passed",
+                    "count": 3
+                  },
+                  "path": {
+                    "state": "passed",
+                    "count": 2
+                  },
+                  "template": {
+                    "state": "inapplicable",
+                    "count": 0,
+                    "reason": "inapplicable in the fixture"
+                  },
+                  "entry": {
+                    "state": "passed",
+                    "count": 3
+                  }
+                }
+              },
+              {
+                "runId": "inv-2",
+                "executed": false,
+                "complete": 0,
+                "incomplete": 0,
+                "checks": {
+                  "outcome": {
+                    "state": "unavailable",
+                    "count": 0,
+                    "reason": "unavailable in the fixture"
+                  },
+                  "operands": {
+                    "state": "unavailable",
+                    "count": 0,
+                    "reason": "unavailable in the fixture"
+                  },
+                  "path": {
+                    "state": "unavailable",
+                    "count": 0,
+                    "reason": "unavailable in the fixture"
+                  },
+                  "template": {
+                    "state": "inapplicable",
+                    "count": 0,
+                    "reason": "inapplicable in the fixture"
+                  },
+                  "entry": {
+                    "state": "unavailable",
+                    "count": 0,
+                    "reason": "unavailable in the fixture"
+                  }
+                }
+              },
+              {
+                "runId": "inv-3",
+                "executed": true,
+                "complete": 0,
+                "incomplete": 0,
+                "contradicted": "the entry check failed at 0x40080004: the branch is not the plan's",
+                "checks": {
+                  "outcome": {
+                    "state": "unavailable",
+                    "count": 0,
+                    "reason": "unavailable in the fixture"
+                  },
+                  "operands": {
+                    "state": "unavailable",
+                    "count": 0,
+                    "reason": "unavailable in the fixture"
+                  },
+                  "path": {
+                    "state": "unavailable",
+                    "count": 0,
+                    "reason": "unavailable in the fixture"
+                  },
+                  "template": {
+                    "state": "inapplicable",
+                    "count": 0,
+                    "reason": "inapplicable in the fixture"
+                  },
+                  "entry": {
+                    "state": "failed",
+                    "count": 0,
+                    "reason": "the branch at 0x40080004 is not the plan's"
+                  }
+                }
+              }
+            ],
+            "witnesses": [
+              {
+                "form": "unique-cause",
+                "condition": 0,
+                "pair": [
+                  {
+                    "runId": "inv-1",
+                    "copy": "guard#if@guard",
+                    "records": [
+                      10,
+                      13
+                    ]
+                  },
+                  {
+                    "runId": "inv-1",
+                    "copy": "guard#if@guard",
+                    "records": [
+                      20,
+                      23
+                    ]
+                  }
+                ]
+              },
+              {
+                "form": "unique-cause",
+                "condition": 1
+              },
+              {
+                "form": "masking",
+                "condition": 0,
+                "pair": [
+                  {
+                    "runId": "inv-1",
+                    "copy": "guard#if@guard",
+                    "records": [
+                      10,
+                      13
+                    ]
+                  },
+                  {
+                    "runId": "inv-1",
+                    "copy": "guard#if@guard",
+                    "records": [
+                      20,
+                      23
+                    ]
+                  }
+                ]
+              },
+              {
+                "form": "masking",
+                "condition": 1
+              }
+            ]
+          }
+        ],
+        "evaluations": [
+          {
+            "id": {
+              "runId": "inv-1",
+              "copy": "guard#if@guard",
+              "records": [
+                10,
+                13
+              ]
+            },
+            "ordinal": 1,
+            "test": "t::guard",
+            "values": [
+              {
+                "observed": true
+              },
+              {
+                "observed": true
+              }
+            ],
+            "outcome": true,
+            "passed": true,
+            "traced": true,
+            "eligible": true
+          },
+          {
+            "id": {
+              "runId": "inv-1",
+              "copy": "guard#if@guard",
+              "records": [
+                20,
+                23
+              ]
+            },
+            "ordinal": 1,
+            "test": "t::guard",
+            "values": [
+              {
+                "observed": false
+              },
+              "notEvaluated"
+            ],
+            "outcome": false,
+            "passed": true,
+            "traced": true,
+            "eligible": true
+          }
+        ],
+        "results": [
+          {
+            "form": "unique-cause",
+            "condition": 0,
+            "result": "proven"
+          },
+          {
+            "form": "unique-cause",
+            "condition": 1,
+            "result": "unproven"
+          },
+          {
+            "form": "masking",
+            "condition": 0,
+            "result": "proven"
+          },
+          {
+            "form": "masking",
+            "condition": 1,
+            "result": "unproven"
+          }
+        ]
+      },
+      {
+        "id": "limit#if",
+        "file": "src/main.rs",
+        "text": "c",
+        "conditions": [
+          {
+            "index": 0,
+            "line": 3,
+            "cols": [
+              5,
+              10
+            ]
+          }
+        ],
+        "anchor": "refused at mapping: no copy",
+        "refused": {
+          "code": "shape-differs",
+          "detail": "edge to 0x40080400 leaves the function"
+        },
+        "reliedOn": [],
+        "copies": [],
+        "evaluations": [],
+        "results": [
+          {
+            "form": "unique-cause",
+            "condition": 0,
+            "result": "unproven"
+          },
+          {
+            "form": "masking",
+            "condition": 0,
+            "result": "unproven"
+          }
+        ]
+      }
+    ],
+    "ignoredFiles": [],
+    "deciding": {
+      "numerator": 1,
+      "denominator": 3,
+      "conditionallyWitnessed": 0
+    },
+    "caveats": [
+      "Object-code MC/DC is measured from a QEMU trace: an emulator, not the target computer."
+    ]
+  },
+  "mcdcPolicy": {
+    "source": "object-trace",
+    "form": "masking",
+    "scope": "declared",
+    "justifications": [],
+    "testImageEquivalence": false,
+    "threshold": 50.0
+  }
+}

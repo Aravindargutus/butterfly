@@ -31,3 +31,6 @@ libc.workspace = true
 butterfly-testsupport = { path = "../testsupport" }
 # Scratch directories for the tests (#344).
 tempfile.workspace = true
+# The exclusion identity rule, for the object-code MC/DC fixtures; already a
+# dependency of model and ingest.
+butterfly-omcdc = { path = "../omcdc" }

@@ -124,6 +124,168 @@ pub fn mcdc_counts(ev: &Evidence, res: &Resolutions) -> (usize, usize) {
     (ok, total)
 }
 
+/// The MC/DC fraction that decides, as every display shows it
+/// (object-mcdc-cli-and-viewer.md §5): the report and the viewer's tile,
+/// chip and badge. The fraction is the stored one; a verdict is given only
+/// beside the threshold it was judged against, and names where that
+/// threshold came from.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecidingView {
+    /// `llvm` or `object-trace`.
+    pub source: String,
+    /// The object-trace form; none for LLVM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub form: Option<String>,
+    pub numerator: usize,
+    pub denominator: usize,
+    /// Object trace: conditions witnessed only on an exclusion, shown beside
+    /// the fraction and never in it.
+    pub conditionally_witnessed: usize,
+    /// Object trace: how many decisions are declared (the scope).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared: Option<usize>,
+    /// No fraction can be attested: why. The gate then fails at any
+    /// threshold.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f64>,
+    /// `butterfly.toml` (the saved policy) or the option that overrode it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threshold_from: Option<String>,
+    /// Judged against `threshold`; none without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passed: Option<bool>,
+}
+
+/// A percentage as the deciding displays write it: one decimal, a whole
+/// number written whole ("50%", "66.7%").
+pub fn pct_text(covered: usize, total: usize) -> String {
+    if total == 0 {
+        return "—".into();
+    }
+    // Tenths of a percent, half rounded up, in integers: the viewer computes
+    // the same, so a tie (1/16 = 6.25%) reads alike in both (review of
+    // d437262). The gate judges the exact ratio, never this string.
+    let (c, t) = (covered as u128, total as u128);
+    let tenths = (2000 * c + t) / (2 * t);
+    match tenths % 10 {
+        0 => format!("{}%", tenths / 10),
+        f => format!("{}.{f}%", tenths / 10),
+    }
+}
+
+impl DecidingView {
+    /// "1/2 (50%)", or "not attested".
+    pub fn fraction(&self) -> String {
+        match &self.unknown {
+            Some(_) => "not attested".into(),
+            None => format!("{}/{} ({})", self.numerator, self.denominator, pct_text(self.numerator, self.denominator)),
+        }
+    }
+
+    /// What the fraction counts.
+    pub fn scope(&self) -> String {
+        match (&self.form, self.declared) {
+            (Some(form), Some(n)) => format!("object-trace MC/DC ({form}): conditions of {n} declared decision{}, not reconciled against the build", if n == 1 { "" } else { "s" }),
+            _ => "LLVM MC/DC: conditions proven or justified".into(),
+        }
+    }
+
+    /// ", failed against 90% (butterfly.toml)"; nothing without a threshold.
+    pub fn verdict(&self) -> String {
+        match (self.threshold, &self.threshold_from, self.passed) {
+            (Some(t), Some(from), Some(p)) => format!(", {} against {t}% ({from})", if p { "passed" } else { "failed" }),
+            _ => String::new(),
+        }
+    }
+
+    /// The whole line: fraction, verdict and scope, then why there is no
+    /// fraction, then what is shown beside it and never counted.
+    pub fn text(&self) -> String {
+        let mut s = format!("{}{} · {}", self.fraction(), self.verdict(), self.scope());
+        if let Some(why) = &self.unknown {
+            s.push_str(&format!("; no fraction can be attested: {why}"));
+        }
+        if self.conditionally_witnessed > 0 {
+            s.push_str(&format!("; {} more conditionally witnessed, resting on an exclusion, not counted", self.conditionally_witnessed));
+        }
+        s
+    }
+}
+
+/// The deciding fraction of this evidence, judged against `override_min`
+/// (named by `override_from`, such as `--min-mcdc`) when given, else
+/// against the saved policy's threshold.
+///
+/// None when the evidence saves no MC/DC policy and no threshold was given:
+/// such evidence (every `/1` file) is shown exactly as before.
+pub fn deciding(ev: &Evidence, res: &Resolutions, override_min: Option<f64>, override_from: &str) -> Option<DecidingView> {
+    let policy = ev.mcdc_policy.as_ref();
+    if policy.is_none() && override_min.is_none() {
+        return None;
+    }
+    let (threshold, threshold_from) = match (override_min, policy.and_then(|p| p.threshold)) {
+        (Some(m), _) => (Some(m), Some(override_from.to_string())),
+        (None, Some(t)) => (Some(t), Some("butterfly.toml".to_string())),
+        (None, None) => (None, None),
+    };
+    let mut v = match (policy.filter(|p| p.source == "object-trace"), &ev.object_mcdc) {
+        (Some(p), None) => DecidingView {
+            source: "object-trace".into(),
+            form: Some(p.form.clone()),
+            numerator: 0,
+            denominator: 0,
+            conditionally_witnessed: 0,
+            declared: Some(0),
+            unknown: Some("the saved policy selects object-trace, and this evidence holds no object-trace MC/DC; it never falls back to LLVM".into()),
+            threshold,
+            threshold_from,
+            passed: None,
+        },
+        (Some(_), Some(o)) => DecidingView {
+            source: "object-trace".into(),
+            form: Some(o.policy.form.clone()),
+            numerator: o.deciding.numerator,
+            denominator: o.deciding.denominator,
+            conditionally_witnessed: o.deciding.conditionally_witnessed,
+            declared: Some(o.decisions.len()),
+            unknown: o.deciding.unknown.clone(),
+            threshold,
+            threshold_from,
+            passed: None,
+        },
+        (None, _) => {
+            // As `evaluate` judges LLVM: records that could not be placed,
+            // or none at all, leave nothing to attest.
+            let (ok, total) = mcdc_counts(ev, res);
+            let unplaced = ev.summary.decisions_unplaced;
+            let unknown = if unplaced > 0 {
+                Some(format!("{unplaced} MC/DC decision record(s) could not be placed and are unproven"))
+            } else if total == 0 {
+                Some("the evidence carries no MC/DC records".into())
+            } else {
+                None
+            };
+            DecidingView {
+                source: "llvm".into(),
+                form: None,
+                numerator: ok,
+                denominator: total,
+                conditionally_witnessed: 0,
+                declared: None,
+                unknown,
+                threshold,
+                threshold_from,
+                passed: None,
+            }
+        }
+    };
+    v.passed = v.threshold.map(|t| v.unknown.is_none() && meets(v.numerator, v.denominator, t));
+    Some(v)
+}
+
 /// Check the absolute thresholds.
 pub fn evaluate(ev: &Evidence, res: &Resolutions, th: &Thresholds) -> Vec<Breach> {
     let mut out = test_result_breaches(ev, th);
@@ -185,9 +347,9 @@ pub fn evaluate(ev: &Evidence, res: &Resolutions, th: &Thresholds) -> Vec<Breach
             out.push(breach(
                 "mcdc",
                 format!(
-                    "object-trace MC/DC ({}) is {:.1}% ({}/{} conditions of {scope}) against a floor of {min}%{conditional}",
+                    "object-trace MC/DC ({}) is {} ({}/{} conditions of {scope}) against a floor of {min}%{conditional}",
                     o.policy.form,
-                    pct(d.numerator, d.denominator),
+                    pct_text(d.numerator, d.denominator),
                     d.numerator,
                     d.denominator
                 ),
@@ -220,8 +382,8 @@ pub fn evaluate(ev: &Evidence, res: &Resolutions, th: &Thresholds) -> Vec<Breach
             out.push(breach(
                 "mcdc",
                 format!(
-                    "MC/DC is {:.1}% ({ok}/{total} conditions proven or justified) against a floor of {min}%; the MC/DC tab of each failing decision says which test would close it",
-                    pct(ok, total)
+                    "MC/DC is {} ({ok}/{total} conditions proven or justified) against a floor of {min}%; the MC/DC tab of each failing decision says which test would close it",
+                    pct_text(ok, total)
                 ),
             ));
         }

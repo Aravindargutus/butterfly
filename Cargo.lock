@@ -256,6 +256,7 @@ dependencies = [
  "axum",
  "butterfly-ingest",
  "butterfly-model",
+ "butterfly-omcdc",
  "butterfly-testsupport",
  "libc",
  "serde",

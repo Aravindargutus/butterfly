@@ -11,6 +11,7 @@
 pub mod access;
 pub mod freshness;
 pub mod report;
+mod report_omcdc;
 pub mod sidecar;
 
 use anyhow::{bail, Context, Result};
@@ -205,6 +206,8 @@ struct AppState {
     /// What the freshness check may read and run git in, decided once at
     /// startup from the operator's flags -- never from the evidence (#248).
     authority: freshness::Authority,
+    /// `serve --min-mcdc`: see [`ServeOptions::min_mcdc`].
+    min_mcdc: Option<f64>,
 }
 
 /// A refusal for load, with the time to come back. Deterministic: this is
@@ -594,6 +597,10 @@ pub struct ServeOptions {
     /// `--repo`: the repository git may be run in. Default: the one that
     /// contains the source root (#248).
     pub repo: Option<PathBuf>,
+    /// `--min-mcdc`: the threshold the deciding MC/DC fraction is shown
+    /// judged against, instead of the saved policy's; the report and the
+    /// viewer say so (object-mcdc-cli-and-viewer.md §5).
+    pub min_mcdc: Option<f64>,
 }
 
 impl ServeOptions {
@@ -649,7 +656,7 @@ pub async fn serve(evidence: Vec<PathBuf>, resolutions: PathBuf, opts: ServeOpti
     // Loopback unless the operator asks for more, twice: the evidence embeds
     // the complete source text, and this server speaks plain HTTP.
     let net = opts.check()?;
-    let ServeOptions { listen, read_only, token, source_root, repo, .. } = opts;
+    let ServeOptions { listen, read_only, token, source_root, repo, min_mcdc, .. } = opts;
     let authority = freshness::Authority::resolve(source_root.as_deref(), repo.as_deref())?;
     eprintln!(
         "butterfly: freshness reads sources only under {}, and runs git only in {}",
@@ -831,7 +838,7 @@ pub async fn serve(evidence: Vec<PathBuf>, resolutions: PathBuf, opts: ServeOpti
     // The allow-list follows the socket, as the exposure check above does:
     // whether this is a wildcard listener is the bound address's to say.
     let hosts = HostPolicy::for_bind(&bare, listener.local_addr()?.ip());
-    let state = Arc::new(AppState { variants, ui_dir, hosts, access, bounds, jobs: Arc::new(Semaphore::new(bounds.jobs)), authority });
+    let state = Arc::new(AppState { variants, ui_dir, hosts, access, bounds, jobs: Arc::new(Semaphore::new(bounds.jobs)), authority, min_mcdc });
     let app = app(state);
     let bound = format!("{bind_host}:{}", listener.local_addr()?.port());
     eprintln!("butterfly: http://{bound}/");
@@ -1038,6 +1045,9 @@ async fn variants_handler(State(s): State<Arc<AppState>>) -> Response {
         // so the viewer can say "read-only" instead of offering a button
         // that will come back 403
         "access": { "readOnly": s.access.read_only, "requiresToken": s.access.requires_token(), "because": s.access.because },
+        // `serve --min-mcdc`: the viewer judges the deciding MC/DC fraction
+        // against it instead of the saved threshold, and names it (§5).
+        "minMcdc": s.min_mcdc,
     }))
 }
 
@@ -1249,16 +1259,31 @@ async fn gates_handler(State(s): State<Arc<AppState>>, Query(q): Query<GateQuery
         (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
     let st = s.clone();
-    match run_blocking(&s, move || gates_body(&st.variants[i], &th)).await {
+    let serve_min = s.min_mcdc;
+    match run_blocking(&s, move || gates_body(&st.variants[i], &th, serve_min)).await {
         Ok(body) => json_response(body),
         Err(r) => r,
     }
 }
 
 /// The gates' answer for one variant, as JSON: the work behind /api/gates.
-fn gates_body(v: &Variant, th: &butterfly_ingest::gate::Thresholds) -> String {
+fn gates_body(v: &Variant, th: &butterfly_ingest::gate::Thresholds, serve_min_mcdc: Option<f64>) -> String {
     let ev = &*v.evidence;
     let res = v.lock_resolutions().clone();
+    // The MC/DC floor in effect, resolved as `check` resolves it (review of
+    // d437262): a floor entered here, else `serve --min-mcdc`, else the
+    // threshold saved with the evidence's [mcdc] policy. The saved one is
+    // applied by `check` itself, so the command needs no flag for it; the
+    // other two must be on the command, or it would not reproduce this
+    // verdict.
+    let saved = ev.mcdc_policy.as_ref().and_then(|p| p.threshold);
+    let (min_mcdc, mcdc_from, mcdc_flag) = match (th.min_mcdc, serve_min_mcdc, saved) {
+        (Some(m), _, _) => (Some(m), Some("the Gates panel"), true),
+        (None, Some(m), _) => (Some(m), Some("serve --min-mcdc"), true),
+        (None, None, Some(t)) => (Some(t), Some("the saved [mcdc] policy (butterfly.toml)"), false),
+        (None, None, None) => (None, None, false),
+    };
+    let th = &butterfly_ingest::gate::Thresholds { min_mcdc, ..th.clone() };
 
     let asked = th.min_lines.is_some() || th.min_outcomes.is_some() || th.min_mcdc.is_some() || th.max_unresolved_gaps.is_some();
     let breaches = if asked { butterfly_ingest::gate::evaluate(ev, &res, th) } else { Vec::new() };
@@ -1286,7 +1311,7 @@ fn gates_body(v: &Variant, th: &butterfly_ingest::gate::Thresholds) -> String {
             cmd.push_str(&sh_quote(&for_display(&v.resolutions_path)));
         }
     }
-    for (flag, val) in [("--min-lines", th.min_lines), ("--min-outcomes", th.min_outcomes), ("--min-mcdc", th.min_mcdc)] {
+    for (flag, val) in [("--min-lines", th.min_lines), ("--min-outcomes", th.min_outcomes), ("--min-mcdc", th.min_mcdc.filter(|_| mcdc_flag))] {
         if let Some(x) = val {
             cmd.push_str(&format!(" {flag} {x}"));
         }
@@ -1297,6 +1322,9 @@ fn gates_body(v: &Variant, th: &butterfly_ingest::gate::Thresholds) -> String {
 
     serde_json::json!({
         "thresholdsGiven": asked,
+        // The MC/DC floor judged against and where it came from, so the
+        // panel can say so even when nothing was typed into it.
+        "mcdcThreshold": min_mcdc.map(|m| serde_json::json!({ "value": m, "from": mcdc_from })),
         "breaches": breaches,
         "command": cmd,
         "worklist": work.iter().take(20).collect::<Vec<_>>(),
@@ -1555,12 +1583,13 @@ async fn report_body(s: &Arc<AppState>, i: usize) -> Result<(Bytes, bool), Respo
     let st = s.clone();
     single_flight(s, &v.report_cache, edits, None, move || {
         let v = &st.variants[i];
-        Ok(Bytes::from(report::render_with_warnings(
+        Ok(Bytes::from(report::render_judged(
             &v.evidence,
             &res,
             v.requirements.as_ref(),
             if st.variants.len() > 1 { Some(v.name.as_str()) } else { None },
             &v.requirements_stale,
+            st.min_mcdc,
         )))
     })
     .await
@@ -2029,6 +2058,7 @@ mod tests {
                 bounds,
                 jobs: Arc::new(Semaphore::new(bounds.jobs)),
                 authority: freshness::Authority { source_root: std::env::temp_dir().canonicalize().unwrap(), repo: None },
+                min_mcdc: None,
             })
         }
 
@@ -2367,6 +2397,7 @@ mod tests {
             bounds,
             jobs: Arc::new(Semaphore::new(bounds.jobs)),
             authority: freshness::Authority { source_root: std::env::temp_dir().canonicalize().unwrap(), repo: None },
+            min_mcdc: None,
         });
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
@@ -2424,6 +2455,7 @@ mod tests {
                 bounds,
                 jobs: Arc::new(Semaphore::new(bounds.jobs)),
                 authority: freshness::Authority { source_root: std::env::temp_dir().canonicalize().unwrap(), repo: None },
+                min_mcdc: None,
             });
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = l.local_addr().unwrap().port();
@@ -2496,6 +2528,7 @@ mod tests {
                 bounds,
                 jobs: Arc::new(Semaphore::new(bounds.jobs)),
                 authority: freshness::Authority { source_root: std::env::temp_dir().canonicalize().unwrap(), repo: None },
+                min_mcdc: None,
             })
         }
 
@@ -2851,6 +2884,7 @@ mod tests {
                 allow_unauthenticated_remote: open,
                 source_root: None,
                 repo: None,
+                min_mcdc: None,
             };
             for read_only in [false, true] {
                 let e = o(None, false, read_only).check().unwrap_err().to_string();
@@ -2869,6 +2903,7 @@ mod tests {
                 allow_unauthenticated_remote: false,
                 source_root: None,
                 repo: None,
+                min_mcdc: None,
             };
             assert!(local.check().is_ok(), "loopback is unchanged: no token, no flags");
         }

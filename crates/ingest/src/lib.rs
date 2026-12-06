@@ -1665,6 +1665,9 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         let (objdump, objdump_caveat) = provenance::identify("llvm-objdump", &bin.objdump_path);
         provenance::record(&mut external_tools, &mut caveats, objdump, objdump_caveat);
         inputs.push(artifact("object", obj_path, &bin.bytes));
+        // Every body read from this object carries its digest (review of
+        // d437262): it is what ties a body to the campaign's flight ELF.
+        let object_sha256 = inputs.last().map(|a| a.sha256.clone());
         if let (Some(d), Some(db)) = (&bin.dwarf_source, &bin.dwarf_bytes) {
             inputs.push(artifact("dwarf", d, db));
         }
@@ -2207,6 +2210,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
                     outcome_edges_measured: None,
                     unreachable_blocks,
                     compiler_generated,
+                    object_sha256: object_sha256.clone(),
                 };
                 if variant.is_some() {
                     f.variants.push(o);

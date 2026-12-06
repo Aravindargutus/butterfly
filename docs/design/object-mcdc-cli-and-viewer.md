@@ -718,6 +718,39 @@ library change in PR A.
 - The report has an object-code MC/DC section with the same content and the
   same fraction.
 
+**As implemented (PR B):**
+
+- The words of every deciding display come from one place,
+  `butterfly_ingest::gate::DecidingView`, which the viewer mirrors. The
+  viewer's tests compare its words and categories with what the report gives
+  for the same evidence (`crates/view/tests/fixtures/object-mcdc-*.json`).
+- The overview tile and top-bar chip show the campaign's stored fraction,
+  and only they carry a verdict. The sidebar badge is per function, so it
+  shows that function's share (`obj share 1/2`): its anchored decisions'
+  conditions proven under the policy form, with the conditionally witnessed
+  count beside it. It is a contribution, drawn neutral, never pass or fail;
+  this replaces §5's mention of the badge among the surfaces that show the
+  verdict (review of d437262). The report's function table has the same
+  share in its own column.
+- The Gates panel judges MC/DC against the floor `check` would use: one
+  entered in the panel, else `serve --min-mcdc`, else the saved threshold.
+  It says which, and its command carries `--min-mcdc` unless the floor is
+  the saved one.
+- Object-tab marks are bound to the flight ELF: each object body records the
+  digest of the object it was read from (`objectSha256`), and only a body
+  whose digest is the campaign's `elfSha256` is marked.
+- Copies are named by their identity (`guard#if@guard@0x10`), never by symbol
+  alone.
+- One percentage rule everywhere: tenths, half rounded up, computed in
+  integers. Verdicts judge the exact ratio.
+- A decision anchored to no function (image G's copies are in two) is
+  listed in a campaign panel on the overview and shown there in full. An
+  Object-tab mark of such a decision opens it there.
+- Under an object-trace policy, LLVM's MC/DC tile, chip and badge stay and
+  are labelled informational.
+- Evidence with no saved `[mcdc]` policy and no threshold given shows no
+  deciding display, and its report is unchanged.
+
 ### 9.4 Summary categories (BF-OMCDC-071)
 
 Each category is delivered or marked "not available in this milestone".
@@ -728,9 +761,9 @@ None is shown as 0.
 | Inventoried | "declared", with count |
 | Accepted | yes |
 | Refused, by reason | yes |
-| Absent | yes, where mapping finds no code (`absent-in-object`) |
+| Absent | not available (mapping refuses code missing from the flight ELF as `not-branch-observable`, with code it cannot observe) |
 | Not traced | yes |
-| Outcome-check-dependent | yes |
+| Outcome-check-dependent | not available (an unmodelled compare is refused as `slice-unknown` or `copy-unattributed`) |
 | Conditions proven / unproven | yes |
 | Not analysed | not available (no compiler-side inventory) |
 | Not flight code | not available |
