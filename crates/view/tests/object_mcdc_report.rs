@@ -160,7 +160,7 @@ fn the_four_states_are_told_apart() {
 }
 
 /// B3: every category of §9.4, per form; justified is 0 by policy and the
-/// two this milestone cannot establish say so instead of showing 0.
+/// four this milestone cannot establish say so instead of showing 0.
 #[test]
 fn the_summary_categories_are_delivered_or_marked_not_available() {
     let html = render(&omcdc::states(), None);
@@ -175,8 +175,6 @@ fn the_summary_categories_are_delivered_or_marked_not_available() {
         ("inventoried", "2"),
         ("accepted", "1"),
         ("refused", "1"),
-        ("absent", "0"),
-        ("outcome-check-dependent", "0"),
         ("conditions proven", "1"),
         ("conditions conditionally witnessed", "0"),
         ("conditions unproven", "2"),
@@ -186,7 +184,7 @@ fn the_summary_categories_are_delivered_or_marked_not_available() {
     }
     assert!(row("refused").contains("shape-differs 1"));
     assert!(row("justified").contains("0 by policy"));
-    for name in ["not analysed", "not flight code"] {
+    for name in ["absent", "outcome-check-dependent", "not analysed", "not flight code"] {
         let r = row(name);
         assert_eq!(r.matches("not available</td>").count(), 2, "{r}");
         assert!(!r.contains("<td>0</td>"), "{r}");

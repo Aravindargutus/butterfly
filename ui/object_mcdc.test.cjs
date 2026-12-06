@@ -181,6 +181,29 @@ test('B2: an Object-tab point opens its decision and copy in the MC/DC tab', () 
   assert.deepEqual(mixed.navigated, ['#/fn/0/mcdc']);
 });
 
+test('a functionId the evidence does not hold is no anchor, and the overview still renders', () => {
+  const ev = JSON.parse(load('mixed'));
+  ev.objectMcdc.decisions[0].functionId = 999;
+  const run = setup(JSON.stringify(ev));
+  run('OV = h("div", {}); renderObjectMcdcOverview(OV)');
+  assert.match(run('OV').textContent, /Not anchored to a function/);
+  assert.equal(run('omDecisionsOf(S.ev.functions[0]).length'), 0);
+  run('omOpen(S.ev.objectMcdc.decisions[0], null)');
+  assert.deepEqual(run.navigated, ['#/overview']);
+});
+
+test('the decision the Object tab opened is focused once, not on every later render', () => {
+  const run = setup(load('image-g'));
+  run(`S.omFocus = { decision: 'guard#if', copy: 'guard#if@guard_cold' }`);
+  run('A = h("div", {}); renderObjectMcdcOverview(A)');
+  assert.match(run('A').textContent, /Copy guard#if@guard_cold \(symbol/);
+  assert.equal(run('S.omFocus'), null, 'the render that showed it spent the focus');
+  // A later re-render (a threshold change, say) neither re-selects that
+  // copy nor scrolls back to it.
+  run('B = h("div", {}); renderObjectMcdcOverview(B)');
+  assert.match(run('B').textContent, /Copy guard#if@guard \(symbol/);
+});
+
 test('B2: the flight label only for a verified campaign, and QEMU always named', () => {
   const run = setup(load('mixed'));
   run('BODY = h("div", {}); renderMcdc(BODY, S.ev.functions[0])');

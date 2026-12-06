@@ -510,9 +510,11 @@ impl ObjectMcdc {
             cat("inventoried", Some(n), "declared in the decision file, not reconciled against the build".into()),
             cat("accepted", Some(accepted.len()), "mapped and bound to the campaign".into()),
             cat("refused", Some(if refused_input { n } else { by_reason.values().sum() }), refused_note),
-            cat("absent", Some(code("absent-in-object")), "absent-in-object: mapping found no code in the flight ELF".into()),
+            // Neither code is emitted by this version's mapper (review of
+            // b6f2e7b): a count of them would be a 0 standing for "not measured".
+            cat("absent", None, "not available in this milestone: mapping does not tell code absent from the flight ELF apart from code it cannot observe, and refuses both as not-branch-observable".into()),
             cat("not traced", Some(never_ran + code("not-traced")), "accepted, but no compiled copy ran in any test's start".into()),
-            cat("outcome-check-dependent", Some(code("outcome-check-dependent")), "an outcome-shared condition without operand recomputation: no credit".into()),
+            cat("outcome-check-dependent", None, "not available in this milestone: a compare this version cannot model is refused (slice-unknown, copy-unattributed), not marked outcome-check-dependent".into()),
             cat("conditions proven", Some(results(Outcome::Proven)), "counted in the deciding form's fraction".into()),
             cat(
                 "conditions conditionally witnessed",

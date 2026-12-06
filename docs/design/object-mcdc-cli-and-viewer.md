@@ -761,9 +761,9 @@ None is shown as 0.
 | Inventoried | "declared", with count |
 | Accepted | yes |
 | Refused, by reason | yes |
-| Absent | yes, where mapping finds no code (`absent-in-object`) |
+| Absent | not available (mapping refuses code missing from the flight ELF as `not-branch-observable`, with code it cannot observe) |
 | Not traced | yes |
-| Outcome-check-dependent | yes |
+| Outcome-check-dependent | not available (an unmodelled compare is refused as `slice-unknown` or `copy-unattributed`) |
 | Conditions proven / unproven | yes |
 | Not analysed | not available (no compiler-side inventory) |
 | Not flight code | not available |

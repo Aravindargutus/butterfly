@@ -4382,6 +4382,10 @@ function omView() {
 const omObjectDecides = () => !!(S.ev.mcdcPolicy && S.ev.mcdcPolicy.source === 'object-trace');
 function omCls(v) { return v.error ? 'unc' : v.passed == null ? '' : v.passed ? 'cov' : 'unc'; }
 
+/// The function decision `d` is anchored to, or null. A functionId this
+/// evidence does not hold is no anchor (review of b6f2e7b): validation
+/// refuses one, and the viewer does not depend on it to stay up.
+function omFn(d) { return d.functionId != null ? fn(d.functionId) || null : null; }
 /// A function's object-trace decisions: those anchored to it. Indexed once
 /// per evidence document, not filtered per function.
 const omByFnCache = new WeakMap();
@@ -4390,7 +4394,7 @@ function omDecisionsOf(f) {
   if (!o) return [];
   if (!omByFnCache.has(o)) {
     const m = new Map();
-    for (const d of o.decisions) if (d.functionId != null) { if (!m.has(d.functionId)) m.set(d.functionId, []); m.get(d.functionId).push(d); }
+    for (const d of o.decisions) if (omFn(d)) { if (!m.has(d.functionId)) m.set(d.functionId, []); m.get(d.functionId).push(d); }
     omByFnCache.set(o, m);
   }
   return omByFnCache.get(o).get(f.id) || [];
@@ -4420,7 +4424,7 @@ function omPointsAt(ob) {
 }
 function omOpen(d, cp) {
   S.omFocus = { decision: d.id, copy: cp ? cp.id : null };
-  if (d.functionId != null) navigate(`#/fn/${d.functionId}/mcdc`);
+  if (omFn(d)) navigate(`#/fn/${d.functionId}/mcdc`);
   else navigate('#/overview');
 }
 
@@ -4461,7 +4465,7 @@ function omDecisionBox(o, d) {
   box.append(head);
   box.append(h('p', { class: flight ? 'om-label' : 'om-label bad' }, flight ? `${OM_FLIGHT_LABEL}. Executed under QEMU, an emulator, not the target computer.` : `Not a flight-object result: the object-trace input was refused (${o.refusedInput}).`));
   if (d.refused) box.append(h('p', { class: 'bad' }, `${d.refused.code}: ${d.refused.detail}`));
-  if (d.functionId == null) box.append(h('p', { class: 'muted' }, `Not anchored to a function: ${d.anchor || 'no one function holds all its copies'}.`));
+  if (!omFn(d)) box.append(h('p', { class: 'muted' }, `Not anchored to a function: ${d.anchor || 'no one function holds all its copies'}.`));
   if (d.reliedOn.length) {
     const ex = new Map(o.exclusions.map(x => [x.identity, x]));
     box.append(h('div', { class: 'om-excl' }, h('b', {}, 'Rests on exclusion(s): '), 'every witnessed condition is conditionally witnessed and is not counted.',
@@ -4548,9 +4552,13 @@ function renderObjectMcdc(wrap, f) {
 function omErrorBox(err) {
   return h('div', { class: 'om-error bad' }, `The object-code MC/DC in this evidence does not re-derive: ${err}. No object-code result, count or verdict is shown.${omObjectDecides() ? '' : ' The LLVM MC/DC, which decides under the saved policy, is unaffected.'}`);
 }
-/// Bring the decision the Object tab opened into view, once.
+/// Bring the decision the Object tab opened into view, once: the focus is
+/// spent by the render that shows it (review of b6f2e7b), so a later
+/// re-render (a threshold change, another view) neither scrolls back to it
+/// nor re-selects its copy.
 function omScrollToFocus(root) {
   const f = S.omFocus; if (!f) return;
+  S.omFocus = null;
   setTimeout(() => {
     const el = [...(root.querySelectorAll ? root.querySelectorAll('.om-dec') : [])].find(x => x.dataset.om === f.decision);
     if (el && el.scrollIntoView) el.scrollIntoView({ block: 'start' });
@@ -4587,10 +4595,10 @@ function renderObjectMcdcOverview(o) {
     const state = d.refused ? `refused (${d.refused.code})` : om.refusedInput ? 'input refused' : `${c.p}/${c.n} proven${c.cw ? ` · +${c.cw} conditionally witnessed` : ''}`;
     list.append(h('tr', { 'data-om': d.id }, h('td', { class: 'mono' }, d.id, ' ', h('code', {}, d.text)), h('td', { class: 'mono' }, `${d.file}:${d.conditions[0] ? d.conditions[0].line : '?'}`),
       h('td', { class: d.refused || om.refusedInput ? 'bad' : c.p === c.n ? 'ok' : c.cw ? 'cw' : 'bad' }, state),
-      h('td', {}, d.functionId != null ? h('a', { class: 'lnk', onclick: () => omOpen(d, null) }, fn(d.functionId).name) : h('span', { class: 'muted' }, `not anchored: ${d.anchor || ''}`))));
+      h('td', {}, omFn(d) ? h('a', { class: 'lnk', onclick: () => omOpen(d, null) }, omFn(d).name) : h('span', { class: 'muted' }, `not anchored: ${d.anchor || ''}`))));
   }
   o.append(list);
-  for (const d of om.decisions.filter(d => d.functionId == null)) o.append(omDecisionBox(om, d));
+  for (const d of om.decisions.filter(d => !omFn(d))) o.append(omDecisionBox(om, d));
   omScrollToFocus(o);
 }
 
@@ -4609,9 +4617,9 @@ function omCategories(o, form) {
     { name: 'inventoried', count: n, note: 'declared in the decision file, not reconciled against the build' },
     { name: 'accepted', count: accepted.length, note: 'mapped and bound to the campaign' },
     { name: 'refused', count: o.refusedInput ? n : reasons.reduce((k, c) => k + byReason[c], 0), note: refusedNote },
-    { name: 'absent', count: code('absent-in-object'), note: 'absent-in-object: mapping found no code in the flight ELF' },
+    { name: 'absent', count: null, note: 'not available in this milestone: mapping does not tell code absent from the flight ELF apart from code it cannot observe, and refuses both as not-branch-observable' },
     { name: 'not traced', count: neverRan + code('not-traced'), note: 'accepted, but no compiled copy ran in any test\'s start' },
-    { name: 'outcome-check-dependent', count: code('outcome-check-dependent'), note: 'an outcome-shared condition without operand recomputation: no credit' },
+    { name: 'outcome-check-dependent', count: null, note: 'not available in this milestone: a compare this version cannot model is refused (slice-unknown, copy-unattributed), not marked outcome-check-dependent' },
     { name: 'conditions proven', count: results('proven'), note: 'counted in the deciding form\'s fraction' },
     { name: 'conditions conditionally witnessed', count: results('conditionallyWitnessed'), note: 'every copy has a pair, but the inventory rests on an exclusion: shown, never counted' },
     { name: 'conditions unproven', count: results('unproven'), note: 'no valid pair in every compiled copy, or the decision or input refused' },

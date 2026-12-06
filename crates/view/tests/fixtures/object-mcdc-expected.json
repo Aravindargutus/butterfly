@@ -18,9 +18,9 @@
           "note": "none"
         },
         {
-          "count": 0,
+          "count": null,
           "name": "absent",
-          "note": "absent-in-object: mapping found no code in the flight ELF"
+          "note": "not available in this milestone: mapping does not tell code absent from the flight ELF apart from code it cannot observe, and refuses both as not-branch-observable"
         },
         {
           "count": 0,
@@ -28,9 +28,9 @@
           "note": "accepted, but no compiled copy ran in any test's start"
         },
         {
-          "count": 0,
+          "count": null,
           "name": "outcome-check-dependent",
-          "note": "an outcome-shared condition without operand recomputation: no credit"
+          "note": "not available in this milestone: a compare this version cannot model is refused (slice-unknown, copy-unattributed), not marked outcome-check-dependent"
         },
         {
           "count": 0,
@@ -80,9 +80,9 @@
           "note": "none"
         },
         {
-          "count": 0,
+          "count": null,
           "name": "absent",
-          "note": "absent-in-object: mapping found no code in the flight ELF"
+          "note": "not available in this milestone: mapping does not tell code absent from the flight ELF apart from code it cannot observe, and refuses both as not-branch-observable"
         },
         {
           "count": 0,
@@ -90,9 +90,9 @@
           "note": "accepted, but no compiled copy ran in any test's start"
         },
         {
-          "count": 0,
+          "count": null,
           "name": "outcome-check-dependent",
-          "note": "an outcome-shared condition without operand recomputation: no credit"
+          "note": "not available in this milestone: a compare this version cannot model is refused (slice-unknown, copy-unattributed), not marked outcome-check-dependent"
         },
         {
           "count": 0,
@@ -148,9 +148,9 @@
           "note": "none"
         },
         {
-          "count": 0,
+          "count": null,
           "name": "absent",
-          "note": "absent-in-object: mapping found no code in the flight ELF"
+          "note": "not available in this milestone: mapping does not tell code absent from the flight ELF apart from code it cannot observe, and refuses both as not-branch-observable"
         },
         {
           "count": 0,
@@ -158,9 +158,9 @@
           "note": "accepted, but no compiled copy ran in any test's start"
         },
         {
-          "count": 0,
+          "count": null,
           "name": "outcome-check-dependent",
-          "note": "an outcome-shared condition without operand recomputation: no credit"
+          "note": "not available in this milestone: a compare this version cannot model is refused (slice-unknown, copy-unattributed), not marked outcome-check-dependent"
         },
         {
           "count": 1,
@@ -210,9 +210,9 @@
           "note": "none"
         },
         {
-          "count": 0,
+          "count": null,
           "name": "absent",
-          "note": "absent-in-object: mapping found no code in the flight ELF"
+          "note": "not available in this milestone: mapping does not tell code absent from the flight ELF apart from code it cannot observe, and refuses both as not-branch-observable"
         },
         {
           "count": 0,
@@ -220,9 +220,9 @@
           "note": "accepted, but no compiled copy ran in any test's start"
         },
         {
-          "count": 0,
+          "count": null,
           "name": "outcome-check-dependent",
-          "note": "an outcome-shared condition without operand recomputation: no credit"
+          "note": "not available in this milestone: a compare this version cannot model is refused (slice-unknown, copy-unattributed), not marked outcome-check-dependent"
         },
         {
           "count": 1,
@@ -335,9 +335,9 @@
           "note": "none"
         },
         {
-          "count": 0,
+          "count": null,
           "name": "absent",
-          "note": "absent-in-object: mapping found no code in the flight ELF"
+          "note": "not available in this milestone: mapping does not tell code absent from the flight ELF apart from code it cannot observe, and refuses both as not-branch-observable"
         },
         {
           "count": 0,
@@ -345,9 +345,9 @@
           "note": "accepted, but no compiled copy ran in any test's start"
         },
         {
-          "count": 0,
+          "count": null,
           "name": "outcome-check-dependent",
-          "note": "an outcome-shared condition without operand recomputation: no credit"
+          "note": "not available in this milestone: a compare this version cannot model is refused (slice-unknown, copy-unattributed), not marked outcome-check-dependent"
         },
         {
           "count": 2,
@@ -397,9 +397,9 @@
           "note": "none"
         },
         {
-          "count": 0,
+          "count": null,
           "name": "absent",
-          "note": "absent-in-object: mapping found no code in the flight ELF"
+          "note": "not available in this milestone: mapping does not tell code absent from the flight ELF apart from code it cannot observe, and refuses both as not-branch-observable"
         },
         {
           "count": 0,
@@ -407,9 +407,9 @@
           "note": "accepted, but no compiled copy ran in any test's start"
         },
         {
-          "count": 0,
+          "count": null,
           "name": "outcome-check-dependent",
-          "note": "an outcome-shared condition without operand recomputation: no credit"
+          "note": "not available in this milestone: a compare this version cannot model is refused (slice-unknown, copy-unattributed), not marked outcome-check-dependent"
         },
         {
           "count": 2,
@@ -465,9 +465,9 @@
           "note": "shape-differs 1"
         },
         {
-          "count": 0,
+          "count": null,
           "name": "absent",
-          "note": "absent-in-object: mapping found no code in the flight ELF"
+          "note": "not available in this milestone: mapping does not tell code absent from the flight ELF apart from code it cannot observe, and refuses both as not-branch-observable"
         },
         {
           "count": 0,
@@ -475,9 +475,9 @@
           "note": "accepted, but no compiled copy ran in any test's start"
         },
         {
-          "count": 0,
+          "count": null,
           "name": "outcome-check-dependent",
-          "note": "an outcome-shared condition without operand recomputation: no credit"
+          "note": "not available in this milestone: a compare this version cannot model is refused (slice-unknown, copy-unattributed), not marked outcome-check-dependent"
         },
         {
           "count": 1,
@@ -527,9 +527,9 @@
           "note": "shape-differs 1"
         },
         {
-          "count": 0,
+          "count": null,
           "name": "absent",
-          "note": "absent-in-object: mapping found no code in the flight ELF"
+          "note": "not available in this milestone: mapping does not tell code absent from the flight ELF apart from code it cannot observe, and refuses both as not-branch-observable"
         },
         {
           "count": 0,
@@ -537,9 +537,9 @@
           "note": "accepted, but no compiled copy ran in any test's start"
         },
         {
-          "count": 0,
+          "count": null,
           "name": "outcome-check-dependent",
-          "note": "an outcome-shared condition without operand recomputation: no credit"
+          "note": "not available in this milestone: a compare this version cannot model is refused (slice-unknown, copy-unattributed), not marked outcome-check-dependent"
         },
         {
           "count": 1,
