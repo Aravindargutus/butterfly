@@ -155,7 +155,18 @@ pub(super) fn run(dir: &Path, args: &[OsString]) -> Result<i32> {
     let program = super::resolve(Path::new(&delegate)).and_then(|p| p.canonicalize().ok());
     let status = Command::new(&delegate).args(forwarded).status()?;
     if status.success() {
-        let capture = prepared.and_then(|p| p.finish(program.context("the linker executable could not be resolved")?));
+        // The program that ran, resolved: the name checked before the link
+        // was the one asked for, which a link can stand behind (review of
+        // 0440d16).
+        let capture = prepared.and_then(|p| {
+            let program = program.context("the linker executable could not be resolved")?;
+            anyhow::ensure!(
+                program.file_name().and_then(|n| n.to_str()) == Some("rust-lld"),
+                "the linker resolves to {}, not rust-lld: it is outside the qualified GNU LLD configuration",
+                program.display()
+            );
+            p.finish(program)
+        });
         let value = match capture {
             Ok(capture) => serde_json::to_value(capture)?,
             Err(e) => serde_json::json!({"refused": format!("{e:#}")}),

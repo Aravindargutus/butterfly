@@ -2372,6 +2372,11 @@ impl Evidence {
                 return Err("objectMcdc.policy is not the evidence's mcdcPolicy".into());
             }
             o.check()?;
+            // Its decisions' functions are this evidence's, as every other
+            // function index is (review of 0440d16).
+            if let Some(d) = o.decisions.iter().find(|d| d.function_id.is_some_and(|i| i >= self.functions.len())) {
+                return Err(format!("objectMcdc decision {}: functionId {} is past the {} functions", d.id, d.function_id.unwrap_or_default(), self.functions.len()));
+            }
         }
         // Counter consistency: covered can never exceed total. The viewer and
         // the worklist subtract these pairs, so a document where they are

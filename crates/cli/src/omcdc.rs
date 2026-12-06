@@ -159,9 +159,6 @@ fn plan(image: &Path, config: &Path, plugin: &Path, out: &Path, runner_file: &Pa
             bail!("omcdc plan: --runner-file {} is one of the plan's inputs ({})", runner_file.display(), i.display());
         }
     }
-    if std::fs::symlink_metadata(out).is_ok_and(|m| m.file_type().is_symlink()) {
-        bail!("omcdc plan: --out {} is a link: the evidence folder is a folder of its own", out.display());
-    }
     let out_at = out
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -169,6 +166,11 @@ fn plan(image: &Path, config: &Path, plugin: &Path, out: &Path, runner_file: &Pa
         .canonicalize()
         .with_context(|| format!("the folder of {}", out.display()))?
         .join(out.file_name().ok_or_else(|| anyhow!("--out names no folder"))?);
+    // Judged on the folder's own name: `link/` would have the system follow
+    // the link before saying what it is (review of 0440d16).
+    if std::fs::symlink_metadata(&out_at).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("omcdc plan: --out {} is a link: the evidence folder is a folder of its own", out.display());
+    }
     if runner_at.starts_with(&out_at) {
         bail!("omcdc plan: --runner-file {} is inside the evidence folder, which Monarch seals: put it beside the folder", runner_file.display());
     }

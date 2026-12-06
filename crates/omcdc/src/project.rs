@@ -267,7 +267,9 @@ pub fn read_decisions(text: &str) -> Result<Vec<Declared>, ProjectError> {
         let mut conds = Vec::new();
         for (n, c) in d.condition.iter().enumerate() {
             let [from, to] = c.cols;
-            if from == 0 || to < from {
+            // An end at u32::MAX names no column a line has, and the span
+            // after it would not be representable (review of 0440d16).
+            if from == 0 || to < from || to == u32::MAX {
                 return err("decision-invalid", format!("decision {}, condition {}: cols [{from}, {to}] are not a 1-based inclusive byte span", d.id, n + 1));
             }
             let ty = int_ty(&c.ty).ok_or_else(|| ProjectError {

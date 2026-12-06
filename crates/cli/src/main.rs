@@ -1199,7 +1199,8 @@ fn main() -> Result<()> {
             if let Some(cp) = &config {
                 let text = std::fs::read_to_string(cp).with_context(|| cp.display().to_string())?;
                 let sections = butterfly_omcdc::project::read_config(&text)?;
-                let now = sections.policy_given.then(|| butterfly_ingest::object_mcdc::policy_of(&sections.policy));
+                // By the rule ingest saved it by (review of 0440d16).
+                let now = butterfly_ingest::object_mcdc::saved_policy(&sections, ev.object_mcdc.is_some());
                 if now != ev.mcdc_policy {
                     let show = |p: &Option<butterfly_model::object_mcdc::Policy>| match p {
                         None => "none".to_string(),

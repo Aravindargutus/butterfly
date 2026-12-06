@@ -73,6 +73,8 @@ fn a_decision_file_is_refused_by_name() {
         (without(TWO, "cols = [17, 22]", "cols = [10, 22]"), "decision-overlap", "overlap on line 28"),
         (without(TWO, "cols = [8, 12]", "cols = [0, 12]"), "decision-invalid", "1-based inclusive"),
         (without(TWO, "cols = [8, 12]", "cols = [12, 8]"), "decision-invalid", "1-based inclusive"),
+        // review of 0440d16: no line has a column at u32::MAX
+        (without(TWO, "cols = [8, 12]", "cols = [8, 4294967295]"), "decision-invalid", "1-based inclusive"),
         (without(TWO, "type = \"i32\"", "type = \"int\""), "decision-invalid", "type \"int\""),
         (without(TWO, "rel = \">\"", "rel = \"=>\""), "decision-invalid", "rel \"=>\""),
         (without(TWO, "k = -1", "k = 2147483648"), "decision-invalid", "outside"),
