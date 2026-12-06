@@ -269,3 +269,38 @@ fn m13_a_passing_test_without_attributed_coverage_is_not_agreement() {
     assert!(r.agreed.is_empty(), "{r:?}");
     assert!(r.not_checked[0].reason.contains("Monarch recorded no coverage profile"), "{}", r.not_checked[0].reason);
 }
+
+/// The review of c3b6a95: a run whose profiles all reach the aggregate but
+/// none of which is attributed (none is fork-free) leaves the evidence with
+/// no test runs at all. A passing claimed test is still not agreement: its
+/// reach was not checked, exactly as when another test's was.
+#[test]
+fn m14_no_attributed_test_at_all_is_not_agreement_either() {
+    use butterfly_model::monarch::{CoverageProfile, TestCoverage};
+    let run: &[(&str, &[&str], TestStatus)] = &[("t::forks", &["LLR-0"], TestStatus::Pass)];
+    let mut e = evidence(run, true);
+    let tr = e.test_results.as_mut().unwrap();
+    tr.tests[0].coverage_profile =
+        Some(CoverageProfile { file: "x/1.profraw".into(), state: "collected".into(), exited: true, other_files: 0, fork_free: false, bytes: None, sha256: None, reason: None });
+    tr.tests[0].coverage = Some(TestCoverage { in_aggregate: true, eligible: false, reason: Some("fork-free-not-established".into()), test_run: None });
+    assert!(e.tests.is_empty());
+    let r = compare(&e, &claiming(&["t::forks"]));
+    assert!(r.disagreements.is_empty(), "{r:?}");
+    assert!(r.agreed.is_empty(), "a passing verdict alone is not agreement: {r:?}");
+    assert_eq!(r.not_checked.iter().map(|n| (n.kind.as_str(), n.claimed.as_str())).collect::<Vec<_>>(), [("test-reach-not-checked", "t::forks")], "{r:?}");
+    assert!(r.not_checked[0].reason.contains("not attributed to it (fork-free-not-established)"), "{}", r.not_checked[0].reason);
+
+    // a claimed test the run does not know is not found, not "no per-test
+    // data" (that would tell the user to re-run with --tests, which cannot
+    // be combined with --monarch-profiles)
+    // (`t::forks` still cites LLR-0 without the document claiming it)
+    let r = compare(&e, &claiming(&["t::deleted"]));
+    assert_eq!(kinds(&r), ["test-not-found", "cited-not-claimed"], "{r:?}");
+    assert!(r.agreed.is_empty() && r.not_checked.is_empty(), "{r:?}");
+
+    // control: without coverage profiles, Monarch's verdict alone is judged
+    // (#18), as before
+    let r = compare(&evidence(run, true), &claiming(&["t::forks"]));
+    assert!(r.disagreements.is_empty() && r.not_checked.is_empty(), "{r:?}");
+    assert_eq!(r.agreed, vec!["LLR-0"]);
+}

@@ -310,8 +310,10 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
                 // reached this requirement's lines was not checked, and a
                 // passing verdict alone must not make the requirement agree,
                 // nor may the coverage other tests have hide that (review of
-                // 7515f80).
-                if let Some(mt) = bound.and_then(|m| m.find(t)).filter(|_| per_test) {
+                // 7515f80). That holds as much when no test's profile was
+                // attributed at all, and the evidence has no test runs
+                // (review of c3b6a95).
+                if let Some(mt) = bound.and_then(|m| m.find(t)).filter(|_| per_test || from_profiles) {
                     let why = match mt.coverage.as_ref() {
                         Some(c) if !c.eligible => format!("its coverage profile was not attributed to it ({})", c.reason.as_deref().unwrap_or("not eligible")),
                         _ if mt.coverage_profile.is_none() && from_profiles => "Monarch recorded no coverage profile for it".to_string(),
@@ -342,7 +344,11 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
                     });
                     continue;
                 }
-                if per_test {
+                // Coverage from Monarch's profiles is per-test data even
+                // when none of it was attributed: Monarch's run lists every
+                // test it ran, so a claim it does not know was not run
+                // (review of c3b6a95).
+                if per_test || (from_profiles && bound.is_some()) {
                     out.disagreements.push(Disagreement {
                         kind: "test-not-found".into(),
                         requirement: req.id.clone(),

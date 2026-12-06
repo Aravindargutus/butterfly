@@ -446,9 +446,11 @@ pub(crate) fn is_sha256(s: &str) -> bool {
 /// Whether a test's coverage decision is the one ingest gives its profile
 /// (#21 review): the reason follows from the profile's state, whether it
 /// exited, is in its own test's directory and is fork-free, so a decision
-/// edited to contradict them is refused on load. `wrong-path` is allowed
-/// for any collected profile, since a link in the coverage directory is
-/// found only when it is read.
+/// edited to contradict them is refused on load. `wrong-path` is a profile
+/// outside its own test's directory, or one inside it that is found, when
+/// read, to be a link elsewhere; only a profile that exited is read, so one
+/// in its own directory that did not exit is never `wrong-path` (review of
+/// c3b6a95).
 fn decision_fits(c: &TestCoverage, p: &CoverageProfile, id: &str) -> bool {
     let reason = c.reason.as_deref();
     match p.state.as_str() {
@@ -460,7 +462,7 @@ fn decision_fits(c: &TestCoverage, p: &CoverageProfile, id: &str) -> bool {
         "collected" => {
             !c.eligible
                 && match reason {
-                    Some("wrong-path") => true,
+                    Some("wrong-path") => !names_its_test(&p.file, id) || p.exited,
                     Some("not-exited") => names_its_test(&p.file, id) && !p.exited,
                     Some("missing-file" | "digest-mismatch") => names_its_test(&p.file, id) && p.exited,
                     _ => false,

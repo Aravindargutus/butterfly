@@ -511,7 +511,7 @@ fn tampered_coverage_decisions_are_refused_on_load() {
     let (o, ev) = ingest(&root, &run, &dir, &[]);
     assert!(o.status.success(), "{}", err(&o));
     let original = evidence(&ev);
-    let tampers: [(&str, &str); 11] = [
+    let tampers: [(&str, &str); 12] = [
         ("testRun", "is attributed as test run"),
         ("sha256", "no monarch-profile input is its file"),
         // the reviewer's #20 probes
@@ -527,6 +527,9 @@ fn tampered_coverage_decisions_are_refused_on_load() {
         // reason on a collected profile, no profile in the aggregate, and
         // profile inputs with nothing else
         ("decision-contradicts-profile", "is not the one its profile gives"),
+        // review of c3b6a95: a profile in its own test's directory that did
+        // not exit is never read, so ingest can never find it elsewhere
+        ("wrong-path-on-an-unread-profile", "is not the one its profile gives"),
         ("blank-profile-reason", "has a reason exactly when it is unreadable"),
         ("none-in-aggregate", "no test's profile is in the aggregate"),
         ("orphaned-profile-inputs", "monarch-profile inputs, but no testResults"),
@@ -554,6 +557,20 @@ fn tampered_coverage_decisions_are_refused_on_load() {
             "decision-contradicts-profile" => {
                 t["coverage"] = json!({"inAggregate": true, "eligible": false, "reason": "fork-free-not-established"});
                 v["tests"] = json!([]);
+                for t in v["testResults"]["tests"].as_array_mut().unwrap() {
+                    t["coverage"].as_object_mut().unwrap().remove("testRun");
+                }
+            }
+            "wrong-path-on-an-unread-profile" => {
+                t["coverageProfile"]["exited"] = json!(false);
+                t["coverage"] = json!({"inAggregate": false, "eligible": false, "reason": "wrong-path"});
+                // as ingest would leave it: an unread profile is no input
+                let file = t["coverageProfile"]["file"].as_str().unwrap().to_string();
+                v["provenance"]["inputs"].as_array_mut().unwrap().retain(|i| !(i["role"] == "monarch-profile" && i["path"].as_str().unwrap().ends_with(&file)));
+                v["tests"] = json!([]);
+                for f in v["functions"].as_array_mut().unwrap() {
+                    f["tests"] = json!([]);
+                }
                 for t in v["testResults"]["tests"].as_array_mut().unwrap() {
                     t["coverage"].as_object_mut().unwrap().remove("testRun");
                 }
