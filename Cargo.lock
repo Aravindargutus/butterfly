@@ -169,10 +169,12 @@ dependencies = [
  "butterfly-model",
  "butterfly-omcdc",
  "butterfly-testsupport",
+ "butterfly-trace",
  "butterfly-view",
  "clap",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "toml",
@@ -229,6 +231,21 @@ name = "butterfly-testsupport"
 version = "0.2.0"
 dependencies = [
  "tempfile",
+]
+
+[[package]]
+name = "butterfly-trace"
+version = "0.2.0"
+dependencies = [
+ "butterfly-ingest",
+ "butterfly-model",
+ "butterfly-testsupport",
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "toml",
+ "yaml-rust2",
 ]
 
 [[package]]

@@ -138,6 +138,7 @@ cargo uninstall butterfly
 | `doctor <dir>` | check a build directory *before* ingesting it: is everything butterfly needs here, and if not, what should the build produce instead — with the fix named beside it, per build system where the build system is the cause and per toolchain where it is not. Exit 3 when something would make the evidence **wrong** rather than merely thinner. |
 | `claims <evidence>` | compare the requirements document's own traceability claims with what the build measured. Exit 3 when they disagree, `--json` for machines. |
 | `requirements <input…>` | **optional.** read low-level requirement text from YAML, CSV or Markdown into `requirements.json` beside the evidence, so a `@satisfies` tag can show what it refers to. A directory is walked for `llr.yaml`, `llr.csv` and `llr.md` (and `.yml`/`.markdown`). Kept out of the evidence deliberately: prose is owned by the requirements tool and baselined on its own schedule. |
+| `trace check` | **opt-in.** DO-178C trace data from your own YAML records: system, high-level and low-level requirements, test cases and procedures. Checks every record and link and gives each trace obligation one outcome under a profile and your software level. Exit 3 for CI, `--json` for machines. Active only with a `[trace]` section in `butterfly.toml`; see [Trace data](#trace-data-butterfly-trace-check). |
 
 `ingest <dir>` discovers what it needs: the llvm-cov export, the
 non-instrumented binary, `build-info.txt`, `*.su` stack files, a `*trace*.log`,
@@ -650,6 +651,57 @@ test; and functions carrying no requirement tag at all — the §6.4.4.3.c
 question. `examples/c-per-test` demonstrates all three, one of each, by
 design.
 
+### Per-test coverage from a Monarch run
+
+```sh
+butterfly ingest build --source-root . \
+  --monarch-results monarch.jsonl --monarch-profiles coverage-profiles
+```
+
+A Monarch run made with `--coverage-profiles DIR` keeps each test's LLVM profile in
+a directory of its own and records it in the results file with its size,
+SHA-256, and whether it can be trusted; Monarch measures nothing. Given that
+directory (or a copy of it), Butterfly makes the coverage itself, with the
+`llvm-profdata` and `llvm-cov` the operator chooses: `--llvm-bin`, then
+`BUTTERFLY_LLVM_BIN`, then `LLVM_BIN`, then the local toolchains Butterfly
+discovers. They must be those of the compiler that wrote the profiles, as
+llvm-profdata refuses a raw profile of another format version. The
+`llvm_bin` a build's build-info records is data from the build under
+analysis: compared with the tools run and noted when it differs, never run.
+The tools are recorded with their version and SHA-256, with every profile,
+in provenance:
+
+- **The aggregate** is the merge of every profile that was collected, whose
+  process exited, and that is the file the record names. It is the coverage
+  every count in the evidence comes from, so the build directory supplies no
+  coverage export, and `--tests` is not given. The profiles are given to
+  `llvm-profdata` in a list file, so a large run is not limited by the
+  host's command-line length.
+- **Each test's own coverage** comes from its profile alone, attributed as a
+  test run named by the Monarch test's identity, when the profile is also
+  fork-free: a process created by `fork` keeps the test's profile name and
+  can write into it. Every such test is credited whatever its verdict; the
+  requirements matrix and the report show the verdict beside it.
+- **A profile belongs to its test** only when its path is exactly
+  `<sha256 of the test's identity>/<pid>.profraw` inside DIR, opened through
+  DIR and the test's directory with no link followed at either, read once,
+  and checked against the recorded size and digest before the tools see
+  those same bytes. The coverage binary is likewise exported from the
+  snapshot whose digest binds the run. One that is not used keeps its reason:
+  `absent`, `unreadable`, `not-exited`, `fork-free-not-established` (Monarch
+  did not establish that no fork occurred), `digest-mismatch`,
+  `missing-file`, or `wrong-path`.
+- **Bound to this build.** A coverage run's executable is the instrumented
+  binary its coverage is exported from, which Butterfly never analyses as
+  object code; so the run is bound when Monarch's executable is that
+  coverage binary (in the build directory, by SHA-256) and its commit is the
+  source revision.
+
+Refused, naming why: a run that recorded no profiles, one with no usable
+profile (with each test's reason; no evidence is written), one not bound to
+the build, profile records that disagree with each other, and the
+combination with `--tests` or a build coverage export.
+
 ## What to test next
 
 `summary` ends with a worklist, and the Overview page carries the same list:
@@ -1003,7 +1055,13 @@ looser matches. A `file::id` claim whose ID Monarch ran in another file, or
 names a test Monarch did not execute (for which it records no file), is
 listed as not checked (`monarch-file-unverified`). Monarch answers
 whether a test ran, cites the requirement and passed, not which lines it
-executed; that still needs per-test coverage.
+executed; that needs per-test coverage, which a Monarch run made with
+`--coverage-profiles` supplies through `--monarch-profiles` (see
+*Per-test coverage from a Monarch run*). Where the evidence has per-test
+coverage but none for a claimed test that Monarch ran, as when its profile
+was not attributed, the test's verdict is still checked and its reach is
+listed as not checked (`test-reach-not-checked`, with the profile's
+reason): a passing verdict alone does not make the requirement agree.
 
 A tag is checked against the document as well as the document against the
 tags: code claiming a requirement nobody wrote down is as much a hole in the
@@ -1038,6 +1096,90 @@ unverified requirement as traced — the one outcome worse than a false alarm.
 
 butterfly never edits the requirements file. Saying where the two accounts
 differ is this tool's business; deciding which is wrong is not.
+
+## Trace data (`butterfly trace check`)
+
+DO-178C §11.21 asks for trace data in both directions between system
+requirements, high-level requirements, low-level requirements, source code,
+test cases, test procedures and test results. `butterfly trace check` reads
+the records you already keep in YAML and reports, for each item, whether
+each of those associations holds. It does not decide compliance. Which
+objectives apply depends on your software level, and you check the mapping
+against your controlled copy of DO-178C.
+
+It is an add-on. Nothing changes until `butterfly.toml` has a `[trace]`
+section; it writes no file; and no other command reads anything from it. A
+`trace.json` left beside the evidence or in the build directory changes no
+output of `ingest`, `requirements`, `summary`, `claims`, `check`, `report`
+or `doctor` (`crates/cli/tests/trace_legacy_unchanged.rs`).
+
+```toml
+[trace]
+level = "C"                  # required: A, B, C or D. There is no default.
+
+[trace.files]                # globs, relative to this file; each must match
+requirements = ["reqs/*.yaml"]
+cases = ["tests/cases.yaml"]
+procedures = ["tests/procedures.yaml"]
+```
+
+A YAML file holds `requirements:`, `test_cases:` and `test_procedures:`
+lists. A requirement's `type` is `system`, `high-level`, `low-level` or
+`derived`; an HLR names its system parents in `parents`, and an LLR its HLR
+parents. The legacy `traceability.parent` of
+[`examples/c-per-test/llr.yaml`](examples/c-per-test/llr.yaml) is read too,
+but not together with `parents`. A test case `verifies` requirements and
+says whether it is `normal` or `robustness`. A procedure `implements` cases
+and lists the tests it `executes`, each with the cases it exercises.
+
+```sh
+butterfly trace check                     # ./butterfly.toml, development profile
+butterfly trace check --profile release   # a release baseline
+butterfly trace check --json
+```
+
+Each finding has a code (`TR-I-*` for records, `TR-L-*` for links, `TR-S-*`
+for the profile), a file and a line. Only a path that does not exist is an
+empty match. A directory a glob cannot read is an error naming it. So is a
+symbolic link a wildcard would have to go through: like ingest (#341),
+trace reads what a wildcard finds only as the file at that name, through
+the directory it found it in, held open, so a directory swapped for a link
+or another directory mid-check is never read through. A path you write out
+in full, or the part of a pattern before its first wildcard, follows links
+as written. Every obligation gets exactly one
+outcome: *satisfied*, *declared*, *gap*, *not checked* or *not applicable*.
+"Not checked" is never counted as a pass. The summary always gives the count
+of each outcome, so a passing check states what it did not look at:
+
+```text
+35 satisfied · 0 declared · 0 gaps · 22 not checked (no evidence given; no results given) · 5 not applicable
+```
+
+- **`verified_by`** names the document and version that verify a
+  requirement by analysis or review. Write it on one line as
+  `SVR-12 rev C`, or as `{ doc: SVR-12, version: C }`. Anything else, such
+  as free text or a document with no version, gives no credit.
+- **Only an active record discharges.** Statuses are classed as active
+  (`approved`, `accepted`, `implemented`, `verified`), planned, draft
+  (`proposed`, `in-work`) or retired (`deleted`, `rejected`, `obsolete`). A
+  draft is shown and discharges nothing. A retired record is a tombstone,
+  and a link to one is an error. Set your own statuses in `[trace.status]`.
+- **`development`** fails on record and link errors and on required gaps.
+  It lowers the robustness-case and undocumented-code obligations to
+  warnings. A planned item, and an active one waiting only on planned
+  ones, is *not applicable*; a parent still `TBD-*` is *not checked* with a
+  warning. **`release`** also fails on *not checked*, on draft records and
+  on planned records (`TR-S-03`), even where the level turns their
+  obligations off.
+- **The level decides which obligations are required.** At level D the
+  HLR-to-LLR, LLR and code obligations are off (`O-HLR-DOWN`, `O-LLR-UP`,
+  `O-LLR-CODE`, `O-CODE-REQ`, and the LLR test-case obligations). `[trace.profile.<name>.obligations]` overrides
+  any of them: `"O-HLR-DOWN" = "required"`.
+
+This is the first part of the trace work. Code links, test results and
+their binding to the analysed build come next. Until then, the
+obligations that need them (`O-LLR-CODE`, `O-TC-RUN`, `O-TP-RUN`,
+`O-CODE-REQ`) are *not checked*, so `release` cannot pass yet.
 
 ## GCC coverage (gcov)
 

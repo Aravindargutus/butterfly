@@ -1,0 +1,129 @@
+# A normal-range and a robustness case for every HLR and LLR (DO-178C 6.4.2.1, 6.4.2.2).
+
+test_cases:
+
+  - id: TC-LIM-SET-N
+    status: approved
+    verifies: [HLR-LIM-001]
+    category: normal
+    purpose: bounded altitude and climb rate within its normal range
+    inputs: values inside the configured envelope
+    conditions: none
+    expected: the documented in-range result
+    pass_criteria: the result equals the expected value exactly
+
+  - id: TC-LIM-SET-R
+    status: approved
+    verifies: [HLR-LIM-001]
+    category: robustness
+    robustness: out-of-range-input
+    purpose: bounded altitude and climb rate at and beyond its bounds
+    inputs: values on, just outside and far outside the envelope
+    conditions: none
+    expected: the documented bounded result, with no fault raised
+    pass_criteria: the result equals the expected value exactly
+
+  - id: TC-LIM-ENV-N
+    status: approved
+    verifies: [HLR-LIM-002]
+    category: normal
+    purpose: envelope report within its normal range
+    inputs: values inside the configured envelope
+    conditions: none
+    expected: the documented in-range result
+    pass_criteria: the result equals the expected value exactly
+
+  - id: TC-LIM-ENV-R
+    status: approved
+    verifies: [HLR-LIM-002]
+    category: robustness
+    robustness: out-of-range-input
+    purpose: envelope report at and beyond its bounds
+    inputs: values on, just outside and far outside the envelope
+    conditions: none
+    expected: the documented bounded result, with no fault raised
+    pass_criteria: the result equals the expected value exactly
+
+  - id: TC-LIM-ALT-N
+    status: approved
+    verifies: [LLR-LIM-001]
+    category: normal
+    purpose: altitude clamp within its normal range
+    inputs: values inside the configured envelope
+    conditions: none
+    expected: the documented in-range result
+    pass_criteria: the result equals the expected value exactly
+
+  - id: TC-LIM-ALT-R
+    status: approved
+    verifies: [LLR-LIM-001]
+    category: robustness
+    robustness: out-of-range-input
+    purpose: altitude clamp at and beyond its bounds
+    inputs: values on, just outside and far outside the envelope
+    conditions: none
+    expected: the documented bounded result, with no fault raised
+    pass_criteria: the result equals the expected value exactly
+
+  - id: TC-LIM-RATE-N
+    status: approved
+    verifies: [LLR-LIM-002]
+    category: normal
+    purpose: climb-rate bound within its normal range
+    inputs: values inside the configured envelope
+    conditions: none
+    expected: the documented in-range result
+    pass_criteria: the result equals the expected value exactly
+
+  - id: TC-LIM-RATE-R
+    status: approved
+    verifies: [LLR-LIM-002]
+    category: robustness
+    robustness: out-of-range-input
+    purpose: climb-rate bound at and beyond its bounds
+    inputs: values on, just outside and far outside the envelope
+    conditions: none
+    expected: the documented bounded result, with no fault raised
+    pass_criteria: the result equals the expected value exactly
+
+  - id: TC-LIM-FLT-N
+    status: approved
+    verifies: [LLR-LIM-003]
+    category: normal
+    purpose: fault names within its normal range
+    inputs: values inside the configured envelope
+    conditions: none
+    expected: the documented in-range result
+    pass_criteria: the result equals the expected value exactly
+
+  - id: TC-LIM-FLT-R
+    status: approved
+    verifies: [LLR-LIM-003]
+    category: robustness
+    robustness: out-of-range-input
+    purpose: fault names at and beyond its bounds
+    inputs: values on, just outside and far outside the envelope
+    conditions: none
+    expected: the documented bounded result, with no fault raised
+    pass_criteria: the result equals the expected value exactly
+
+  - id: TC-LIM-QRY-N
+    status: approved
+    verifies: [LLR-LIM-004]
+    category: normal
+    purpose: envelope query within its normal range
+    inputs: values inside the configured envelope
+    conditions: none
+    expected: the documented in-range result
+    pass_criteria: the result equals the expected value exactly
+
+  - id: TC-LIM-QRY-R
+    status: approved
+    verifies: [LLR-LIM-004]
+    category: robustness
+    robustness: out-of-range-input
+    purpose: envelope query at and beyond its bounds
+    inputs: values on, just outside and far outside the envelope
+    conditions: none
+    expected: the documented bounded result, with no fault raised
+    pass_criteria: the result equals the expected value exactly

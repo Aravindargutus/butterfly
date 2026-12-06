@@ -97,6 +97,15 @@ pub struct Instance {
     pub ranges: Vec<(u64, u64)>,
     /// Whether it is inlined into another function.
     pub inlined: bool,
+    /// Where in `.debug_info` the unit holding its declaration starts, when
+    /// the declaration is reached through a reference into another unit (its
+    /// file is then not resolved, and empty): whether that unit names a
+    /// source file says whether the declaration can be in it. References
+    /// are followed from unit to unit to the entry that carries the
+    /// declaration. [`u64::MAX`] when that cannot be done: a reference into
+    /// another section or past every unit, an entry that cannot be read, or
+    /// a chain with no declaration (review of cb634ae).
+    pub declared_in: Option<u64>,
 }
 
 impl Instance {
@@ -411,6 +420,20 @@ impl FlightElf {
         }
     }
 
+    /// [`Self::unit_names`] for the unit holding `.debug_info` offset
+    /// `offset` ([`Instance::declared_in`]): `None` when no unit does.
+    pub fn declaring_unit_names(&self, offset: u64, file: &str) -> Option<bool> {
+        let u = self.units.starts.iter().zip(&self.units.ends).position(|(&s, &e)| s <= offset && offset < e)?;
+        let files = &self.units.files[u];
+        if files.names.contains(file) {
+            Some(true)
+        } else if files.unresolved || files.names.iter().any(|name| possible_source_alias(name, file)) {
+            None
+        } else {
+            Some(false)
+        }
+    }
+
     /// The digest of `len` bytes of `.text` at `addr` (`None` outside it):
     /// what binds a justification to this code.
     pub fn code_digest(&self, addr: u64, len: u64) -> Option<String> {
@@ -579,6 +602,9 @@ type Slice<'a> = gimli::EndianSlice<'a, gimli::RunTimeEndian>;
 struct Units {
     at: BTreeMap<u64, BTreeSet<usize>>,
     files: Vec<UnitFiles>,
+    /// Where each unit of `files` starts and ends in `.debug_info`.
+    starts: Vec<u64>,
+    ends: Vec<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -606,9 +632,59 @@ fn debug_info(file: &object::File, start: u64, end: u64) -> Result<DebugInfo, St
     let mut rows: BTreeMap<u64, SourcePos> = BTreeMap::new();
     let mut instances = Vec::new();
     let mut covered = Units::default();
+    // Every unit's span of `.debug_info`, to follow references between
+    // units.
+    let mut spans = Vec::new();
+    let mut all = dwarf.units();
+    while let Some(h) = all.next().map_err(|e| e.to_string())? {
+        let from = h.offset().as_debug_info_offset().map_or(0, |o| o.0 as u64);
+        spans.push((from, from + h.length_including_self() as u64, h));
+    }
+    // The start of the unit whose entry at `.debug_info` offset `off`, or
+    // the entry it refers to, carries a declaration; `u64::MAX` if none can
+    // be found.
+    let declaring_unit = |mut off: u64| -> u64 {
+        for _ in 0..8 {
+            let Some((from, _, h)) = spans.iter().find(|(a, b, _)| *a <= off && off < *b) else { return u64::MAX };
+            // The declaration's file, as a file of that unit's table: `Ok(None)`
+            // when it says none (no attribute, or file 0 before DWARF 5),
+            // `Err` when it cannot be read or names no file of the table.
+            let Some(entry) = dwarf.unit(*h).ok().and_then(|u| {
+                let o = gimli::DebugInfoOffset(off as usize).to_unit_offset(h)?;
+                let e = u.entry(o).ok()?;
+                let file = match e.attr_value(gimli::DW_AT_decl_file) {
+                    Ok(None) => Ok(None),
+                    Ok(Some(gimli::AttributeValue::FileIndex(i))) => match u.line_program.as_ref().map(|p| p.header()) {
+                        Some(p) if !names_a_file(p.version(), i) => Ok(None),
+                        Some(p) if p.file(i).is_some() => Ok(Some(())),
+                        _ => Err(()),
+                    },
+                    _ => Err(()),
+                };
+                Some((file, e.attr_value(gimli::DW_AT_abstract_origin), e.attr_value(gimli::DW_AT_specification)))
+            }) else {
+                return u64::MAX;
+            };
+            let next = match entry {
+                (Ok(Some(())), _, _) => return *from,
+                (Ok(None), Ok(origin), Ok(spec)) => origin.or(spec),
+                _ => return u64::MAX,
+            };
+            off = match next {
+                Some(gimli::AttributeValue::UnitRef(o)) => match o.to_debug_info_offset(h) {
+                    Some(d) => d.0 as u64,
+                    None => return u64::MAX,
+                },
+                Some(gimli::AttributeValue::DebugInfoRef(o)) => o.0 as u64,
+                _ => return u64::MAX,
+            };
+        }
+        u64::MAX
+    };
     let mut units = dwarf.units();
     while let Some(h) = units.next().map_err(|e| e.to_string())? {
         let tag = h.offset().as_debug_info_offset().map_or(0, |o| o.0 as u64);
+        let h_len = h.length_including_self() as u64;
         let unit = dwarf.unit(h).map_err(|e| e.to_string())?;
         // A file of the unit's line table, resolved. Up to DWARF 4,
         // directory 0 is the unit's own directory.
@@ -634,7 +710,7 @@ fn debug_info(file: &object::File, start: u64, end: u64) -> Result<DebugInfo, St
                     };
                     let line = row.line().map(|l| l.get() as u32).unwrap_or(0);
                     // A row whose file cannot be read places its code nowhere.
-                    let pos = match row.file(header).and_then(|fe| path(header, fe)) {
+                    let pos = match row.file(header).filter(|_| names_a_file(header.version(), row.file_index())).and_then(|fe| path(header, fe)) {
                         Some(file) => SourcePos { file, line, col },
                         None => {
                             files.unresolved = true;
@@ -708,6 +784,7 @@ fn debug_info(file: &object::File, start: u64, end: u64) -> Result<DebugInfo, St
             // The declaration: on the entry, or through its abstract origin
             // or specification (within the unit).
             let mut decl = None;
+            let mut declared_in = None;
             let mut name = None;
             let mut at = Some(entry.clone());
             for _ in 0..8 {
@@ -716,6 +793,9 @@ fn debug_info(file: &object::File, start: u64, end: u64) -> Result<DebugInfo, St
                     name = e.attr_value(gimli::DW_AT_name).ok().flatten().and_then(|v| text(v, &unit));
                 }
                 let file = match e.attr_value(gimli::DW_AT_decl_file).map_err(|e| e.to_string())? {
+                    // DW_AT_decl_file 0 before DWARF 5 says no file is
+                    // specified: as if there were no attribute.
+                    Some(gimli::AttributeValue::FileIndex(i)) if header.is_some_and(|h| !names_a_file(h.version(), i)) => None,
                     Some(gimli::AttributeValue::FileIndex(i)) => {
                         let file = header.and_then(|h| path(h, h.file(i)?));
                         if file.is_none() {
@@ -735,23 +815,59 @@ fn debug_info(file: &object::File, start: u64, end: u64) -> Result<DebugInfo, St
                     break;
                 }
                 for a in [gimli::DW_AT_abstract_origin, gimli::DW_AT_specification] {
-                    if let Some(gimli::AttributeValue::UnitRef(o)) = e.attr_value(a).ok().flatten() {
-                        at = unit.entry(o).ok();
-                        break;
+                    match e.attr_value(a) {
+                        Ok(Some(gimli::AttributeValue::UnitRef(o))) => {
+                            at = unit.entry(o).ok();
+                            if at.is_none() {
+                                declared_in = Some(u64::MAX);
+                            }
+                            break;
+                        }
+                        Ok(Some(gimli::AttributeValue::DebugInfoRef(o))) => {
+                            declared_in = Some(declaring_unit(o.0 as u64));
+                            break;
+                        }
+                        Ok(None) => {}
+                        _ => {
+                            declared_in = Some(u64::MAX);
+                            break;
+                        }
                     }
                 }
             }
+            // A chain still going after its last hop was not followed to its
+            // end (review of cb634ae).
+            if decl.is_none() && at.is_some() {
+                declared_in = Some(u64::MAX);
+            }
             let (file, line) = decl.unwrap_or_default();
-            instances.push(Instance { file, line, name: name.unwrap_or_default(), ranges, inlined });
+            instances.push(Instance { declared_in: declared_in.filter(|_| file.is_empty()), file, line, name: name.unwrap_or_default(), ranges, inlined });
         }
         covered.files.push(files);
+        covered.starts.push(tag);
+        covered.ends.push(tag + h_len);
     }
     Ok((rows, instances, covered))
+}
+
+/// Whether file index `i` of a line program of DWARF `version` names a file.
+/// Before DWARF 5 the file table counts from 1: a row's file 0 is invalid,
+/// and a declaration's file 0 means no file is specified (DWARF 4 §2.14,
+/// §6.2.2), though gimli's `file(0)` then answers with the unit's own name
+/// (review of cb634ae).
+fn names_a_file(version: u16, i: u64) -> bool {
+    version >= 5 || i != 0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_zero_names_a_file_only_from_dwarf_5() {
+        assert!(!names_a_file(2, 0) && !names_a_file(4, 0));
+        assert!(names_a_file(4, 1) && names_a_file(5, 0) && names_a_file(5, 1));
+    }
 
     #[test]
     fn source_aliases_respect_known_directories_and_path_components() {

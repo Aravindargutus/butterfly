@@ -824,6 +824,10 @@ pub struct ExternalTool {
     pub name: String,
     pub path: String,
     pub version: String,
+    /// The SHA-256 of the executable, where butterfly recorded it: for the
+    /// LLVM tools that turn a Monarch run's profiles into coverage (#20).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2217,6 +2221,85 @@ impl Evidence {
     /// `files`, `functions`, `symbols`, `globals` and per-function `blocks`;
     /// an out-of-range index would panic mid-render. Validate once, on load,
     /// and fail with a message that names the offending field.
+    /// What was made of a Monarch run's profiles follows from this same
+    /// evidence, so none of it can be edited into an attribution it does not
+    /// support (#20, #20 review). Evidence is from profiles when it reads a
+    /// coverage binary or records any test's coverage; then:
+    ///
+    /// - the run is bound, and its executable is the coverage binary read;
+    /// - every test carries a decision;
+    /// - each profile in the aggregate is one `monarch-profile` input of its
+    ///   own: the record's file under the coverage directory, its size, its
+    ///   digest;
+    /// - every test run is attributed to exactly one test, of its identity,
+    ///   and every attributed test names one.
+    fn validate_monarch_coverage(&self) -> Result<(), String> {
+        let binaries: Vec<&InputArtifact> = self.provenance.inputs.iter().filter(|i| i.role == "coverage-binary").collect();
+        let decided = self.test_results.as_ref().is_some_and(|r| r.tests.iter().any(|t| t.coverage.is_some()));
+        // A profile input without the rest is checked too, not passed over
+        // (#21 review).
+        let profile_inputs = self.provenance.inputs.iter().any(|i| i.role == "monarch-profile");
+        if binaries.is_empty() && !decided && !profile_inputs {
+            return Ok(());
+        }
+        let fail = |why: String| Err(format!("testResults: coverage from Monarch profiles: {why}"));
+        let Some(r) = &self.test_results else { return fail("there are coverage-binary or monarch-profile inputs, but no testResults".into()) };
+        let [binary] = binaries.as_slice() else { return fail(format!("{} coverage-binary inputs, not one", binaries.len())) };
+        if binary.sha256 != r.executable_sha256 {
+            return fail(format!("the coverage binary read has sha256 {}, but Monarch's executable is {}", binary.sha256, r.executable_sha256));
+        }
+        if !r.binding.as_ref().is_some_and(monarch::Binding::bound) {
+            return fail("the run is not recorded as bound to this build, which coverage from its profiles requires".into());
+        }
+        if r.coverage_profiles.is_none() {
+            return fail("the run recorded no coverage_profiles".into());
+        }
+        let mut profiles: Vec<&InputArtifact> = self.provenance.inputs.iter().filter(|i| i.role == "monarch-profile").collect();
+        let mut runs: Vec<Option<&str>> = vec![None; self.tests.len()];
+        let mut in_aggregate = 0usize;
+        for t in &r.tests {
+            let Some(c) = &t.coverage else { return fail(format!("{} carries no coverage decision", t.id)) };
+            let p = t.coverage_profile.as_ref().ok_or_else(|| format!("testResults: {} has coverage but no profile", t.id))?;
+            if c.in_aggregate {
+                in_aggregate += 1;
+                // the ingest rule again: the file is this row's own test's,
+                // so two rows' whole profile records swapped are refused
+                // even though each still matches an input (#20 review)
+                if !monarch::names_its_test(&p.file, &t.id) {
+                    return fail(format!("{}'s profile {} is not in that test's own directory", t.id, p.file));
+                }
+                let suffix = format!("/{}", p.file);
+                let own = profiles.iter().position(|i| i.path.ends_with(&suffix) && Some(i.bytes) == p.bytes && Some(i.sha256.as_str()) == p.sha256.as_deref());
+                match own {
+                    Some(k) => {
+                        profiles.swap_remove(k);
+                    }
+                    None => return fail(format!("{}'s profile is in the aggregate, but no monarch-profile input is its file {} with its size and sha256", t.id, p.file)),
+                }
+            }
+            if let Some(run) = c.test_run {
+                match (self.tests.get(run), runs.get_mut(run)) {
+                    (Some(tr), Some(slot)) if tr.name == t.id && slot.is_none() => *slot = Some(t.id.as_str()),
+                    (Some(tr), Some(Some(other))) if tr.name == t.id => return fail(format!("test run {run} is attributed to both {other} and {}", t.id)),
+                    (Some(tr), _) => return fail(format!("{} is attributed as test run {run}, which is {:?}", t.id, tr.name)),
+                    _ => return fail(format!("{} is attributed as test run {run}, which does not exist", t.id)),
+                }
+            }
+        }
+        if let Some(extra) = profiles.first() {
+            return fail(format!("the monarch-profile input {} is no test's profile in the aggregate", extra.path));
+        }
+        // ingest refuses a run with no usable profile, so evidence with none
+        // in the aggregate is not evidence it wrote
+        if in_aggregate == 0 {
+            return fail("no test's profile is in the aggregate".into());
+        }
+        if let Some(n) = runs.iter().position(Option::is_none) {
+            return fail(format!("test run {n} ({:?}) is attributed to no test", self.tests[n].name));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         // a review is credited by this fingerprint: it must be the object
         // code's own, whoever wrote the file (#22 review)
@@ -2250,13 +2333,14 @@ impl Evidence {
         // refused rather than shown (#17).
         if let Some(r) = &self.test_results {
             if let Some(b) = &r.binding {
-                let objects: Vec<&InputArtifact> = self.provenance.inputs.iter().filter(|i| i.role == "object").collect();
+                let objects: Vec<&InputArtifact> = self.provenance.inputs.iter().filter(|i| monarch::BINDS_EXECUTABLE.contains(&i.role.as_str())).collect();
                 let now = monarch::Binding::of(r, &objects, self.provenance.source_revision.as_ref());
                 if *b != now {
                     return Err(format!("testResults.binding: recorded {b:?}, but the evidence gives {now:?}"));
                 }
             }
         }
+        self.validate_monarch_coverage()?;
         let (nf, nfn, nsym, ng) = (self.files.len(), self.functions.len(), self.symbols.len(), self.globals.len());
         // Macros, not closures, so the message is built only when the check
         // fails. As closures taking `&str`, every call site had to `format!`

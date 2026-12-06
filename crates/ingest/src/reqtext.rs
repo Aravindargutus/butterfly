@@ -108,7 +108,7 @@ const MAX_DEPTH: usize = 64;
 /// Aliases are not expanded here: one is a single event rather than the
 /// subtree it stands for, which is why the bomb is cheap to see and
 /// expensive to load. Anchors are refused too, alias or not.
-pub(crate) fn prescan(text: &str, what: &str) -> Result<(), String> {
+pub fn prescan(text: &str, what: &str) -> Result<(), String> {
     let mut p = Parser::new_from_str(text);
     let (mut depth, mut events) = (0usize, 0usize);
     loop {

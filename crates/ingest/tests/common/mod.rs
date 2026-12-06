@@ -126,6 +126,8 @@ pub fn monarch(tests: &[(&str, &[&str], butterfly_model::monarch::TestStatus)], 
                 duration_ms: 1,
                 message: None,
                 disposition: None,
+                coverage_profile: None,
+                coverage: None,
             })
             .collect(),
         verdict: "pass".into(),
@@ -138,5 +140,6 @@ pub fn monarch(tests: &[(&str, &[&str], butterfly_model::monarch::TestStatus)], 
         } else {
             Binding { executable: Bound::Differs { butterfly: "b".repeat(64), monarch: "a".repeat(64) }, revision: Bound::Matches }
         }),
+        coverage_profiles: None,
     }
 }

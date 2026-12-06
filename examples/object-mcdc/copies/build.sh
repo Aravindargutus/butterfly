@@ -32,16 +32,19 @@ for img in A B; do
   [ "$img" = B ] && cfg="--cfg both"
   # shellcheck disable=SC2086
   image "$img" copies src/main.rs $cfg
+  # Each fixture is written to a private file and moved into place, so two
+  # builds at once never interleave one, and a test reading a fixture while
+  # a build runs reads a whole one, old or new (review of cb634ae).
+  dump="expected/.$img.objdump.$$"
   "$BIN/llvm-objdump" -d --no-show-raw-insn --disassemble-symbols=guarded "build/copies-$img.elf" \
-    | sed "s#^build/copies-$img.elf#copies-$img.elf#" > "expected/$img.objdump"
-  # Written to a private file and moved into place, so two builds at once
-  # never interleave a fixture.
+    | sed "s#^build/copies-$img.elf#copies-$img.elf#" > "$dump"
   tmp="expected/.$img.lines.$$"
   : > "$tmp"
-  for a in $(awk -F: '/^ *[0-9a-f]+:/ {gsub(/ /, "", $1); print $1}' "expected/$img.objdump"); do
+  for a in $(awk -F: '/^ *[0-9a-f]+:/ {gsub(/ /, "", $1); print $1}' "$dump"); do
     lc=$($DWARFDUMP --lookup=0x$a "build/copies-$img.elf" | sed -n 's/.*Line info:.* line \([0-9]*\), column \([0-9]*\).*/\1 \2/p' | head -1)
     echo "$a ${lc:-0 0}" >> "$tmp"
   done
+  mv "$dump" "expected/$img.objdump"
   mv "$tmp" "expected/$img.lines"
 done
 # Images C to G: the guard inlined into two functions (src/cold.rs; see its

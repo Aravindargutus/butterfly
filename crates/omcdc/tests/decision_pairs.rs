@@ -99,6 +99,18 @@ fn masking_refuses_a_later_difference() {
     let t = d.walk_inputs(&[F, F, T, F]).unwrap();
     assert!(!is_pair(Form::Masking, &d, 2, &r.values, r.outcome, &t.values, t.outcome), "c equal; only d changed");
     assert!(is_pair(Form::Masking, &d, 3, &r.values, r.outcome, &t.values, t.outcome));
+    // Those refusals come before the masking check (the outcomes, or the
+    // condition, are equal): in (a&&b)||(c&&d) no pair has a later
+    // condition evaluated in both halves. In a ^ b ^ c every condition is,
+    // and none is ever masked: a's pair (F,F,F)->F, (T,T,T)->T changes b
+    // and c after it, and is refused by the masking check alone (review of
+    // cb634ae).
+    let x = parse("a ^ b ^ c").unwrap();
+    let (u, v) = (x.walk_inputs(&[F, F, F]).unwrap(), x.walk_inputs(&[T, T, T]).unwrap());
+    assert_ne!(u.outcome, v.outcome);
+    assert!(!is_pair(Form::Masking, &x, 0, &u.values, u.outcome, &v.values, v.outcome), "b and c changed later, unmasked");
+    let w = x.walk_inputs(&[T, F, F]).unwrap();
+    assert!(is_pair(Form::Masking, &x, 0, &u.values, u.outcome, &w.values, w.outcome), "the control: only a changed");
 }
 
 #[test]

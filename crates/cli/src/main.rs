@@ -86,6 +86,14 @@ enum Cmd {
         /// verdicts to record beside the coverage. Read whole or refused.
         #[arg(long = "monarch-results")]
         monarch_results: Option<PathBuf>,
+        /// The coverage directory of the Monarch run in --monarch-results,
+        /// made with `--coverage-profiles`, or a copy of it. The run's
+        /// profiles become the coverage: butterfly merges them, with
+        /// version-matched llvm-profdata and llvm-cov, into the aggregate,
+        /// and exports each eligible test's on its own. The build directory
+        /// then supplies no coverage export, and --tests is not given.
+        #[arg(long = "monarch-profiles", requires = "monarch_results")]
+        monarch_profiles: Option<PathBuf>,
         /// A Monarch campaign's evidence folder (planned by `butterfly omcdc
         /// plan`): object-code MC/DC. Its archive is written beside the
         /// output, as `<output>.archive`. With it, no coverage export is needed.
@@ -369,6 +377,35 @@ enum Cmd {
         /// Store the recomputed impact back into the evidence file.
         #[arg(long)]
         write: bool,
+    },
+    /// DO-178C trace data from the project's own YAML records: system,
+    /// high-level and low-level requirements, test cases and procedures.
+    /// Opt-in: only a `[trace]` section in butterfly.toml turns it on, and
+    /// it changes nothing any other command reads.
+    Trace {
+        #[command(subcommand)]
+        cmd: TraceCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum TraceCmd {
+    /// Check every record and link, and give each obligation an outcome
+    /// under a profile and the configured software level. Exit status 3 when
+    /// a record, link or profile error is found or a required obligation
+    /// fails. Evidence- and result-based obligations are reported as not
+    /// checked.
+    Check {
+        /// The butterfly.toml holding the `[trace]` section; its globs are
+        /// resolved against its own directory.
+        #[arg(long, default_value = "butterfly.toml")]
+        config: PathBuf,
+        /// development or release. Default: `[trace] default_profile`, else development.
+        #[arg(long)]
+        profile: Option<String>,
+        /// The whole report as JSON on stdout instead of the summary.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -855,16 +892,27 @@ fn main() -> Result<()> {
             requirements,
             tests,
             monarch_results,
+            monarch_profiles,
             object_mcdc,
             rustc_args,
             baseline,
             config,
             out,
         } => {
-            let mut opts = match dir {
-                Some(d) => butterfly_ingest::discover(&d)?,
-                None => butterfly_ingest::IngestOptions::default(),
+            let mut opts = match (dir, &monarch_profiles) {
+                // the run's profiles are the coverage, so the build directory
+                // need not hold an export (and must not, #20)
+                (Some(d), Some(_)) => {
+                    let (mut o, found) = butterfly_ingest::discover_artifacts(&d)?;
+                    if let Some(c) = found {
+                        o.coverage_json = c;
+                    }
+                    o
+                }
+                (Some(d), None) => butterfly_ingest::discover(&d)?,
+                (None, _) => butterfly_ingest::IngestOptions::default(),
             };
+            opts.monarch_profiles = monarch_profiles;
             if let Some(c) = coverage {
                 opts.coverage_json = c;
             }
@@ -906,13 +954,13 @@ fn main() -> Result<()> {
                 opts.object_mcdc = object_mcdc;
                 opts.rustc_args = rustc_args;
             }
-            if opts.coverage_json.as_os_str().is_empty() && opts.object_mcdc.is_none() {
+            if opts.coverage_json.as_os_str().is_empty() && opts.monarch_profiles.is_none() && opts.object_mcdc.is_none() {
                 anyhow::bail!("no coverage export given: pass a build directory or --coverage");
             }
-            if opts.coverage_json.as_os_str().is_empty() {
-                eprintln!("coverage : none (object-code MC/DC only)");
-            } else {
-                eprintln!("coverage : {}", opts.coverage_json.display());
+            match &opts.monarch_profiles {
+                Some(p) => eprintln!("profiles : {}", p.display()),
+                None if opts.coverage_json.as_os_str().is_empty() => eprintln!("coverage : none (object-code MC/DC only)"),
+                None => eprintln!("coverage : {}", opts.coverage_json.display()),
             }
             if let Some(d) = &opts.object_mcdc {
                 eprintln!("omcdc    : {}", d.display());
@@ -1524,6 +1572,28 @@ fn main() -> Result<()> {
             }
             if wrong > 0 {
                 std::process::exit(3);
+            }
+            Ok(())
+        }
+        Cmd::Trace { cmd: TraceCmd::Check { config, profile, json } } => {
+            let cfg = butterfly_trace::config::load(&config)
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .ok_or_else(|| anyhow::anyhow!("{}: no [trace] section. Trace is opt-in: add [trace] with a level and [trace.files] to use it", config.display()))?;
+            let profile = match profile.as_deref() {
+                None => cfg.profile,
+                Some(p) => {
+                    butterfly_trace::model::Profile::parse(p).ok_or_else(|| anyhow::anyhow!("--profile {p:?} is not a profile; the profiles are development and release"))?
+                }
+            };
+            let rep = butterfly_trace::check::run(&cfg, profile, &butterfly_trace::obligations::NoEvidence);
+            {
+                use std::io::Write as _;
+                let out = if json { serde_json::to_string_pretty(&rep)? + "\n" } else { butterfly_trace::check::render(&rep) };
+                // `| head` closes the pipe early; that is not an error worth a panic
+                let _ = std::io::stdout().lock().write_all(out.as_bytes());
+            }
+            if rep.exit != 0 {
+                std::process::exit(rep.exit);
             }
             Ok(())
         }

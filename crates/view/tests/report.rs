@@ -235,6 +235,7 @@ fn report_sections_are_numbered_consecutively() {
         not_executed: vec![],
         unexplained: 0,
         binding: None,
+        coverage_profiles: None,
     });
     let mut no_image = full.clone();
     no_image.image = None;
