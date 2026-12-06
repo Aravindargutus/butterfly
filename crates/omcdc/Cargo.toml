@@ -1,0 +1,25 @@
+[package]
+name = "butterfly-omcdc"
+description = "Object-code MC/DC: decisions, vectors, pairs, condition codes, sealed traces and reconstruction (design: docs/design/object-mcdc.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Seals of the trace and the run manifest (BF-OMCDC-040, 045).
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# The flight ELF: loadable segments, .text and the DWARF line table (BF-OMCDC-030).
+object.workspace = true
+gimli.workspace = true
+
+[features]
+# Exposes reconstruct_records, which reconstructs records that no manifest
+# has bound. For this crate's own tests only.
+test-unbound = []
+
+[dev-dependencies]
+butterfly-omcdc = { path = ".", features = ["test-unbound"] }

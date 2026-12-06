@@ -1,0 +1,43 @@
+[BF-OMCDC-017]
+statement = "The static walk of a copy ends an evaluation where the source's ends. A decision evaluated again at once (the next iteration of a loop, or the next of two copies inlined in a row) maps, and each iteration and each copy is reconstructed as its own evaluation. An outcome block that begins at a condition point is refused."
+tests = ["crates/omcdc/tests/copies.rs"]
+
+[BF-OMCDC-025]
+statement = "The mapper resolves line rows with the file table in effect at that row and declaration file indices with the completed table, including DW_LNE_define_file entries. It may exclude line-0 code as foreign only when every contributing unit has a complete file table excluding the decision's source. Source selection uses the completed file tables of units that contribute executable code, including line-zero and declaration-only files. A nonunique short path gives ambiguous-source. If an unknown compilation directory could make another file refer to the selected source, the inventory is incomplete."
+tests = ["crates/omcdc/tests/copies.rs"]
+
+[BF-OMCDC-032]
+statement = "Equivalent DWARF file-table encodings yield the same inventory and per-copy witnesses. A compiled copy without an eligible execution remains visible and prevents the decision from being proven under either MC/DC form. Removing a compilation directory cannot turn an unexecuted copy into a proven decision."
+tests = ["crates/omcdc/tests/copies.rs"]
+
+[BF-OMCDC-020]
+statement = "The object-code mapper follows possible second uses through both arms of a branch, packed code pointers and nested direct calls. It distinguishes a value preserved along any returning path from one overwritten along every path, and accounts for the operands read by each supported return instruction."
+tests = ["crates/omcdc/tests/copies.rs"]
+
+[BF-OMCDC-030]
+statement = "Whole-image mapping refuses load-time relocation tables identified by ELF loader metadata, including when the section has a nonstandard name. A test harness loaded beside an unmodified flight image is mapped with it (TOR-MON-new-3): its identity is bound into the plan, a flight function may return to the harness's analysed continuations, and a run that loaded another harness, or returned outside the flight image with none declared, is refused. A continuation is the instruction at the next address, never the next decoded range, and a harness that runs at another address than it is loaded at, or whose code is not in a loadable range, is refused. A run in which code outside the flight image's and the harness's .text executes, or a store reaches either, writes no trace; reconstruction refuses a trace that does not record that confinement. A guard may authorize only the exact additional executable range in the bound plan."
+tests = ["crates/omcdc/tests/copies.rs"]
+
+[BF-OMCDC-034]
+statement = "The executable ranges in the hashed plan are the flight .text and any declared harness .text. The writer requires an exact match to the requested ranges, checks every instruction fits and suppresses the trace on a mismatch. Reconstruction independently requires the recorded guards to match the plan exactly, including their number. The guard list must be present even when empty."
+tests = ["crates/omcdc/tests/copies.rs", "crates/omcdc/tests/trace_reconstruct.rs"]
+
+[BF-OMCDC-043]
+statement = "A whole-image plan binds the address of the one monarch_test_boundary function of the image holding the tests. The defining symbol must designate a complete aligned instruction in the owning ELF’s allocated executable .text section. An invalid definition refuses mapping. A harness with no definition may use the flight image’s own valid boundary. Reconstruction refuses a trace whose boundary is any other address. A boundary address shared by any other defined function or label refuses the mapping, including dollar-prefixed names and linker-folded aliases. The AArch64 mapping-symbol exception applies only to section-defined, local, zero-size STT_NOTYPE markers named $x or $d, optionally followed by a dot and a suffix. A boundary record is decoded only with an ordinal from 1 to 4294967295 for a test's begin and end, and 0 for the run's end."
+tests = ["crates/omcdc/tests/copies.rs", "crates/omcdc/tests/trace_reconstruct.rs"]
+
+[BF-OMCDC-044]
+statement = "A trace larger than BUTTERFLY_MAX_TRACE_MB is refused: the plugin writes no trace once the next record would pass the limit, and the ingest refuses a larger trace file, to the byte. Given the environment's limit and its own argument, the plugin enforces the smaller; its ceiling without the environment's limit is the ingest's default."
+tests = ["crates/omcdc/tests/copies.rs", "crates/omcdc/tests/trace_reconstruct.rs"]
+
+[BF-OMCDC-045]
+statement = "A trace of one start of a real Monarch run is bound to that run's own results file through Monarch's sealed evidence manifest: the seal, the results digest and run identifier, the trace and plan digests, the trace's run label, and the complete ordinal-to-test map, which must agree with the results entry for entry. A trace or results of another run of Monarch is refused. One Monarch test that makes both evaluations of each pair proves its decision; without one of them the condition stays unproven."
+tests = ["crates/omcdc/tests/monarch_campaign.rs"]
+
+[BF-OMCDC-060]
+statement = "The plugin measures the configuration in the QEMU process: the digests of the code of QEMU and of the plugin as loaded in memory (unchanged by a file replaced after loading), the plugin API version, and the machine and CPU model, each given exactly once, and every option that can change the guest or give access to it, with its value (monitor, serial port, display, loader with its file's digest), each at most once and in command-line order with the places of -M and -cpu (and -display and -nographic not together), written into the header escaped so that it reads back exactly; QEMU must be given -no-user-config and only options on a fixed list, so any other option, a repeated recorded option, a loader of anything but a whole AArch64 ELF executable (no section headers, or an ordinary table of fewer than 0xff00 sections), a second plugin, or a positional argument leaves no trace. An entry of the list names its QEMU version. Reconstruction refuses a run whose measured configuration equals no entry of the qualified-configuration list, before any evaluation is formed; a run in a listed configuration keeps its witnesses and the verdict names the entry."
+tests = ["crates/omcdc/tests/copies.rs", "crates/omcdc/tests/trace_reconstruct.rs"]
+
+[BF-OMCDC-041]
+statement = "A whole-image trace plan binds every indirect call site and the destinations explored by the mapper. Reconstruction refuses a run containing a call whose captured destination cannot be verified against that set. Every return and indirect jump is bound and checked the same way, each against the destinations the mapper gave it. The recorded confinement and boundary used to open test windows must agree with the whole-image plan."
+tests = ["crates/omcdc/tests/copies.rs", "crates/omcdc/tests/trace_reconstruct.rs"]

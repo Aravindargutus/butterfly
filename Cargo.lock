@@ -209,6 +209,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "butterfly-omcdc"
+version = "0.2.0"
+dependencies = [
+ "butterfly-omcdc",
+ "gimli",
+ "object",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "butterfly-testsupport"
 version = "0.2.0"
 dependencies = [
