@@ -67,10 +67,10 @@ fn version_caveat(name: &str, path: &str) -> String {
 pub fn identify(name: &str, path: &Path) -> (ExternalTool, Option<String>) {
     let path_str = path.display().to_string();
     match version_line(path) {
-        Some(version) => (ExternalTool { name: name.into(), path: path_str, version }, None),
+        Some(version) => (ExternalTool { name: name.into(), path: path_str, version, sha256: None }, None),
         None => {
             let caveat = version_caveat(name, &path_str);
-            (ExternalTool { name: name.into(), path: path_str, version: String::new() }, Some(caveat))
+            (ExternalTool { name: name.into(), path: path_str, version: String::new(), sha256: None }, Some(caveat))
         }
     }
 }
@@ -184,7 +184,7 @@ mod tests {
     fn record_dedups_on_name_and_path() {
         let mut tools = Vec::new();
         let mut caveats = Vec::new();
-        let t = ExternalTool { name: "x".into(), path: "/bin/x".into(), version: "1".into() };
+        let t = ExternalTool { name: "x".into(), path: "/bin/x".into(), version: "1".into(), sha256: None };
         record(&mut tools, &mut caveats, t.clone(), None);
         record(&mut tools, &mut caveats, t, None);
         assert_eq!(tools.len(), 1);
@@ -195,19 +195,19 @@ mod tests {
         let mut tools = Vec::new();
         let mut caveats = Vec::new();
         // First analysis: the version probe failed, so a blank version and a caveat.
-        let blank = ExternalTool { name: "git".into(), path: "/usr/bin/git".into(), version: String::new() };
+        let blank = ExternalTool { name: "git".into(), path: "/usr/bin/git".into(), version: String::new(), sha256: None };
         record(&mut tools, &mut caveats, blank, Some(version_caveat("git", "/usr/bin/git")));
         assert_eq!(tools.len(), 1);
         assert_eq!(caveats.len(), 1);
         // Re-analysis at the same path now reads a version: it replaces the blank
         // record, and the stale "could not read version" caveat is retracted.
-        let good = ExternalTool { name: "git".into(), path: "/usr/bin/git".into(), version: "git version 2.99".into() };
+        let good = ExternalTool { name: "git".into(), path: "/usr/bin/git".into(), version: "git version 2.99".into(), sha256: None };
         record(&mut tools, &mut caveats, good, None);
         assert_eq!(tools.len(), 1, "still one record for the same path");
         assert_eq!(tools[0].version, "git version 2.99", "the fresh version replaces the blank one");
         assert!(caveats.is_empty(), "the stale unreadable-version caveat is retracted");
         // A later in-place upgrade: the version changes again, still one record.
-        let upgraded = ExternalTool { name: "git".into(), path: "/usr/bin/git".into(), version: "git version 3.0".into() };
+        let upgraded = ExternalTool { name: "git".into(), path: "/usr/bin/git".into(), version: "git version 3.0".into(), sha256: None };
         record(&mut tools, &mut caveats, upgraded, None);
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].version, "git version 3.0");

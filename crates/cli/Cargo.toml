@@ -25,3 +25,5 @@ serde = { workspace = true }
 # The one place that decides what a missing fixture means (#227). Test-only:
 # nothing in src/ touches it.
 butterfly-testsupport = { path = "../testsupport" }
+# The Monarch coverage cases lay profiles out under their SHA-256 (#20).
+sha2.workspace = true

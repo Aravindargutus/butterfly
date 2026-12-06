@@ -23,6 +23,7 @@ pub mod helper;
 pub mod impact;
 pub mod jumptable;
 pub mod monarch;
+pub mod monarch_cov;
 pub mod objectcode;
 pub mod ozone;
 pub mod pertest;
@@ -130,6 +131,16 @@ pub struct IngestOptions {
     /// field was filled (#341). A path the operator names is not in here and
     /// follows links as it always did.
     pub found_by_name: Vec<PathBuf>,
+    /// The coverage directory of a Monarch run made with
+    /// `--coverage-profiles`, or a copy of it (#20). With it, the run's
+    /// profiles are the coverage: Butterfly merges them into the aggregate
+    /// and exports each eligible test's on its own, in place of a coverage
+    /// export and of `tests`.
+    pub monarch_profiles: Option<PathBuf>,
+    /// The name each export in `tests` is attributed under, when not its
+    /// file stem: a Monarch test's identity (#20). Empty, or as long as
+    /// `tests`.
+    pub test_names: Vec<String>,
 }
 
 /// Discover artifacts in a build directory: `coverage.json` (or any llvm
@@ -274,6 +285,8 @@ pub fn discover_artifacts(dir: &Path) -> Result<(IngestOptions, Option<PathBuf>)
     }
     opts.objects.sort();
     opts.stack_usage.sort();
+    // in a stable order, like the other discovered inputs (#21 review)
+    skipped.sort_by(|a, b| a.0.cmp(&b.0));
     opts.instrumented_skipped = skipped;
     opts.found_by_name = [opts.changes.clone(), opts.baseline.clone(), coverage.clone(), opts.build_info.clone(), opts.config.clone(), opts.trace.clone()]
         .into_iter()
@@ -827,10 +840,94 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         "Source coverage comes from an instrumented build; the object code shown is the non-instrumented build of the same sources.".to_string(),
     ];
 
+    let by_name = |p: &Path, flag: &'static str| opts.found_by_name.iter().any(|f| f == p).then_some(flag);
+    // build-info is read once, as any other input found by name (never
+    // through a link), and the same text serves the Monarch tools check and
+    // the build record below (#21 review).
+    let build_info_text: Option<String> = match &opts.build_info {
+        Some(bi) => Some(read_input(bi, limits::Kind::Auxiliary, &lim, by_name(bi, "--build-info"))?),
+        None => None,
+    };
+
+    // --- a Monarch run's per-test profiles (#20) --------------------------
+    // Read first: when given, they are the coverage, and the exports made
+    // from them stand in for a coverage export and per-test exports below.
+    // The results file is read here, once, and the same bytes serve the
+    // verdicts further down.
+    let monarch_run = match &opts.monarch_profiles {
+        None => None,
+        Some(dir) => {
+            let Some(rp) = &opts.monarch_results else { bail!("--monarch-profiles needs --monarch-results: the results file says which profile is whose") };
+            if !opts.tests.is_empty() {
+                bail!("--monarch-profiles and --tests are two sources of per-test coverage; give one");
+            }
+            if !opts.coverage_json.as_os_str().is_empty() {
+                bail!(
+                    "--monarch-profiles makes the run's profiles the coverage, but a coverage export is also given ({}); remove it, or leave out --monarch-profiles",
+                    opts.coverage_json.display()
+                );
+            }
+            let bytes = limits::read_bounded(rp, limits::Kind::Auxiliary, &lim).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let a = artifact("monarch-results", rp, &bytes);
+            let r = monarch::parse(&bytes, &a.path, &a.sha256).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let binaries: Vec<PathBuf> = opts.instrumented_skipped.iter().map(|(p, _)| p.clone()).collect();
+            // The tools are executables, so where they are comes only from
+            // the operator: --llvm-bin, then BUTTERFLY_LLVM_BIN, then
+            // LLVM_BIN, then the local toolchains butterfly discovers. The
+            // build's own build-info names the tools of the compiler that
+            // built it; it is data from the build under analysis, compared
+            // with the tools run and never itself run (#20 review).
+            let env_dir = |v: &str| std::env::var_os(v).filter(|v| !v.is_empty()).map(PathBuf::from);
+            let tools_dir = match (&opts.llvm_bin, env_dir("BUTTERFLY_LLVM_BIN"), env_dir("LLVM_BIN")) {
+                (Some(d), _, _) => Some(d.clone()),
+                // find_llvm_tool reads BUTTERFLY_LLVM_BIN itself
+                (None, Some(_), _) => None,
+                (None, None, Some(d)) => {
+                    if let Some(missing) = ["llvm-profdata", "llvm-cov"].into_iter().find(|t| !d.join(t).is_file()) {
+                        bail!("LLVM_BIN names {}, which has no {missing}. butterfly uses the tools you configured or none: it does not fall back to another copy.", d.display());
+                    }
+                    Some(d)
+                }
+                (None, None, None) => None,
+            };
+            let recorded = build_info_text.as_deref().and_then(|t| t.lines().find_map(|l| l.strip_prefix("llvm_bin=").map(|v| v.trim().to_string())).filter(|v| !v.is_empty()));
+            let prepared = monarch_cov::prepare(&r, dir, &binaries, tools_dir.as_deref(), &lim)?;
+            if let (Some(rec), Some((tool, _))) = (&recorded, prepared.tools.first()) {
+                let ran = Path::new(&tool.path).parent().map(|p| p.display().to_string()).unwrap_or_default();
+                if Path::new(rec) != Path::new(&ran) {
+                    caveats.push(format!(
+                        "build-info records the build's LLVM tools in {rec}; butterfly ran those in {ran}, as configured or discovered. A raw profile is read only by an llvm-profdata of its own format version, which llvm-profdata checks."
+                    ));
+                }
+            }
+            for (tool, caveat) in &prepared.tools {
+                provenance::record(&mut external_tools, &mut caveats, tool.clone(), caveat.clone());
+            }
+            inputs.extend(prepared.inputs.iter().cloned());
+            caveats.push(format!(
+                "Coverage is the merge of the Monarch run's profiles in {}, made by butterfly with the llvm-profdata and llvm-cov recorded in provenance; per-test coverage is each eligible test's own profile (#20).",
+                dir.display()
+            ));
+            Some((dir.clone(), a, r, prepared))
+        }
+    };
+    let substituted;
+    let opts = match &monarch_run {
+        None => opts,
+        Some((_, _, _, p)) => {
+            substituted = IngestOptions {
+                coverage_json: p.coverage_json.clone(),
+                tests: p.tests.iter().map(|(path, _)| path.clone()).collect(),
+                test_names: p.tests.iter().map(|(_, id)| id.clone()).collect(),
+                ..opts.clone()
+            };
+            &substituted
+        }
+    };
+
     // --- project configuration -----------------------------------------------
     // A config found beside the sources or the export is found by its name,
     // and read as such (#341).
-    let by_name = |p: &Path, flag: &'static str| opts.found_by_name.iter().any(|f| f == p).then_some(flag);
     let (cfg_path, cfg_by_name) = match opts.config.clone() {
         Some(p) => {
             let n = by_name(&p, "--config");
@@ -856,7 +953,13 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
 
     // --- coverage --------------------------------------------------------
     let cov_text = read_input(&opts.coverage_json, limits::Kind::Coverage, &lim, by_name(&opts.coverage_json, "--coverage"))?;
-    inputs.push(artifact("coverage-json", &opts.coverage_json, cov_text.as_bytes()));
+    let mut cov_input = artifact("coverage-json", &opts.coverage_json, cov_text.as_bytes());
+    if let Some((dir, ..)) = &monarch_run {
+        // made here, in a private directory removed after ingest: named by
+        // what it is rather than by where it briefly was
+        cov_input.path = format!("llvm-cov export of the merged profiles in {}", dir.display());
+    }
+    inputs.push(cov_input);
     // Which front end: the export says which tool produced it, so this is
     // not a guess and not a flag the operator has to remember (#45).
     let cov = if gcov::looks_like(&cov_text) { gcov::parse(&cov_text)? } else { coverage::parse(&cov_text)? };
@@ -1397,8 +1500,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     if let (Some(p), Some(t)) = (&cfg_path, &cfg_text) {
         inputs.push(artifact("config", p, t.as_bytes()));
     }
-    if let Some(bi) = &opts.build_info {
-        let t = read_input(bi, limits::Kind::Auxiliary, &lim, by_name(bi, "--build-info"))?;
+    if let (Some(bi), Some(t)) = (&opts.build_info, &build_info_text) {
         inputs.push(artifact("build-info", bi, t.as_bytes()));
         for line in t.lines() {
             if let Some((k, v)) = line.split_once('=') {
@@ -3180,15 +3282,19 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     };
     // Requirements-based test verdicts from Monarch (#16): read whole, and
     // recorded in provenance with the digest the verdicts are attributed to.
-    let test_results = match &opts.monarch_results {
-        Some(p) => {
+    let test_results = match (&opts.monarch_results, &monarch_run) {
+        (_, Some((_, a, r, _))) => {
+            inputs.push(a.clone());
+            Some(r.clone())
+        }
+        (Some(p), None) => {
             let bytes = limits::read_bounded(p, limits::Kind::Auxiliary, &lim).map_err(|e| anyhow::anyhow!("{e}"))?;
             let a = artifact("monarch-results", p, &bytes);
             let r = monarch::parse(&bytes, &a.path, &a.sha256).map_err(|e| anyhow::anyhow!("{e}"))?;
             inputs.push(a);
             Some(r)
         }
-        None => None,
+        (None, None) => None,
     };
     // --- the project's source revision (#300) ------------------------------
     // Judged over the files the build used, with the bytes read above for
@@ -3243,9 +3349,19 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     };
     // Whether the Monarch results belong to this build: its objects, by
     // digest, and its source revision (#17).
+    // A coverage run's executable is the instrumented binary its coverage
+    // is exported from, which is never analysed as object code (#20).
     if let Some(tr) = &ev.test_results {
-        let objects: Vec<&InputArtifact> = ev.provenance.inputs.iter().filter(|i| i.role == "object").collect();
+        let objects: Vec<&InputArtifact> = ev.provenance.inputs.iter().filter(|i| butterfly_model::monarch::BINDS_EXECUTABLE.contains(&i.role.as_str())).collect();
         let b = butterfly_model::monarch::Binding::of(tr, &objects, ev.provenance.source_revision.as_ref());
+        if monarch_run.is_some() && !b.bound() {
+            bail!(
+                "{}: the Monarch run's profiles are not bound to this build, so its coverage cannot be this build's: executable {:?}, source revision {:?}",
+                tr.path,
+                b.executable,
+                b.revision
+            );
+        }
         // BF-MONARCH-002: results that do not belong to this build are a
         // provenance caveat, not only a field of the binding (#19 review).
         if let Some(c) = b.caveat(&tr.path) {
@@ -3266,7 +3382,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     // indistinguishable everywhere the name is shown. Ids stay the identity;
     // the name is what a person reads, so collisions are made visible.
     let mut names_taken: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for tp in &opts.tests {
+    for (i, tp) in opts.tests.iter().enumerate() {
         // Bounded like every other untrusted input (#5): a per-test export is
         // a coverage export, so it takes the coverage cap and the run budget.
         // And every failure here is this export's alone -- a missing or
@@ -3275,15 +3391,25 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
             // the id is the position it will occupy, assigned on success:
             // taking it from the input list leaves holes when an export
             // is rejected, and a hole is an index into nothing
-            let base = pertest::name_for(tp);
+            let base = opts.test_names.get(i).cloned().unwrap_or_else(|| pertest::name_for(tp));
             let n = names_taken.entry(base.clone()).or_insert(0);
             *n += 1;
             let name = if *n == 1 { base } else { format!("{base} ({n})") };
             pertest::attribute(&ev, ev.tests.len(), &name, tp, &text).map(|(run, matches)| (run, matches, text))
         });
+        // A Monarch test's export lives in a private directory removed after
+        // the ingest, under a name that changes every run: it is named by
+        // its test instead, in the run and the provenance alike, so the
+        // evidence is the same from one ingest to the next (#21 review).
+        let label = opts.test_names.get(i).map(|id| format!("llvm-cov export of Monarch test {id}'s profile"));
         match outcome {
-            Ok((run, matches, text)) => {
-                ev.provenance.inputs.push(artifact("coverage-per-test", tp, text.as_bytes()));
+            Ok((mut run, matches, text)) => {
+                let mut a = artifact("coverage-per-test", tp, text.as_bytes());
+                if let Some(l) = &label {
+                    a.path = l.clone();
+                    run.path = l.clone();
+                }
+                ev.provenance.inputs.push(a);
                 let id = run.id;
                 ev.tests.push(run);
                 // Applied only now, on an export already accepted whole: a
@@ -3292,13 +3418,27 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
                 // what makes that true (#48).
                 pertest::apply_vector_matches(&mut ev, id, &matches);
             }
-            Err(e) => test_caveats.push(format!("test `{}` ({}): {e}", pertest::name_for(tp), tp.display())),
+            Err(e) => {
+                let name = opts.test_names.get(i).cloned().unwrap_or_else(|| pertest::name_for(tp));
+                let place = label.unwrap_or_else(|| tp.display().to_string());
+                test_caveats.push(format!("test `{name}` ({place}): {e}"));
+            }
         }
     }
     // the reverse index the viewer and the requirements matrix both want
     for t in &ev.tests {
         for &f in &t.functions {
             ev.functions[f].tests.push(t.id);
+        }
+    }
+    // What was made of each Monarch test's profile, and the test run its
+    // export was attributed as (#20). An eligible export the attribution
+    // refused stays eligible with no test run, and its caveat says why.
+    if let (Some((.., prepared)), Some(tr)) = (&monarch_run, ev.test_results.as_mut()) {
+        for (t, d) in tr.tests.iter_mut().zip(&prepared.decisions) {
+            let mut d = d.clone();
+            d.test_run = ev.tests.iter().find(|run| d.eligible && run.name == t.id).map(|run| run.id);
+            t.coverage = Some(d);
         }
     }
     if !opts.tests.is_empty() {

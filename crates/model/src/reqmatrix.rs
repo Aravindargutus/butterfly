@@ -53,6 +53,10 @@ pub struct ReqRow {
     /// Of those, lines the attributed tests covered (or, with no per-test
     /// data, the aggregate's covered lines).
     pub lines_covered: usize,
+    /// Per test run, by id, how many of those lines it covered itself; a
+    /// run that covered none is absent. What one Monarch test reached of the
+    /// requirement, in the matrix's own scope (#20 review).
+    pub test_reach: BTreeMap<usize, usize>,
     /// The Monarch tests citing this requirement, as indices into
     /// `Evidence.test_results.tests` (#16). Empty without Monarch results.
     pub results: Vec<usize>,
@@ -218,6 +222,7 @@ pub fn compute(ev: &Evidence) -> Matrix {
             }
         }
         let mut tests: BTreeSet<usize> = BTreeSet::new();
+        let mut test_reach: BTreeMap<usize, usize> = BTreeMap::new();
         let (mut lines_total, mut lines_covered) = (0usize, 0usize);
         for (&(file_id, ln), &agg_cov) in &line_covered {
             lines_total += 1;
@@ -226,6 +231,9 @@ pub fn compute(ev: &Evidence) -> Matrix {
                     ev.tests.iter().filter(|t| t.lines.get(&file_id).map(|rs| rs.iter().any(|&(a, b)| a <= ln && ln <= b)).unwrap_or(false)).map(|t| t.id).collect();
                 if !hitters.is_empty() {
                     lines_covered += 1;
+                    for &t in &hitters {
+                        *test_reach.entry(t).or_default() += 1;
+                    }
                     tests.extend(hitters);
                 }
             } else if agg_cov {
@@ -244,6 +252,7 @@ pub fn compute(ev: &Evidence) -> Matrix {
             tests: tests.into_iter().collect(),
             lines_total,
             lines_covered,
+            test_reach,
             results,
             result_counts,
         });
