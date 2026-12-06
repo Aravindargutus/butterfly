@@ -116,6 +116,9 @@ fn unknown_profiles_obligations_and_settings_are_refused() {
     refused("[trace.profile.release]\nobligations = { \"O-HLR-DWON\" = \"required\" }\n", "O-HLR-DWON");
     refused("[trace.profile.release]\nobligations = { \"O-HLR-DOWN\" = \"mandatory\" }\n", "use required, warn or off");
     refused("[trace.profile.release]\naccept_declared = [\"O-REQ-OTHR\"]\n", "O-REQ-OTHR");
+    // under development a declared outcome never fails, so a list there would
+    // change nothing: refused, not ignored (review of 23c9bba)
+    refused("[trace.profile.development]\naccept_declared = []\n", "no effect");
     refused("code_link = \"any\"\n", "code_link");
     refused("retries = \"first\"\n", "retries");
 }

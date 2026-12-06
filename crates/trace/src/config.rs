@@ -346,6 +346,12 @@ pub fn parse(text: &str, path: &Path) -> Result<Option<Config>, String> {
             let set = Setting::parse(&v).ok_or_else(|| format!("{shown}: [trace.profile.{name}.obligations] {o} = {v:?}: use required, warn or off"))?;
             target.obligations.insert(ob, set);
         }
+        if let (Profile::Development, Some(_)) = (p, &rp.accept_declared) {
+            // A declared outcome never fails under development: the list
+            // would change nothing, so it is refused rather than ignored
+            // (review of 23c9bba).
+            return Err(format!("{shown}: [trace.profile.development] accept_declared: a declared outcome never fails under development, so this has no effect; it belongs under [trace.profile.release]"));
+        }
         if let Some(list) = rp.accept_declared {
             target.accept_declared = list
                 .iter()

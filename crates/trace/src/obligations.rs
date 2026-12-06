@@ -174,7 +174,11 @@ fn reverse(set: &Set) -> Reverse<'_> {
                     r.implementers.entry(i.id.as_str()).or_default().push(rec);
                 }
                 if rec.class == Class::Active {
-                    let cases: BTreeSet<&str> = rec.executes.iter().flat_map(|e| e.cases.iter().map(|c| c.id.as_str())).collect();
+                    // Only a case the procedure implements: executing one it
+                    // does not is TR-L-07, and runs nothing for that case
+                    // (review of 23c9bba).
+                    let cases: BTreeSet<&str> =
+                        rec.executes.iter().flat_map(|e| e.cases.iter().map(|c| c.id.as_str())).filter(|c| rec.implements.iter().any(|i| i.id == *c)).collect();
                     for c in cases {
                         r.executions.entry(c).or_default().push(rec);
                     }
@@ -295,10 +299,13 @@ pub fn evaluate(cfg: &Config, profile: Profile, set: &Set, evidence: &dyn Eviden
                     push(Obligation::LlrUp, r, id, &|| up(set, rec, Kind::HighLevel));
                     push(Obligation::LlrCode, r, id, &|| from_evidence(Obligation::LlrCode, id, "no evidence given"));
                 }
-                let methods = &rec.verification_method;
-                let tested = methods.iter().any(|m| m == "test");
+                // Only the methods there are: an unknown one is TR-I-13, and
+                // says nothing of how the requirement is verified (review of
+                // 23c9bba).
+                let methods: Vec<&String> = rec.verification_method.iter().filter(|m| crate::records::METHODS.contains(&m.as_str())).collect();
+                let tested = methods.iter().any(|m| *m == "test");
                 if methods.is_empty() {
-                    let why = || (Outcome::Gap, "no verification_method, so whether it needs test cases cannot be decided".to_string());
+                    let why = || (Outcome::Gap, "no known verification_method, so whether it needs test cases cannot be decided".to_string());
                     push(Obligation::ReqNormal, r, id, &why);
                     push(Obligation::ReqRob, r, id, &why);
                 }
@@ -307,7 +314,7 @@ pub fn evaluate(cfg: &Config, profile: Profile, set: &Set, evidence: &dyn Eviden
                     push(Obligation::ReqNormal, r, id, &|| discharge(profile, &cases(Category::Normal), "no active normal-range test case", "cases"));
                     push(Obligation::ReqRob, r, id, &|| discharge(profile, &cases(Category::Robustness), "no active robustness test case", "cases"));
                 }
-                let others: Vec<&str> = methods.iter().map(String::as_str).filter(|m| *m != "test").collect();
+                let others: Vec<&str> = methods.iter().map(|m| m.as_str()).filter(|m| *m != "test").collect();
                 if !others.is_empty() {
                     push(Obligation::ReqOther, r, id, &|| match &rec.verified_by {
                         Some(v) => (Outcome::Declared, format!("{} by {v}", others.join(", "))),
@@ -318,6 +325,14 @@ pub fn evaluate(cfg: &Config, profile: Profile, set: &Set, evidence: &dyn Eviden
             Kind::TestCase => {
                 push(Obligation::TcTp, r, id, &|| discharge(profile, rev.implementers.get(id).unwrap_or(&empty), "no active procedure implements it", "procedures"));
                 push(Obligation::TcRun, r, id, &|| {
+                    // A case no active procedure implements is not run: it
+                    // has O-TC-TP's outcome, a gap, or not applicable while
+                    // it waits on a planned one in development (review of
+                    // 23c9bba).
+                    let implemented = discharge(profile, rev.implementers.get(id).unwrap_or(&empty), "no active procedure implements it", "procedures");
+                    if implemented.0 != Outcome::Satisfied {
+                        return implemented;
+                    }
                     // Every active procedure implementing the case must
                     // execute it (§8.2): one that does cannot cover for one
                     // that does not.

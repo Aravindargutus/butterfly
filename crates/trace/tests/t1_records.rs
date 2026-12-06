@@ -742,3 +742,36 @@ fn a_discovered_name_replaced_between_its_look_and_its_open_fails_the_glob() {
         }
     }
 }
+
+/// Review of 23c9bba: a `type` given as something other than a value is not
+/// a `type` left out; and a `traceability` that is not a mapping would lose
+/// its parent, code and tests.
+#[test]
+fn a_type_or_traceability_of_the_wrong_shape_is_a_finding() {
+    for ty in ["[test-case]", "{ kind: test-case }", "\"\""] {
+        let t = tc("TC-1", "HLR-1", "normal", "approved").replace("    status:", &format!("    type: {ty}\n    status:"));
+        let body = format!("{}{}", reqs(&[sys("SYS-1"), hlr("HLR-1", "SYS-1", "approved")]), cases(&[t]));
+        assert!(rejected(&body).contains(&("TR-I-13".into(), "TC-1".into())), "type: {ty}");
+    }
+    // left out, or written as what it is: no finding
+    let t = tc("TC-1", "HLR-1", "normal", "approved").replace("    status:", "    type: test-case\n    status:");
+    let body = format!("{}{}", reqs(&[sys("SYS-1"), hlr("HLR-1", "SYS-1", "approved")]), cases(&[t]));
+    assert!(errors(&run(&project(&toml("C"), &[("r.yaml", &body)]), Profile::Development)).is_empty());
+    let listed = hlr("HLR-1", "SYS-1", "approved") + "    traceability: [SYS-1]\n";
+    assert!(rejected(&reqs(&[sys("SYS-1"), listed])).contains(&("TR-I-12".into(), "HLR-1".into())));
+}
+
+/// Review of 23c9bba: a `doc` or `version` written on one line can still
+/// decode to a line break (BF-TRACE-004 keeps it on one line), and a
+/// document or version cannot hold one.
+#[test]
+fn verified_by_with_an_escaped_line_break_is_refused() {
+    for v in ["{ doc: \"SVR-12\\nline two\", version: C }", "{ doc: SVR-12, version: \"C\\rD\" }"] {
+        let a = hlr("HLR-1", "SYS-1", "approved").replace("[test]", "[analysis]") + &format!("    verified_by: {v}\n");
+        assert!(rejected(&reqs(&[sys("SYS-1"), a])).contains(&("TR-I-13".into(), "HLR-1".into())), "{v}");
+    }
+    // the same escapes of ordinary characters stay on one line
+    let a = hlr("HLR-1", "SYS-1", "approved").replace("[test]", "[analysis]") + "    verified_by: { doc: \"SVR-12\", version: \"rev \\u0043\" }\n";
+    let r = run(&project(&toml("C"), &[("r.yaml", &reqs(&[sys("SYS-1"), a]))]), Profile::Development);
+    assert!(errors(&r).is_empty(), "{:?}", errors(&r));
+}

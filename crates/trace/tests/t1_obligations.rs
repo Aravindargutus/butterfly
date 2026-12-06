@@ -430,3 +430,67 @@ fn a_procedure_that_implements_a_case_but_does_not_execute_it_opens_the_case() {
     let r = run(&d, Profile::Development);
     assert_eq!(row(&r, "O-TC-RUN", "TC-LIM-SET-N").outcome, Outcome::Gap, "no results needed to see it");
 }
+
+/// Review of 23c9bba: a case waiting on a planned procedure is not run yet,
+/// as it is not implemented yet: not applicable in development, a gap in
+/// release, on O-TC-RUN as on O-TC-TP.
+#[test]
+fn a_case_whose_only_procedure_is_planned_waits_for_its_run_in_development() {
+    let planned = tp("TP-1", &["TC-1"]).replace("status: approved", "status: planned");
+    let body = format!("{}{}{}", reqs(&[sys("SYS-1"), hlr("HLR-1", "SYS-1", "approved")]), cases(&[tc("TC-1", "HLR-1", "normal", "approved")]), procs(&[planned]));
+    let d = project(&toml("D"), &[("r.yaml", &body)]);
+    let dev = run(&d, Profile::Development);
+    for o in ["O-TC-TP", "O-TC-RUN"] {
+        let r = row(&dev, o, "TC-1");
+        assert_eq!((r.outcome, r.fails), (Outcome::NotApplicable, false), "{o}: {}", r.reason);
+        assert!(r.reason.contains("TP-1 (planned)"), "{o}: {}", r.reason);
+    }
+    let rel = run(&d, Profile::Release);
+    assert_eq!(row(&rel, "O-TC-RUN", "TC-1").outcome, Outcome::Gap);
+}
+
+/// Review of 23c9bba: an execution of a case its procedure does not
+/// implement (TR-L-07) runs nothing for that case.
+#[test]
+fn a_case_no_procedure_implements_is_not_run_by_one_that_executes_it() {
+    let p = tp("TP-1", &["TC-A", "TC-B"]).replace("implements: [TC-A, TC-B]", "implements: [TC-A]");
+    let body = format!(
+        "{}{}{}",
+        reqs(&[sys("SYS-1"), hlr("HLR-1", "SYS-1", "approved")]),
+        cases(&[tc("TC-A", "HLR-1", "normal", "approved"), tc("TC-B", "HLR-1", "robustness", "approved")]),
+        procs(&[p])
+    );
+    let r = run_with(&project(&toml("C"), &[("r.yaml", &body)]), Profile::Release, &AllPassed);
+    let o = row(&r, "O-TC-RUN", "TC-B");
+    assert_eq!((o.outcome, o.reason.as_str()), (Outcome::Gap, "no active procedure implements it"));
+    assert_eq!(row(&r, "O-TC-RUN", "TC-A").outcome, Outcome::Satisfied, "the case it does implement");
+    // With TP-2 implementing TC-B but executing only TC-C, TP-1's execution
+    // of TC-B (which it does not implement) is still no run of it: the gap
+    // is TP-2's missing execution, not one TP-1 seemed to give.
+    let p2 = tp("TP-2", &["TC-C"]).replace("implements: [TC-C]", "implements: [TC-B, TC-C]");
+    let body = format!(
+        "{}{}{}",
+        reqs(&[sys("SYS-1"), hlr("HLR-1", "SYS-1", "approved")]),
+        cases(&[tc("TC-A", "HLR-1", "normal", "approved"), tc("TC-B", "HLR-1", "robustness", "approved"), tc("TC-C", "HLR-1", "normal", "approved")]),
+        procs(&[tp("TP-1", &["TC-A", "TC-B"]).replace("implements: [TC-A, TC-B]", "implements: [TC-A]"), p2])
+    );
+    let r = run_with(&project(&toml("C"), &[("r.yaml", &body)]), Profile::Release, &AllPassed);
+    let o = row(&r, "O-TC-RUN", "TC-B");
+    assert_eq!((o.outcome, o.reason.as_str()), (Outcome::Gap, "no declared execution"));
+}
+
+/// Review of 23c9bba: an unknown verification method (TR-I-13) is no way
+/// of verifying the requirement, declared or not.
+#[test]
+fn an_unknown_verification_method_is_never_a_declared_one() {
+    let inspected = hlr("HLR-1", "SYS-1", "approved").replace("[test]", "[inspection]") + "    verified_by: SVR-12 rev C\n";
+    let r = run(&project(&toml("C"), &[("r.yaml", &reqs(&[sys("SYS-1"), inspected]))]), Profile::Release);
+    assert!(r.obligations.iter().all(|o| !(o.obligation.id() == "O-REQ-OTHER" && o.item == "HLR-1")), "no O-REQ-OTHER row for an unknown method");
+    let o = row(&r, "O-REQ-NORMAL", "HLR-1");
+    assert_eq!(o.outcome, Outcome::Gap);
+    assert!(o.reason.contains("no known verification_method"), "{}", o.reason);
+    // beside a known one, it is left out
+    let mixed = hlr("HLR-1", "SYS-1", "approved").replace("[test]", "[analysis, inspection]") + "    verified_by: SVR-12 rev C\n";
+    let r = run(&project(&toml("C"), &[("r.yaml", &reqs(&[sys("SYS-1"), mixed]))]), Profile::Release);
+    assert_eq!(row(&r, "O-REQ-OTHER", "HLR-1").reason, "analysis by SVR-12 rev C");
+}

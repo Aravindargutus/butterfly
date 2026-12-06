@@ -334,6 +334,12 @@ fn read_record(cfg: &Config, family: Family, rel: &str, n: usize, item: &Node, o
                 f("TR-I-11", format!("{id}: `derived` applies to high-level and low-level requirements, not a {want}"), line);
             }
             match ty {
+                // Given, but not a value: not the same as left out (review
+                // of 23c9bba).
+                None if type_node.is_some_and(|t| !matches!(t.value, Value::Null)) => {
+                    f("TR-I-13", format!("{id}: `type`, where given, is {want}"), tl);
+                    (None, false)
+                }
                 None => (Some(k), false),
                 Some(t) if t == want => (Some(k), false),
                 Some(t) => {
@@ -369,6 +375,11 @@ fn read_record(cfg: &Config, family: Family, rel: &str, n: usize, item: &Node, o
 
     // ---- links, read on every record so a retired one keeps its shape ----
     let trace = item.get("traceability");
+    if let Some(t) = trace.filter(|t| !matches!(t.value, Value::Map(_) | Value::Null)) {
+        // Its `parent`, `code` and `tests` would be lost in silence (review
+        // of 23c9bba).
+        f("TR-I-12", format!("{id}: `traceability` must be a mapping of parent, code and tests"), t.line);
+    }
     let legacy_parent = trace.and_then(|t| t.get("parent"));
     let own_parents = item.get("parents");
     let link = |name: &str, node: Option<&Node>, f: &mut dyn FnMut(&'static str, String, usize)| match refs(node) {
@@ -493,7 +504,13 @@ fn verified_by_of(n: &Node) -> Result<DocRef, String> {
         Value::Map(_) => {
             let field = |k: &str| -> Result<String, String> {
                 match n.get(k) {
-                    Some(v) if v.text().is_some() && v.one_line => Ok(v.text().unwrap_or_default().to_string()),
+                    // Written on one line, a quoted value may still decode to a
+                    // break (`"SVR-12\nmore"`), which a document or version
+                    // cannot hold (review of 23c9bba).
+                    Some(v) if v.text().is_some() && v.one_line => match v.text().unwrap_or_default() {
+                        t if t.contains(['\n', '\r']) => Err(format!("`{k}` holds a line break: {VERIFIED_BY}")),
+                        t => Ok(t.to_string()),
+                    },
                     Some(v) if v.text().is_some() => Err(format!("`{k}` is spread over more than one line: {VERIFIED_BY}")),
                     _ => Err(format!("names no `{k}`: {VERIFIED_BY}")),
                 }
@@ -504,7 +521,7 @@ fn verified_by_of(n: &Node) -> Result<DocRef, String> {
     }
 }
 
-const METHODS: [&str; 3] = ["test", "analysis", "review"];
+pub(crate) const METHODS: [&str; 3] = ["test", "analysis", "review"];
 
 fn check_fields(r: &Record, k: Kind, item: &Node, f: &mut dyn FnMut(&'static str, String, usize)) {
     let id = &r.id;
