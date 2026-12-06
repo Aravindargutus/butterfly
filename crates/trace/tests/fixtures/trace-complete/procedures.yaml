@@ -1,0 +1,76 @@
+# One procedure per requirement, implementing both of its cases, with one
+# execution per case: the union of executes[].cases equals implements (§8.2).
+
+test_procedures:
+
+  - id: TP-LIM-SET
+    status: approved
+    implements: [TC-LIM-SET-N, TC-LIM-SET-R]
+    environment: host build of examples/c-per-test (clang, -O0)
+    steps: run the test binary with each named test selected
+    evaluation: the harness verdict per test; a non-zero exit fails the procedure
+    executes:
+      - test: { adapter: generic, id: limits::set_normal }
+        cases: [TC-LIM-SET-N]
+      - test: { adapter: generic, id: limits::set_robust }
+        cases: [TC-LIM-SET-R]
+
+  - id: TP-LIM-ENV
+    status: approved
+    implements: [TC-LIM-ENV-N, TC-LIM-ENV-R]
+    environment: host build of examples/c-per-test (clang, -O0)
+    steps: run the test binary with each named test selected
+    evaluation: the harness verdict per test; a non-zero exit fails the procedure
+    executes:
+      - test: { adapter: generic, id: limits::env_normal }
+        cases: [TC-LIM-ENV-N]
+      - test: { adapter: generic, id: limits::env_robust }
+        cases: [TC-LIM-ENV-R]
+
+  - id: TP-LIM-ALT
+    status: approved
+    implements: [TC-LIM-ALT-N, TC-LIM-ALT-R]
+    environment: host build of examples/c-per-test (clang, -O0)
+    steps: run the test binary with each named test selected
+    evaluation: the harness verdict per test; a non-zero exit fails the procedure
+    executes:
+      - test: { adapter: generic, id: limits::alt_normal }
+        cases: [TC-LIM-ALT-N]
+      - test: { adapter: generic, id: limits::alt_robust }
+        cases: [TC-LIM-ALT-R]
+
+  - id: TP-LIM-RATE
+    status: approved
+    implements: [TC-LIM-RATE-N, TC-LIM-RATE-R]
+    environment: host build of examples/c-per-test (clang, -O0)
+    steps: run the test binary with each named test selected
+    evaluation: the harness verdict per test; a non-zero exit fails the procedure
+    executes:
+      - test: { adapter: generic, id: limits::rate_normal }
+        cases: [TC-LIM-RATE-N]
+      - test: { adapter: generic, id: limits::rate_robust }
+        cases: [TC-LIM-RATE-R]
+
+  - id: TP-LIM-FLT
+    status: approved
+    implements: [TC-LIM-FLT-N, TC-LIM-FLT-R]
+    environment: host build of examples/c-per-test (clang, -O0)
+    steps: run the test binary with each named test selected
+    evaluation: the harness verdict per test; a non-zero exit fails the procedure
+    executes:
+      - test: { adapter: generic, id: limits::flt_normal }
+        cases: [TC-LIM-FLT-N]
+      - test: { adapter: generic, id: limits::flt_robust }
+        cases: [TC-LIM-FLT-R]
+
+  - id: TP-LIM-QRY
+    status: approved
+    implements: [TC-LIM-QRY-N, TC-LIM-QRY-R]
+    environment: host build of examples/c-per-test (clang, -O0)
+    steps: run the test binary with each named test selected
+    evaluation: the harness verdict per test; a non-zero exit fails the procedure
+    executes:
+      - test: { adapter: generic, id: limits::qry_normal }
+        cases: [TC-LIM-QRY-N]
+      - test: { adapter: generic, id: limits::qry_robust }
+        cases: [TC-LIM-QRY-R]

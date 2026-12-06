@@ -7,7 +7,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-# A function's object-code fingerprint, which a review is checked against, is a SHA-256 (#22).
+# SHA-256: a function's object-code fingerprint, which a review is checked
+# against (#22), and the rule tying a Monarch profile to its test (#20).
 sha2.workspace = true
 serde.workspace = true
 # Object-code MC/DC: its pairs are re-checked against their form's rule on

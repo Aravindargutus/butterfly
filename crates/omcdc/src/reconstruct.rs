@@ -275,6 +275,12 @@ impl Plan {
                 }
             }
         }
+        // A point has one lead: two plans that lead into it differently
+        // cannot both be checked, and keeping either would drop the other's
+        // (review of cb634ae).
+        if let Some(a) = other.leads.iter().find(|(a, l)| self.leads.get(*a).is_some_and(|m| m != *l)).map(|(a, _)| a) {
+            return Err(Refusal(format!("the plans lead into {a:#x} differently")));
+        }
         if matches!((&self.boundary, &other.boundary), (Some(a), Some(b)) if a != b) {
             return Err(Refusal("the plans bind different test boundaries".into()));
         }

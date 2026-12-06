@@ -125,6 +125,21 @@ fn object_mcdc_through_the_installed_commands() {
         eprintln!("SKIPPED: needs qemu-system-aarch64 and a Monarch checkout with --evidence (MONARCH_DIR)");
         return;
     };
+    // The rest of what the module says it needs (review of 0440d16): the
+    // plugin header where `omcdc plugin` looks by default, llvm-tools, and
+    // the bare-metal target's standard library.
+    let header = ["/opt/homebrew/include", "/usr/local/include", "/usr/include/qemu"].iter().any(|d| Path::new(d).join("qemu-plugin.h").is_file());
+    let target_lib = Command::new("rustc")
+        .args(["--print", "target-libdir", "--target", "aarch64-unknown-none-softfloat"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| std::fs::read_dir(String::from_utf8_lossy(&o.stdout).trim()).ok())
+        .is_some_and(|mut d| d.next().is_some());
+    if !header || butterfly_omcdc::tools::default_objdump().is_none() || !target_lib {
+        eprintln!("SKIPPED: needs qemu-plugin.h (header {header}), llvm-tools and the aarch64-unknown-none-softfloat target (installed {target_lib})");
+        return;
+    }
     // A working folder whose path holds a space.
     let base = std::env::temp_dir().join(format!("omcdc e2e {}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
@@ -234,7 +249,12 @@ fn object_mcdc_through_the_installed_commands() {
     // Step 3: the configuration, as an approval entry to review.
     let o = ok(butterfly().args(["omcdc", "configuration"]).arg(&ev_dir).arg("--qemu").arg(&qemu).args(["--name", "qemu-virt-a57"]), "omcdc configuration");
     let entry = String::from_utf8(o.stdout).unwrap();
-    assert!(entry.contains("[[qualified]]") && entry.contains("qemu_version = \"11."), "{entry}");
+    // The QEMU this run used, whatever its version (review of 0440d16: 11.x
+    // was written in).
+    let version = String::from_utf8(Command::new(&qemu).arg("--version").output().unwrap().stdout).unwrap();
+    let version = version.split_whitespace().skip_while(|w| *w != "version").nth(1).unwrap_or_default().to_string();
+    assert!(!version.is_empty(), "qemu --version names no version");
+    assert!(entry.contains("[[qualified]]") && entry.contains(&format!("qemu_version = \"{version}")), "{version}: {entry}");
 
     // Step 4: ingest before approval: the run is checked, no credit.
     let ingest = |out: &Path| {

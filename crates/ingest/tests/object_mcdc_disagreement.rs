@@ -163,10 +163,12 @@ fn only_a_decision_matched_span_for_span_can_disagree() {
     assert_eq!(object.decisions[0].results, section([true, true]).decisions[0].results);
 }
 
-/// The file is the one ingest resolved, however the export spelled it
-/// (review of be8cc98): an absolute and a relative name for the same in-root
-/// file each give the caveat; an external file included with
-/// --allow-external-source gives none.
+/// Given the identity ingest resolved for each spelling, an absolute and a
+/// relative name for the same in-root file each give the caveat, and a file
+/// with no identity gives none (review of be8cc98). How ingest resolves the
+/// identities -- in the root, outside it under --allow-external-source,
+/// hard-linked -- is tested on real files in the ingest crate
+/// (`a_source_has_an_identity_only_as_read_inside_the_root_it_was_given`).
 #[test]
 fn the_file_is_identified_as_ingest_resolved_it() {
     let object = section([true, true]);

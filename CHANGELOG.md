@@ -207,6 +207,33 @@ nothing below is waiting on the tag.
   `test-did-not-pass`, `cited-not-claimed`), and reports claims on an unbound
   run, and `file::id` claims whose file is not the one Monarch recorded, as
   not checked.
+- Trace data, T1: `butterfly trace check` reads a project's own YAML
+  records -- system, high-level and low-level requirements, test cases and
+  test procedures -- checks every record and link, and gives each DO-178C
+  trace obligation exactly one outcome (satisfied, declared, gap, not
+  checked, not applicable) under the `development` or `release` profile
+  and the software level the project states. Exit 3 for CI, `--json` for
+  machines. An add-on in its own crate (`crates/trace`): active only with
+  a `[trace]` section in `butterfly.toml`, it writes nothing, and no other
+  command reads anything it produces. Obligations that need evidence or
+  test results are reported as not checked until T2 binds them.
+- Monarch phase 4 (#20): `ingest --monarch-profiles DIR` turns a Monarch
+  run's per-test profiles (`--coverage-profiles`, Monarch TOR §28) into the
+  coverage. Butterfly merges every collected, exited profile into the
+  aggregate and exports each eligible (also fork-free) test's profile on its
+  own as a test run named by the Monarch identity, with the
+  operator-chosen `llvm-profdata` and `llvm-cov` recorded in provenance with
+  their SHA-256 (`ExternalTool.sha256`). A profile is used
+  only as its own test's file, read once and checked against its digest;
+  one not used keeps its reason. A coverage run binds to the coverage
+  binary. The report gains where the coverage came from and the profiles not
+  attributed; the matrix and the viewer show each Monarch test's verdict and
+  reach.
+  `claims` lists a claimed Monarch test with no attributed coverage as
+  not checked for reach (`test-reach-not-checked`) when other tests have
+  per-test coverage, and the aggregate merge reads its profiles from a list
+  file, so a large run is not bounded by the argument limit (review of
+  7515f80).
 
 ### Baselines and change impact
 

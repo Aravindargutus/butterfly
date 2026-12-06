@@ -268,7 +268,8 @@ fn m4_end_padding_unknown_fields_and_ordinal_range() {
     extra.insert_str(1, "\"surprise\":1,");
     let mut w2 = extra.into_bytes();
     w2.push(b'\n');
-    assert!(read(&w2).is_err(), "unknown header fields are refused (before the seal)");
+    // Refused as a header, not for the records it lacks (review of cb634ae).
+    assert!(matches!(read(&w2), Err(butterfly_omcdc::trace::TraceError::Header(_))), "unknown header fields are refused (before the seal): {:?}", read(&w2).err());
     let mut big = Record::boundary(BOUNDARY, Boundary::Begin(1));
     big.regs[1] = u64::from(u32::MAX) + 1;
     assert_eq!(big.as_boundary(), None);

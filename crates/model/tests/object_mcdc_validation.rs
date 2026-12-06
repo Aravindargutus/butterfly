@@ -218,19 +218,30 @@ fn a_saved_witness_that_is_not_a_pair_of_its_copy_is_refused() {
         p.1 = p.0.clone();
     });
     assert!(e.contains("both halves"), "{e}");
-    // A half that is not eligible: its test did not pass.
-    let e = edit(&|d| {
-        let half = d.copies[0].witnesses[0].pair.clone().unwrap().0;
-        let ev = d.evaluations.iter_mut().find(|e| e.id == half).unwrap();
-        ev.passed = false;
-        ev.eligible = false;
-    });
-    assert!(e.contains("disagrees with its start"), "{e}");
-    // An evaluation relabelled eligible although its test failed.
-    let e = edit(&|d| {
-        d.evaluations[0].passed = false;
-    });
-    assert!(e.contains("disagrees with its start"), "{e}");
+    // A half of a start whose test traces to no requirement, the start
+    // saying so too: its evaluations are all not eligible, and the witness
+    // that still names one is refused for that (review of 0440d16: with the
+    // start left as it was, the start's disagreement was all these reached).
+    let untraced_start = |o: &mut ObjectMcdc, relabel: bool| {
+        let run = o.decisions[0].copies[0].witnesses[0].pair.clone().unwrap().0.run_id;
+        for b in o.boots.iter_mut().filter(|b| b.run_id == run) {
+            b.traced = false;
+        }
+        for e in o.decisions.iter_mut().flat_map(|d| d.evaluations.iter_mut()).filter(|e| e.id.run_id == run) {
+            e.traced = false;
+            e.eligible = relabel;
+        }
+    };
+    let mut o = section(false);
+    untraced_start(&mut o, false);
+    let e = o.check().unwrap_err();
+    assert!(e.contains("a half is not eligible"), "{e}");
+    // The same evaluations relabelled eligible although their test traces
+    // to no requirement.
+    let mut o = section(false);
+    untraced_start(&mut o, true);
+    let e = o.check().unwrap_err();
+    assert!(e.contains("stored as eligible") && e.contains("make it not eligible"), "{e}");
     // A pair stored for the wrong condition: (TT, TF) differs in b, not a.
     let e = edit(&|d| {
         let p = d.copies[0].witnesses[1].pair.clone();
@@ -278,6 +289,10 @@ fn a_v1_file_holds_no_object_mcdc() {
     // In /2, objectMcdc needs its policy saved as mcdcPolicy too.
     ev.schema = butterfly_model::SCHEMA.into();
     ev.validate().unwrap();
+    // A decision anchored to a function the evidence does not have is
+    // refused, as every other function index is (review of 0440d16).
+    ev.object_mcdc.as_mut().unwrap().decisions[0].function_id = Some(99);
+    assert!(ev.validate().unwrap_err().contains("functionId 99"));
 }
 
 /// The reviewer's three inconsistent versions of real evidence (review of
@@ -343,14 +358,26 @@ fn a_failed_check_beside_surviving_credit_is_refused() {
     // Every executed copy records a failed path check, credit retained.
     let e = refused(&|o| o.decisions[0].copies.iter_mut().for_each(|c| fail(&mut c.boots[0].checks.path)));
     assert!(e.contains("path check failed, yet it is not contradicted"), "{e}");
+    // Mark a copy contradicted in its first start, and that start's
+    // evaluations of it not eligible, as a contradiction makes them: what is
+    // left to refuse is the copy's own record (review of 0440d16: with them
+    // left eligible, their eligibility was all these reached).
+    let contradict = |o: &mut ObjectMcdc, copy: usize| {
+        let d = &mut o.decisions[0];
+        let (id, run) = (d.copies[copy].id.clone(), d.copies[copy].boots[0].run_id.clone());
+        d.copies[copy].boots[0].contradicted = Some("path check".into());
+        for e in d.evaluations.iter_mut().filter(|e| e.id.copy == id && e.id.run_id == run) {
+            e.eligible = false;
+        }
+    };
     // The same, also marked contradicted: the evaluations it keeps are refused.
     let e = refused(&|o| {
-        for c in &mut o.decisions[0].copies {
-            fail(&mut c.boots[0].checks.path);
-            c.boots[0].contradicted = Some("path check".into());
+        for c in 0..o.decisions[0].copies.len() {
+            fail(&mut o.decisions[0].copies[c].boots[0].checks.path);
+            contradict(o, c);
         }
     });
-    assert!(e.contains("contradicted, yet keeps 3 evaluation(s)") || e.contains("make it not eligible"), "{e}");
+    assert!(e.contains("contradicted, yet keeps 3 evaluation(s)"), "{e}");
     // One check at a time.
     for which in ["outcome", "operands", "entry"] {
         let e = refused(&|o| {
@@ -367,8 +394,8 @@ fn a_failed_check_beside_surviving_credit_is_refused() {
     let e = refused(&|o| fail(&mut o.decisions[0].copies[0].boots[0].checks.template));
     assert!(e.contains("template check is not inapplicable"), "{e}");
     // A contradiction with no failed check, and a check state that is none.
-    let e = refused(&|o| o.decisions[0].copies[0].boots[0].contradicted = Some("?".into()));
-    assert!(e.contains("contradicted, yet no check failed") || e.contains("make it not eligible"), "{e}");
+    let e = refused(&|o| contradict(o, 0));
+    assert!(e.contains("contradicted, yet no check failed"), "{e}");
     let e = refused(&|o| o.decisions[0].copies[0].boots[0].checks.entry.state = "skipped".into());
     assert!(e.contains("not a check state"), "{e}");
     // Outcome or path counts that are not the complete evaluations.

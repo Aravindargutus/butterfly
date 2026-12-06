@@ -192,9 +192,11 @@ static void on_point(unsigned int vcpu, void *ud)
     if (pc == boundary) {
         /* The measurement window: the flight code must be unchanged at every
          * boundary (BF-OMCDC-034). */
-        char now[65];
+        char now[65] = {0};
         hash_into(now);
-        if (strcmp(now, image_digest) != 0) {
+        /* A region that cannot be read has already failed the run; `now`
+         * then holds no digest to compare (review of cb634ae). */
+        if (!failed && strcmp(now, image_digest) != 0) {
             fprintf(stderr, "butterfly-cond-trace: the executable region changed during the run\n");
             failed = 1;
         }
@@ -563,6 +565,48 @@ static int is_option(const char *arg, const char *name)
     return arg[0] == '-' && (!strcmp(arg + 1, name) || (arg[1] == '-' && !strcmp(arg + 2, name)));
 }
 
+/* The QEMU options a run may be launched with (reviews of 76574bc and
+ * a454349). Any other option, and any argument that is not an option (QEMU
+ * takes one as a disk image), refuses the launch: an option not on this
+ * list may change the machine in effect (`-usb` turns on a machine property
+ * while `-M` and `-cpu` stay the same).
+ * - `-no-user-config` must be given: without it QEMU also reads a default
+ *   configuration file, which can add devices or write guest memory
+ *   whatever the command line says.
+ * - `-M`/`-machine` and `-cpu` are recorded as the machine and the CPU
+ *   model (given exactly once, `qemu_option_once`).
+ * - Every other option that can change what the guest sees, or give anyone
+ *   access to the running guest, is recorded in `options` with its value,
+ *   in command-line order with the places of -M and -cpu marked:
+ *   `-semihosting`, `-nodefaults`, `-no-reboot`, `-S`, `-nographic` (which
+ *   puts a monitor on the standard streams), `-display`, `-monitor` and
+ *   `-serial` (each serial port is a device and an input to the guest), and
+ *   `-device loader` (see `loader_spec`).
+ * - Only `-d` and `-D` (QEMU's own log), `-kernel` (the flight image, whose
+ *   bytes the run verifies) and `-plugin` (this plugin, given once, whose
+ *   code is measured) are not recorded. */
+struct allowed_option {
+    const char *name;
+    int takes_value;
+    int recorded;
+};
+static const struct allowed_option ALLOWED[] = {
+    {"M", 1, 0}, {"machine", 1, 0}, {"cpu", 1, 0}, {"kernel", 1, 0}, {"plugin", 1, 0}, {"d", 1, 0}, {"D", 1, 0},
+    {"no-user-config", 0, 0}, {"device", 1, 1}, {"semihosting", 0, 1}, {"nodefaults", 0, 1}, {"no-reboot", 0, 1},
+    {"S", 0, 1}, {"nographic", 0, 1}, {"display", 1, 1}, {"monitor", 1, 1}, {"serial", 1, 1}, {NULL, 0, 0},
+};
+
+/* The allowed option `arg` spells, if any. */
+static const struct allowed_option *option_named(const char *arg)
+{
+    for (int n = 0; ALLOWED[n].name; n++) {
+        if (is_option(arg, ALLOWED[n].name)) {
+            return &ALLOWED[n];
+        }
+    }
+    return NULL;
+}
+
 /* The value of QEMU's option `a` (or its other spelling `b`), given
  * exactly once. QEMU merges the properties of repeated machine options,
  * and a repeated `-cpu` replaces the first: the settings in effect are
@@ -573,9 +617,16 @@ static char *qemu_option_once(char **args, int count, const char *a, const char 
     const char *value = NULL;
     int seen = 0;
     for (int i = 1; i < count; i++) {
+        /* Another option's value is never an option (`-D -cpu` logs to a
+         * file named -cpu): values are skipped as `allowed_options` skips
+         * them (review of cb634ae). */
+        const struct allowed_option *o = option_named(args[i]);
         if (is_option(args[i], a) || (b && is_option(args[i], b))) {
             seen++;
             value = i + 1 < count ? args[i + 1] : NULL;
+        }
+        if (o && o->takes_value) {
+            i++;
         }
     }
     if (seen != 1 || !value || !*value) {
@@ -667,37 +718,6 @@ static char *elf_digest(const char *path)
     return hex;
 }
 
-/* The QEMU options a run may be launched with (reviews of 76574bc and
- * a454349). Any other option, and any argument that is not an option (QEMU
- * takes one as a disk image), refuses the launch: an option not on this
- * list may change the machine in effect (`-usb` turns on a machine property
- * while `-M` and `-cpu` stay the same).
- * - `-no-user-config` must be given: without it QEMU also reads a default
- *   configuration file, which can add devices or write guest memory
- *   whatever the command line says.
- * - `-M`/`-machine` and `-cpu` are recorded as the machine and the CPU
- *   model (given exactly once, `qemu_option_once`).
- * - Every other option that can change what the guest sees, or give anyone
- *   access to the running guest, is recorded in `options` with its value,
- *   in command-line order with the places of -M and -cpu marked:
- *   `-semihosting`, `-nodefaults`, `-no-reboot`, `-S`, `-nographic` (which
- *   puts a monitor on the standard streams), `-display`, `-monitor` and
- *   `-serial` (each serial port is a device and an input to the guest), and
- *   `-device loader` (see `loader_spec`).
- * - Only `-d` and `-D` (QEMU's own log), `-kernel` (the flight image, whose
- *   bytes the run verifies) and `-plugin` (this plugin, given once, whose
- *   code is measured) are not recorded. */
-struct allowed_option {
-    const char *name;
-    int takes_value;
-    int recorded;
-};
-static const struct allowed_option ALLOWED[] = {
-    {"M", 1, 0}, {"machine", 1, 0}, {"cpu", 1, 0}, {"kernel", 1, 0}, {"plugin", 1, 0}, {"d", 1, 0}, {"D", 1, 0},
-    {"no-user-config", 0, 0}, {"device", 1, 1}, {"semihosting", 0, 1}, {"nodefaults", 0, 1}, {"no-reboot", 0, 1},
-    {"S", 0, 1}, {"nographic", 0, 1}, {"display", 1, 1}, {"monitor", 1, 1}, {"serial", 1, 1}, {NULL, 0, 0},
-};
-
 /* The properties of a QEMU option value `a=1,b=2`, where `,,` stands for a
  * comma in a value. NULL when one has no `=` or an empty name. */
 static GPtrArray *properties(const char *value)
@@ -774,12 +794,7 @@ static char *allowed_options(char **args, int count, char **why)
     GHashTable *seen = g_hash_table_new(g_str_hash, g_str_equal);
     int plugins = 0, no_user_config = 0;
     for (int i = 1; i < count && !*why; i++) {
-        const struct allowed_option *o = NULL;
-        for (int n = 0; ALLOWED[n].name && !o; n++) {
-            if (is_option(args[i], ALLOWED[n].name)) {
-                o = &ALLOWED[n];
-            }
-        }
+        const struct allowed_option *o = option_named(args[i]);
         if (!o) {
             *why = g_strdup_printf("QEMU argument %s is not an option this configuration may be launched with", args[i]);
             break;
@@ -886,34 +901,47 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
          * it is not set. The optional argument `max_mb=N` can only lower
          * it, so the writer never allows what the ingest of the same
          * environment refuses. */
-        const char *given[2] = {getenv("BUTTERFLY_MAX_TRACE_MB"), NULL};
-        if (!given[0]) {
-            given[0] = "256";
-        }
-        for (int i = 0; i < argc; i++) {
-            if (!strncmp(argv[i], "max_mb=", 7)) {
-                given[1] = argv[i] + 7;
-            }
-        }
+        /* Every max_mb= lowers it, and each is a plain decimal number: a
+         * sign or a value past the range is refused, not wrapped (review
+         * of cb634ae). */
+        const char *env = getenv("BUTTERFLY_MAX_TRACE_MB");
         unsigned long long n = 0;
-        for (int i = 0; i < 2; i++) {
-            if (!given[i]) {
+        for (int i = -1; i < argc; i++) {
+            const char *given = i < 0 ? (env ? env : "256") : (!strncmp(argv[i], "max_mb=", 7) ? argv[i] + 7 : NULL);
+            if (!given) {
                 continue;
             }
             char *end = NULL;
-            unsigned long long v = strtoull(given[i], &end, 10);
-            if (end == given[i] || *end || v == 0 || v > (1ull << 40)) {
-                fprintf(stderr, "butterfly-cond-trace: bad trace limit %s (whole megabytes, at least 1)\n", given[i]);
+            errno = 0;
+            unsigned long long v = g_ascii_isdigit(*given) ? g_ascii_strtoull(given, &end, 10) : 0;
+            if (!v || errno || *end || v > (1ull << 40)) {
+                fprintf(stderr, "butterfly-cond-trace: bad trace limit %s (whole megabytes, at least 1)\n", given);
                 return -1;
             }
             n = (n == 0 || v < n) ? v : n;
         }
-        max_bytes = (n ? n : 256) << 20;
+        max_bytes = n << 20;
+        /* The records are held in one GByteArray, whose length is a guint:
+         * a larger limit is lowered to what it can hold, so a long run is
+         * refused, not aborted (review of cb634ae). */
+        if (max_bytes > (uint64_t)G_MAXUINT) {
+            max_bytes = (uint64_t)G_MAXUINT;
+        }
     }
     if (!plan || !b || !out_path || !run_id) {
         return -1;
     }
-    boundary = strtoull(b, NULL, 16);
+    {
+        /* Complete and representable, as a code range's address is (review
+         * of cb634ae). */
+        char *end = NULL;
+        errno = 0;
+        boundary = g_ascii_isxdigit(*b) ? g_ascii_strtoull(b, &end, 16) : 0;
+        if (!end || errno || *end) {
+            fprintf(stderr, "butterfly-cond-trace: boundary=HEX, not %s\n", b);
+            return -1;
+        }
+    }
     struct code_range requested_flight = {0}, requested_harness = {0};
     for (int i = 0; i < argc; i++) {
         int is_text = g_str_has_prefix(argv[i], "text=");
@@ -936,17 +964,16 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
             fprintf(stderr, "butterfly-cond-trace: more than %d segments\n", MAXSEGS);
             return -1;
         }
-        seg_addr[nsegs] = strtoull(s, &end, 16);
-        if (end == s || *end != ':') {
+        (void)end;
+        /* As a code range: complete, representable and nonempty (review of
+         * cb634ae). */
+        struct code_range seg;
+        if (!parse_code_range(s, &seg)) {
             fprintf(stderr, "butterfly-cond-trace: seg=HEX:LEN, not %s\n", argv[i]);
             return -1;
         }
-        s = end + 1;
-        seg_len[nsegs] = strtoull(s, &end, 10);
-        if (end == s || *end || seg_len[nsegs] == 0) {
-            fprintf(stderr, "butterfly-cond-trace: seg=HEX:LEN, not %s\n", argv[i]);
-            return -1;
-        }
+        seg_addr[nsegs] = seg.addr;
+        seg_len[nsegs] = seg.len;
         nsegs++;
     }
     gchar *contents = NULL;

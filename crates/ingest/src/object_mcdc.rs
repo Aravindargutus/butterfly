@@ -47,6 +47,16 @@ pub struct Inputs {
 }
 
 /// The policy as the evidence saves it.
+/// The policy evidence saves (BF-OMCDC-076): the project's `[mcdc]`
+/// whenever it wrote one, or whenever object-code MC/DC is in the evidence,
+/// whose default `[mcdc]` is then the policy. Ingest saves it by this rule
+/// and `check --config` compares by it, so the two cannot drift apart
+/// (review of 0440d16: `check` left out the second case and breached a
+/// project with no `[mcdc]` every time).
+pub fn saved_policy(sections: &butterfly_omcdc::project::Sections, has_object_mcdc: bool) -> Option<m::Policy> {
+    (sections.policy_given || has_object_mcdc).then(|| policy_of(&sections.policy))
+}
+
 pub fn policy_of(p: &butterfly_omcdc::project::Policy) -> m::Policy {
     m::Policy {
         source: match p.source {
@@ -220,12 +230,16 @@ pub struct RustcArgs {
     pub extra_filename: Option<String>,
 }
 
-/// Note `-C extra-filename=…` (the suffix of the files it writes).
+/// Note `-C extra-filename=…` (the suffix of the files it writes), the
+/// linker, and the codegen options that make the run a query: rustc prints
+/// its CPUs or features for `target-cpu=help` and `target-feature=help`
+/// and compiles nothing (review of 0440d16).
 fn extra(codegen_option: &str, found: &mut RustcArgs) {
     if let Some((n, v)) = codegen_option.split_once('=') {
         match n.replace('_', "-").as_str() {
             "extra-filename" => found.extra_filename = Some(v.to_string()),
             "linker" => found.linker = Some(v.to_string()),
+            "target-cpu" | "target-feature" if v == "help" => found.query = true,
             _ => {}
         }
     }
@@ -589,8 +603,20 @@ pub fn recorded_level(records: &[Vec<u8>], elf_sha256: &str) -> Result<(String, 
         _ => return Err("the image's invocation recorded no linker command it could read: the libraries it linked cannot be established".into()),
     };
     let argv = parsed[image_index].linker_argv.as_deref().ok_or("no linker command arguments were recorded")?;
-    if !parsed[image_index].linker_program.as_deref().is_some_and(Path::is_absolute) {
-        return Err("no resolved linker program was recorded".into());
+    // The toolchain's own rust-lld, as the compiler is its own rustc: an
+    // absolute path under its sysroot, named rust-lld, with no `..`
+    // (review of 0440d16: any absolute program was taken for it).
+    match parsed[image_index].linker_program.as_deref() {
+        None => return Err("no resolved linker program was recorded".into()),
+        Some(p)
+            if !p.is_absolute()
+                || p.components().any(|c| c == std::path::Component::ParentDir)
+                || p.file_name().and_then(|n| n.to_str()) != Some("rust-lld")
+                || !p.starts_with(Path::new(&compiler.sysroot)) =>
+        {
+            return Err(format!("the recorded linker {} is not the toolchain's rust-lld: it is outside the qualified GNU LLD configuration", p.display()));
+        }
+        Some(_) => {}
     }
     let (link_output, paths) = linker_inputs(argv)?;
     if !image.outputs.iter().any(|o| o.emit == "link" && o.sha256.as_deref() == Some(elf_sha256) && Path::new(&o.path) == Path::new(link_output))
@@ -957,7 +983,14 @@ pub fn collect(inputs: &Inputs, objdump: &Path) -> anyhow::Result<m::ObjectMcdc>
         for (o, rec) in &recs {
             let run_id = manifest.start(*o);
             for form in [Form::UniqueCause, Form::Masking] {
-                let v = campaign.verdict(rec, &elf, id, form).map_err(|e| anyhow::anyhow!("decision {id}, start {o}: {e}"))?;
+                // A verdict the trace cannot give (the flight image's loaded
+                // segments unverified, say) is a failure of the input: it is
+                // recorded, not an error that loses the whole ingest (review
+                // of 0440d16).
+                let v = match campaign.verdict(rec, &elf, id, form) {
+                    Ok(v) => v,
+                    Err(e) => return Ok(refuse(out, format!("decision {id}, start {o}: {e}"))),
+                };
                 for (copy, c) in &v.copies {
                     for (cond, pair) in c.pairs.iter().enumerate() {
                         if let Some(p) = pair {
@@ -1334,6 +1367,23 @@ pub fn read_archive(dir: &Path, index_sha256: &str) -> anyhow::Result<Inputs> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A project with `[object_mcdc]` and no `[mcdc]`: the default policy is
+    /// saved, and compared, wherever object-code MC/DC is in the evidence;
+    /// with neither, none (review of 0440d16).
+    #[test]
+    fn the_saved_policy_is_the_default_one_where_object_mcdc_needs_it() {
+        let s = read_config("[object_mcdc]\ndecisions = \"d.toml\"\nopt_level = \"0\"\napprovals = \"a.toml\"\n").unwrap();
+        assert!(!s.policy_given);
+        assert_eq!(saved_policy(&s, true), Some(policy_of(&s.policy)));
+        assert_eq!(saved_policy(&s, false), None);
+        let given = read_config(
+            "[object_mcdc]\ndecisions = \"d.toml\"\nopt_level = \"0\"\napprovals = \"a.toml\"\n\n[mcdc]\nsource = \"object-trace\"\nform = \"unique-cause\"\nscope = \"declared\"\nthreshold = 90\n",
+        )
+        .unwrap();
+        assert!(given.policy_given);
+        assert_eq!(saved_policy(&given, false).map(|p| p.form), Some("unique-cause".to_string()), "written: saved whatever the evidence holds");
+    }
     use std::collections::BTreeMap;
 
     fn inputs(tag: &[u8]) -> Inputs {
@@ -1600,7 +1650,20 @@ mod tests {
             let e = level(&[forged, dep(&[])]).unwrap_err();
             assert!(e.contains(says), "{argv:?}: {e}");
         }
-        for query in ["--version", "--help", "-vV", "-gh", "--explain=E0001", "--print=sysroot", "-Whelp", "--force-warn=help"] {
+        for query in [
+            "--version",
+            "--help",
+            "-vV",
+            "-gh",
+            "--explain=E0001",
+            "--print=sysroot",
+            "-Whelp",
+            "--force-warn=help",
+            // review of 0440d16: these print a table and compile nothing
+            "-Ctarget-cpu=help",
+            "-Ctarget_feature=help",
+            "--codegen=target-feature=help",
+        ] {
             assert!(level(&[image(&[query]), dep(&[])]).unwrap_err().contains("compiler query"), "{query}");
         }
         let directed =
@@ -1630,6 +1693,13 @@ mod tests {
         // A library not recorded; a dynamic library; no linker command.
         assert!(level(&[image(&[])]).unwrap_err().contains("writing the library libdep-1.rlib"));
         assert!(level(&[image_linking(&[], &[("/t/deps/libdep-1.so", &lib)]), dep(&[])]).unwrap_err().contains("dynamic library"));
+        // review of 0440d16: the linker is the toolchain's rust-lld, and
+        // nothing else that is merely absolute
+        for other in ["/usr/bin/ld", "/tmp/rust-lld", "/toolchain/../tmp/rust-lld", "/toolchain/bin/ld.lld", "rust-lld"] {
+            let mut r = image(&[]);
+            r["linkerProgram"] = other.into();
+            assert!(level(&[r, dep(&[])]).is_err_and(|e| e.contains("rust-lld") || e.contains("no resolved linker")), "{other}");
+        }
         let mut r = image(&[]);
         r["linkerCommand"] = serde_json::json!(false);
         r["linked"] = serde_json::Value::Null;
