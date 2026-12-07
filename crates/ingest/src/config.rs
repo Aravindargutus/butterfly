@@ -477,14 +477,35 @@ fn continues_declaration(code: &str) -> bool {
     }
     if code.ends_with('}') {
         // An initialiser's braces follow its name or type with nothing
-        // between (`value{x}`, `vector<int>{}`); a body's follow a `)`, a
-        // qualifier or a space (`f() {}`, `f() const {}`).
-        let named = code.rfind('{').and_then(|k| k.checked_sub(1)).is_some_and(|k| {
-            let c = code.as_bytes()[k];
-            c.is_ascii_alphanumeric() || c == b'_' || c == b'>'
-        });
-        let qualifier = ["const{", "noexcept{", "override{", "final{"].iter().any(|q| code.contains(q));
-        return named && !qualifier && !code.starts_with('}') && !code.contains(';');
+        // between (`value{x}`, `data{{0, 0}}`, `vector<int>{}`); a body's
+        // follow a `)`, a qualifier or a space (`f() {}`, `f() const{}`,
+        // `fn a() -> P { P{x: 0} }`), and a namespace's its name. The braces
+        // are the line's last group, matched from its end.
+        let b = code.as_bytes();
+        let mut depth = 0usize;
+        let mut open = None;
+        for (k, &c) in b.iter().enumerate().rev() {
+            match c {
+                b'}' => depth += 1,
+                b'{' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        open = Some(k);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(open) = open else { return false };
+        let word_start = b[..open].iter().rposition(|&c| !(c.is_ascii_alphanumeric() || c == b'_')).map_or(0, |k| k + 1);
+        let word = &code[word_start..open];
+        let named = match b[..open].last() {
+            Some(b'>') => true,
+            Some(c) if c.is_ascii_alphanumeric() || *c == b'_' => !["const", "volatile", "noexcept", "override", "final", "mutable"].contains(&word),
+            _ => false,
+        };
+        return named && !code.starts_with("namespace") && !code.starts_with('}') && !code.contains(';');
     }
     true
 }
@@ -572,8 +593,8 @@ fn code_parts(text: &[String]) -> Vec<String> {
                 continue;
             }
             let free = |k: usize| k == 0 || !ident(b[k - 1]);
-            // A Rust raw string: r"..", r#".."#, br#".."#.
-            if b[i] == b'r' && (free(i) || (b[i - 1] == b'b' && free(i - 1))) {
+            // A Rust raw string: r"..", r#".."#, br#".."#, cr#".."#.
+            if b[i] == b'r' && (free(i) || (matches!(b[i - 1], b'b' | b'c') && free(i - 1))) {
                 let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
                 if b.get(i + 1 + hashes) == Some(&b'"') {
                     let mut end = vec![b'"'];
@@ -590,7 +611,11 @@ fn code_parts(text: &[String]) -> Vec<String> {
                 && b.get(i + 1) == Some(&b'"')
                 && (free(i) || [&b"u8"[..], b"u", b"U", b"L"].iter().any(|p| i >= p.len() && &b[i - p.len()..i] == *p && free(i - p.len())))
             {
-                if let Some(open) = b[i + 2..].iter().take(17).position(|&c| c == b'(') {
+                // The delimiter is at most 16 characters, none of them a
+                // space, `(`, `)`, `\` or `"`; otherwise this is not a raw
+                // string (`R` a macro before an ordinary one).
+                let open = b[i + 2..].iter().take(17).position(|&c| c == b'(');
+                if let Some(open) = open.filter(|&o| !b[i + 2..i + 2 + o].iter().any(|c| c.is_ascii_whitespace() || matches!(c, b')' | b'\\' | b'"'))) {
                     let delim = &b[i + 2..i + 2 + open];
                     let mut end = vec![b')'];
                     end.extend_from_slice(delim);
@@ -691,10 +716,13 @@ mod tests {
         assert_eq!(f.find(&text, 3, 5), ["REQ-1", "REQ-2"]);
         let text = lines("// @satisfies REQ-1\nstatic int\nwide(int a, // @satisfies REQ-2\n     int b)\n/* @satisfies REQ-3 */\n{\n    return a + b;\n}\n");
         assert_eq!(f.find(&text, 6, 8), ["REQ-1", "REQ-2", "REQ-3"]);
-        // a comment between the brace and the end of the previous function,
-        // with no declaration, takes nothing from above that function
+        // a comment between the signature and the brace
         let text = lines("/* @satisfies REQ-1 */\nint a(void)\n{\n    return 1;\n}\nint b(void)\n/* @satisfies REQ-5 */\n{\n    return 2;\n}\n");
         assert_eq!(f.find(&text, 8, 10), ["REQ-5"]);
+        // a comment between a brace and the end of the previous function,
+        // with no declaration, takes nothing from above that function
+        let text = lines("/* @satisfies REQ-1 */\nint a(void)\n{\n    return 1;\n}\n/* @satisfies REQ-5 */\n{\n    return 2;\n}\n");
+        assert_eq!(f.find(&text, 7, 9), ["REQ-5"]);
         // body scope is unchanged: it reads the first line as before
         let body = Config { requirements: Requirements { scope: "body".into(), ..Config::default().requirements }, ..Config::default() }.finder().unwrap();
         let text = lines("/* @satisfies REQ-1 */\nint f(void) {   /* @satisfies REQ-A */\n    return 1;\n}\n");
@@ -865,6 +893,26 @@ mod tests {
         assert_eq!(f.find_lines(&text, 4, 7, |_| true).into_keys().collect::<Vec<_>>(), [6]);
         let text = lines("fn a() {\n    let s = \"two\n    lines /* not a comment\";\n}\nfn b() {\n    // @satisfies REQ-1\n    work();\n}\n");
         assert_eq!(f.find_lines(&text, 5, 8, |_| true).into_keys().collect::<Vec<_>>(), [7]);
+    }
+
+    /// Review of 7f9139b: an initialiser is told from a body by the word
+    /// before its brace group, and raw strings are told from macros.
+    #[test]
+    fn initialisers_bodies_and_raw_strings_told_apart() {
+        let f = Config::default().finder().unwrap();
+        let find = |src: &str, start: u32, end: u32| f.find(&lines(src), start, end);
+        for init in ["is_final{f}", "data{{0, 0}}", "data{ {0, 0} }"] {
+            assert_eq!(find(&format!("// @satisfies REQ-1\nState::State(bool f)\n    : {init}\n{{\n}}\n"), 4, 5), ["REQ-1"], "{init}");
+        }
+        for body in ["fn a() -> Point { Point{x: 0} }", "void a() volatile{}", "namespace detail{}"] {
+            assert!(find(&format!("/// @satisfies REQ-1\n{body}\nfn b()\n{{\n    work();\n}}\n"), 4, 6).is_empty(), "{body}");
+        }
+        let at = |src: &str, start: u32, end: u32| f.find_lines(&lines(src), start, end, |_| true).into_keys().collect::<Vec<_>>();
+        assert_eq!(at("fn a() {\n    let s = cr#\"quote \" /* not a comment\"#;\n}\nfn b() {\n    // @satisfies REQ-1\n    work();\n}\n", 4, 7), [6]);
+        // `R` a macro before an ordinary string: not a raw string
+        let src = "#define R \"prefix/\"\nvoid a(void) {\n    use(R\"file\", f(1));\n}\n/* @satisfies REQ-1 */\nvoid b(void) {\n    work();\n}\n";
+        assert_eq!(find(src, 6, 8), ["REQ-1"]);
+        assert_eq!(find(&src.replace("use(R\"file\", f(1));", "log(R\"bad (x)\");"), 6, 8), ["REQ-1"]);
     }
 
     /// A coverage export names a function starting past the end of the source
