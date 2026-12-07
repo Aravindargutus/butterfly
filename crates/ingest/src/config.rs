@@ -278,15 +278,29 @@ impl TagFinder {
 
     /// Tags on individual lines of the body, regardless of scope: the object
     /// code of those lines implements them. `has_code(l)` says whether line
-    /// `l` holds instrumented code. A tag on a comment line of its own, which
-    /// holds none, is the next code line's: on the comment line it claimed
-    /// 0 of 0 lines, a requirement no test could verify (#13). With no code
-    /// line after it in the function, it stays where it is.
+    /// `l` holds instrumented code.
+    ///
+    /// A tag on a comment line of its own is the next line's that holds
+    /// source code, when that line holds instrumented code: on the comment
+    /// line it claimed 0 of 0 lines, a requirement no test could verify
+    /// (#13). It moves over blank and comment lines only. When the next
+    /// source line holds no instrumented code (compiled out, or a declaration
+    /// with nothing to run), or is a preprocessor line or a closing brace, or
+    /// there is none in the function, the tag stays where it is: moving past
+    /// such a line would credit it to code it was not written for.
     pub fn find_lines(&self, text: &[String], line_start: u32, line_end: u32, has_code: impl Fn(u32) -> bool) -> std::collections::BTreeMap<u32, Vec<String>> {
         let mut m: std::collections::BTreeMap<u32, Vec<String>> = std::collections::BTreeMap::new();
         let last = text.len().min(u32::MAX as usize) as u32;
         let Some(start) = line_start.checked_add(1) else { return m };
         let end = line_end.min(last);
+        if start > end {
+            return m;
+        }
+        // Each line's code with its comments taken out, read forwards from
+        // the function's first line so a block comment is followed across
+        // lines.
+        let code = code_parts(text, line_start.max(1) as usize, end as usize);
+        let code_of = |n: u32| code.get((n - line_start.max(1)) as usize).map_or("", |c| c.as_str());
         for l in start..=end {
             if let Some(s) = text.get((l - 1) as usize) {
                 let mut tags = Vec::new();
@@ -294,7 +308,14 @@ impl TagFinder {
                 if tags.is_empty() {
                     continue;
                 }
-                let at = if is_comment(s.trim()) && !has_code(l) { (l + 1..=end).find(|&n| has_code(n)).unwrap_or(l) } else { l };
+                let at = if code_of(l).is_empty() {
+                    match (l + 1..=end).find(|&n| !code_of(n).is_empty()) {
+                        Some(n) if has_code(n) && !code_of(n).starts_with(['}', '#']) => n,
+                        _ => l,
+                    }
+                } else {
+                    l
+                };
                 let on = m.entry(at).or_default();
                 for t in tags {
                     if !on.contains(&t) {
@@ -330,30 +351,54 @@ impl TagFinder {
             // The declaration is the function's, so a tag on it is too: the
             // first line read by neither this scan nor `find_lines` (a K&R
             // signature ending in `{   /* @satisfies X */`), the declaration's
-            // lines, and a comment between them and the brace (#13).
-            // Read upwards, as the header is, then put in source order.
-            let mut declared = Vec::new();
+            // lines, and comments between them and the brace or among them
+            // (#13).
+            //
+            // Lines are judged by their code with comments taken out, so a
+            // trailing comment neither hides a `;` or `}` that ends the line
+            // above nor makes one, and a line of code that starts with `*`
+            // or `--` is code (review of 134b5ff).
             let mut first = Vec::new();
             if let Some(line) = text.get(l.wrapping_sub(1)) {
                 self.tags_in(line, &mut first);
             }
-            if text.get(l.wrapping_sub(1)).is_some_and(|s| s.trim_start().starts_with('{')) {
+            let mut declared: std::collections::BTreeMap<usize, Vec<String>> = std::collections::BTreeMap::new();
+            if l >= 2 && text.get(l - 1).is_some_and(|s| s.trim_start().starts_with('{')) {
+                // The window the skip and its comment blocks can reach, read
+                // forwards so block comments are followed.
+                let lo = l.saturating_sub(DECLARATION_LINES + 1 + self.lookback).max(1);
+                let code = code_parts(text, lo, l - 1);
+                let code_of = |n: usize| code[n - lo].as_str();
+                let blank = |n: usize| text.get(n - 1).is_none_or(|t| t.trim().is_empty());
                 let mut skipped = 0;
-                let mut in_declaration = false;
-                while l > 1 && skipped < DECLARATION_LINES {
-                    let Some(prev) = text.get(l - 2) else { break };
-                    let s = prev.trim();
-                    // A comment directly above the brace sits between it and
-                    // the signature; above the signature, it is the header's.
-                    let between = !in_declaration && is_comment(s);
-                    if !between && (s.is_empty() || is_comment(s) || s.ends_with(';') || s.ends_with('{') || s.ends_with('}')) {
+                while l > lo && skipped < DECLARATION_LINES {
+                    let n = l - 1;
+                    if blank(n) {
                         break;
                     }
-                    in_declaration |= !between;
-                    let mut on = Vec::new();
-                    self.tags_in(s, &mut on);
-                    declared.extend(on.into_iter().rev());
-                    l -= 1;
+                    if code_of(n).is_empty() {
+                        // A block of comment lines: the declaration's when
+                        // the line above it continues a declaration, else the
+                        // header above the declaration.
+                        let mut top = n;
+                        while top > lo && code_of(top - 1).is_empty() && !blank(top - 1) {
+                            top -= 1;
+                        }
+                        if top <= lo || !continues_declaration(code_of(top - 1)) || skipped + (n - top + 1) > DECLARATION_LINES {
+                            break;
+                        }
+                        for k in top..=n {
+                            self.tags_in(&text[k - 1], declared.entry(k).or_default());
+                        }
+                        skipped += n - top + 1;
+                        l = top;
+                        continue;
+                    }
+                    if !continues_declaration(code_of(n)) {
+                        break;
+                    }
+                    self.tags_in(&text[n - 1], declared.entry(n).or_default());
+                    l = n;
                     skipped += 1;
                 }
             }
@@ -375,8 +420,7 @@ impl TagFinder {
                 self.tags_in(s, &mut header);
             }
             header.reverse();
-            declared.reverse();
-            for t in header.into_iter().chain(declared).chain(first) {
+            for t in header.into_iter().chain(declared.into_values().flatten()).chain(first) {
                 if !tags.contains(&t) {
                     tags.push(t);
                 }
@@ -397,6 +441,77 @@ impl TagFinder {
 /// The most lines of a declaration skipped back over to reach the comment
 /// above a function whose opening brace is on a line of its own.
 const DECLARATION_LINES: usize = 32;
+
+/// Whether `code`, a line's code with its comments taken out, can be a line of
+/// a declaration above an opening brace: not empty, not a preprocessor line,
+/// and not ending a statement or block. A line ending in `}` that starts with
+/// `:` or `,` is a C++ member initialiser (`: value{x}`), still the
+/// declaration's.
+fn continues_declaration(code: &str) -> bool {
+    !code.is_empty() && !code.starts_with('#') && !code.ends_with(';') && !code.ends_with('{') && !(code.ends_with('}') && !code.starts_with([':', ',']))
+}
+
+/// The code of lines `from..=to` (1-based) with comments taken out and
+/// trimmed: `//` to the end of the line, and `/* */` followed across lines,
+/// with string and character literals kept whole so a `//` or `/*` in one
+/// is not a comment. A line of comment only, or blank, is empty. Read
+/// forwards from `from`, which is taken to start outside any comment.
+fn code_parts(text: &[String], from: usize, to: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    for n in from..=to {
+        let line = text.get(n.wrapping_sub(1)).map_or("", |s| s.as_str());
+        let b = line.as_bytes();
+        let mut code = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            if in_block {
+                if b[i..].starts_with(b"*/") {
+                    in_block = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if b[i..].starts_with(b"//") {
+                break;
+            }
+            if b[i..].starts_with(b"/*") {
+                in_block = true;
+                code.push(b' ');
+                i += 2;
+                continue;
+            }
+            let quote = b[i];
+            // A string literal, or a character literal of one or two bytes
+            // ('x', '\n'); a lone ' (a Rust lifetime) is code.
+            let close = match quote {
+                b'"' => {
+                    let mut j = i + 1;
+                    while j < b.len() && b[j] != b'"' {
+                        j += if b[j] == b'\\' { 2 } else { 1 };
+                    }
+                    Some(j.min(b.len() - 1))
+                }
+                b'\'' => [i + 2, i + 3].into_iter().find(|&j| b.get(j) == Some(&b'\'') && (j == i + 2 || b[i + 1] == b'\\')),
+                _ => None,
+            };
+            match close {
+                Some(j) => {
+                    code.extend_from_slice(&b[i..=j]);
+                    i = j + 1;
+                }
+                None => {
+                    code.push(b[i]);
+                    i += 1;
+                }
+            }
+        }
+        out.push(String::from_utf8_lossy(&code).trim().to_string());
+    }
+    out
+}
 
 /// A line the header scan reads through: a comment, a doc comment, or an
 /// attribute or preprocessor line.
@@ -481,18 +596,65 @@ mod tests {
         let code = |l: u32| l != 2;
         let m = f.find_lines(&text, 1, 6, code);
         assert_eq!(m.into_iter().collect::<Vec<_>>(), [(3, vec!["REQ-B".to_string()]), (4, vec!["REQ-C".to_string()])]);
-        // over a block comment and a line with no code, to the next that has
-        // some; merged with that line's own tag
-        let text = lines("void g(void) {\n    /*\n     * @satisfies REQ-1\n     */\n    int y;\n    y = h();   // @satisfies REQ-2\n}\n");
-        let m = f.find_lines(&text, 1, 7, |l| l == 1 || l >= 6);
-        assert_eq!(m.into_iter().collect::<Vec<_>>(), [(6, vec!["REQ-1".to_string(), "REQ-2".to_string()])]);
-        // a code line with no instrumented code keeps its own tag
-        let m = f.find_lines(&text.iter().map(|s| s.replace("int y;", "int y; // @satisfies REQ-3")).collect::<Vec<_>>(), 1, 7, |l| l == 1 || l >= 6);
-        assert_eq!(m.get(&5), Some(&vec!["REQ-3".to_string()]));
+        // over a block comment, to the next source line; merged with that
+        // line's own tag. A comment line's own count does not keep the tag
+        // there: llvm-cov can give one the count of the region around it.
+        let text = lines("void g(void) {\n    /*\n     * @satisfies REQ-1\n     */\n    y = h();   // @satisfies REQ-2\n}\n");
+        let m = f.find_lines(&text, 1, 6, |_| true);
+        assert_eq!(m.into_iter().collect::<Vec<_>>(), [(5, vec!["REQ-1".to_string(), "REQ-2".to_string()])]);
         // with no code line after it in the function, the tag stays put
         let text = lines("void k(void) {\n    work();\n    // @satisfies REQ-9\n}\n");
         let m = f.find_lines(&text, 1, 4, |l| l <= 2);
         assert_eq!(m.into_iter().collect::<Vec<_>>(), [(3, vec!["REQ-9".to_string()])]);
+    }
+
+    /// The move never credits a tag to code it was not written for (review of
+    /// ea52431): it stops at the next source line, and stays when that line
+    /// holds no instrumented code, is a preprocessor line or a closing brace.
+    #[test]
+    fn a_comment_lines_tag_does_not_move_past_the_next_source_line() {
+        let f = Config::default().finder().unwrap();
+        let at = |src: &str, end: u32, code: &dyn Fn(u32) -> bool| f.find_lines(&lines(src), 1, end, code).into_keys().collect::<Vec<_>>();
+        // the code under it is compiled out: the tag is not the live line's
+        let src = "void control_step(int x) {\n#ifdef ENABLE_LIMITER\n    /* @satisfies REQ-LIM */\n    apply_limit(x);\n#endif\n    send_output(x);\n}\n";
+        assert_eq!(at(src, 7, &|l| l == 1 || l >= 6), [3]);
+        // a declaration with nothing to run
+        assert_eq!(at("void g(void) {\n    // @satisfies REQ-1\n    int y;\n    y = h();\n}\n", 5, &|l| l != 2 && l != 3), [2]);
+        // a preprocessor line, and a closing brace
+        assert_eq!(at("void g(void) {\n    // @satisfies REQ-1\n#if X\n    y = h();\n#endif\n}\n", 6, &|_| true), [2]);
+        assert_eq!(at("void g(int x) {\n    if (x) {\n        // @satisfies REQ-1\n    }\n    return;\n}\n", 6, &|_| true), [3]);
+        // lines of code that start like a comment are code: they keep their
+        // own tag
+        for src in [
+            "void g(int *p) {\n    *p = 0;   // @satisfies REQ-3\n    done();\n}\n",
+            "void g(int n) {\n    --n;   // @satisfies REQ-3\n    done();\n}\n",
+            "void g(void) {\n    /* x */ x = 0;   // @satisfies REQ-3\n    done();\n}\n",
+        ] {
+            assert_eq!(at(src, 4, &|l| l != 2), [2], "{src}");
+        }
+        // a `//` inside a string is not a comment
+        assert_eq!(at("void g(void) {\n    puts(\"// @satisfies REQ-3\");\n    done();\n}\n", 4, &|l| l != 2), [2]);
+    }
+
+    /// The declaration skip judges lines by their code, comments taken out
+    /// (review of 134b5ff and ea52431).
+    #[test]
+    fn the_declaration_skip_reads_code_not_comments() {
+        let f = Config::default().finder().unwrap();
+        let find = |src: &str, start: u32, end: u32| f.find(&lines(src), start, end);
+        // a statement or block ending in a trailing comment still ends the skip
+        assert!(find("/* @satisfies REQ-1 */\nint proto(void);   /* forward declaration */\nint c(void)\n{\n    return 3;\n}\n", 4, 6).is_empty());
+        assert!(find("int a(void)\n{\n    return 1;   /* @satisfies REQ-A */\n} /* end a */\nint b(void)\n{\n    return 2;\n}\n", 6, 8).is_empty());
+        // and a declaration line with a trailing comment does not end it
+        assert_eq!(find("// @satisfies REQ-1\nint f(int a, /* lower */\n      int b) // two\n{\n    return a;\n}\n", 4, 6), ["REQ-1"]);
+        // a C++ member initialiser is the declaration's
+        assert_eq!(find("// @satisfies REQ-1\nWidget::Widget(int x)\n    : value{x}\n{\n}\n", 4, 5), ["REQ-1"]);
+        // a declaration line that starts with `*` is code
+        assert_eq!(find("/* @satisfies REQ-1 */\nstatic const char\n*find_item(\n    int id)\n{\n    return 0;\n}\n", 5, 7), ["REQ-1"]);
+        // a comment inside the parameter list, and a block comment with no
+        // leading `*` between the signature and the brace
+        assert_eq!(find("/* @satisfies REQ-1 */\nint wide(\n    /* lower bound */\n    int lo,\n    int hi)\n{\n    return lo + hi;\n}\n", 6, 8), ["REQ-1"]);
+        assert_eq!(find("/* @satisfies REQ-1 */\nint f(int x)\n/* a note\n   @satisfies REQ-2 */\n{\n    return x;\n}\n", 5, 7), ["REQ-1", "REQ-2"]);
     }
 
     /// A coverage export names a function starting past the end of the source

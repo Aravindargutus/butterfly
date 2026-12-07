@@ -247,7 +247,11 @@ nothing below is waiting on the tag.
   requirement read as NO CODE; it is now the function's, as is a tag on an
   Allman declaration or between the signature and its brace. A tag on a
   comment line of its own inside the body claimed that line, 0 of 0 lines,
-  which no test could verify; it is now the next code line's.
+  which no test could verify; it is now the next source line's, when that
+  line holds instrumented code and is not a preprocessor line or a closing
+  brace. Lines are judged with their comments taken out, so a trailing
+  comment no longer hides the `;` or `}` that ends the line above an Allman
+  declaration.
 
 ### Baselines and change impact
 
