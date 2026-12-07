@@ -455,10 +455,13 @@ fn continues_declaration(code: &str) -> bool {
 /// trimmed: `//` to the end of the line, and `/* */` followed across lines,
 /// with string and character literals kept whole so a `//` or `/*` in one
 /// is not a comment. A line of comment only, or blank, is empty. Read
-/// forwards from `from`, which is taken to start outside any comment.
+/// forwards from `from`. When `from` turns out to be inside a block comment
+/// opened above it -- a `*/` before any `/*` -- the lines up to that `*/`
+/// are comment, not code (review of 9df8416).
 fn code_parts(text: &[String], from: usize, to: usize) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     let mut in_block = false;
+    let mut opened = false;
     for n in from..=to {
         let line = text.get(n.wrapping_sub(1)).map_or("", |s| s.as_str());
         let b = line.as_bytes();
@@ -477,15 +480,26 @@ fn code_parts(text: &[String], from: usize, to: usize) -> Vec<String> {
             if b[i..].starts_with(b"//") {
                 break;
             }
+            if !opened && b[i..].starts_with(b"*/") {
+                // The window began inside a comment: all of it so far is
+                // comment.
+                out.iter_mut().for_each(String::clear);
+                code.clear();
+                opened = true;
+                i += 2;
+                continue;
+            }
             if b[i..].starts_with(b"/*") {
                 in_block = true;
+                opened = true;
                 code.push(b' ');
                 i += 2;
                 continue;
             }
             let quote = b[i];
-            // A string literal, or a character literal of one or two bytes
-            // ('x', '\n'); a lone ' (a Rust lifetime) is code.
+            // A string literal, or a character literal: one byte ('x'), an
+            // escape ('\n', '\'', '\x41'), or one UTF-8 character. A lone '
+            // (a Rust lifetime) is code.
             let close = match quote {
                 b'"' => {
                     let mut j = i + 1;
@@ -494,7 +508,12 @@ fn code_parts(text: &[String], from: usize, to: usize) -> Vec<String> {
                     }
                     Some(j.min(b.len() - 1))
                 }
-                b'\'' => [i + 2, i + 3].into_iter().find(|&j| b.get(j) == Some(&b'\'') && (j == i + 2 || b[i + 1] == b'\\')),
+                b'\'' => match b.get(i + 1) {
+                    Some(b'\\') => (i + 3..b.len().min(i + 13)).find(|&j| b[j] == b'\''),
+                    Some(c) if *c >= 0x80 => (i + 2..b.len().min(i + 6)).find(|&j| b[j] == b'\''),
+                    Some(_) => (b.get(i + 2) == Some(&b'\'')).then_some(i + 2),
+                    None => None,
+                },
                 _ => None,
             };
             match close {
@@ -655,6 +674,36 @@ mod tests {
         // leading `*` between the signature and the brace
         assert_eq!(find("/* @satisfies REQ-1 */\nint wide(\n    /* lower bound */\n    int lo,\n    int hi)\n{\n    return lo + hi;\n}\n", 6, 8), ["REQ-1"]);
         assert_eq!(find("/* @satisfies REQ-1 */\nint f(int x)\n/* a note\n   @satisfies REQ-2 */\n{\n    return x;\n}\n", 5, 7), ["REQ-1", "REQ-2"]);
+        // an escaped quote in a character literal does not open a string that
+        // swallows the comment after it (review of 9df8416)
+        assert!(find("/* @satisfies REQ-1 */\nstatic const char q[] = {'\\'','\"'}; /* quote chars */\nint g(void)\n{\n    return 0;\n}\n", 4, 6).is_empty());
+        let text = lines("void f(void) {\n    const char q[] = {'\\'','\"'}; /*\n     * @satisfies REQ-1\n     */\n    work();\n}\n");
+        assert_eq!(f.find_lines(&text, 1, 6, |_| true).into_keys().collect::<Vec<_>>(), [5]);
+    }
+
+    /// A block comment opened above the lines the skip reads is comment, not
+    /// a declaration: the skip does not walk into it and carry the header
+    /// scan past `lookback` (review of 9df8416).
+    #[test]
+    fn a_block_comment_opened_above_the_window_is_not_code() {
+        let mut src = String::from("/*\n");
+        for n in 2..=64 {
+            src += match n {
+                10 => " * @satisfies REQ-FAR\n",
+                35 => " * @satisfies REQ-OUTSIDE\n",
+                _ => " * note\n",
+            };
+        }
+        src += " */\nint f(int x)\n{\n    return x;\n}\n";
+        let f = Config::default().finder().unwrap();
+        assert!(f.find(&lines(&src), 67, 69).is_empty(), "both tags are more than lookback = 30 lines above");
+        let mut src = String::from("/*\n");
+        for _ in 2..=33 {
+            src += " * note\n";
+        }
+        src += " * @satisfies REQ-1\n */\nint f(int x)\n{\n    return x;\n}\n";
+        let none = Config { requirements: Requirements { lookback: 0, ..Config::default().requirements }, ..Config::default() }.finder().unwrap();
+        assert!(none.find(&lines(&src), 37, 39).is_empty(), "lookback = 0 reads no comment above");
     }
 
     /// A coverage export names a function starting past the end of the source
