@@ -99,6 +99,23 @@ pub enum Coverage {
     Unreadable(String),
 }
 
+/// Where the ingest being checked gets its coverage, as its options say. A
+/// missing export is a fault only where an export is the route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    /// A coverage export: the directory's own, or `--coverage`.
+    Export,
+    /// A Monarch run's per-test profiles (`--monarch-profiles`), which
+    /// ingest merges itself: what of the run ingest would use, or why it
+    /// would refuse the run ([`crate::monarch_cov::check_binding`]).
+    /// With it, the directory's own export when `--coverage` names
+    /// another: ingest refuses both.
+    MonarchProfiles(Result<crate::monarch_cov::RunCoverage, crate::monarch_cov::Refusal>, Option<std::path::PathBuf>),
+    /// `--object-mcdc`: an export is optional. Without one the evidence holds
+    /// the campaign's object-code MC/DC and no source coverage.
+    ObjectMcdc,
+}
+
 /// Which toolchain produced the coverage, as far as the directory shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Toolchain {
@@ -135,6 +152,108 @@ pub fn instrumented_with(file: &object::File) -> Option<Toolchain> {
     None
 }
 
+/// The raw profile data in `dir`: counters no export was made of.
+fn raw_profiles(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".profraw") || n.ends_with(".profdata") || n.ends_with(".gcda"))
+        .collect()
+}
+
+/// The command that turns `raws` into an export.
+fn export_fixes(raws: &[String]) -> Vec<(&'static str, String)> {
+    if raws.iter().any(|n| n.ends_with(".gcda")) {
+        vec![("gcc", "gcov -b --json-format --stdout *.gcda > coverage.json".into())]
+    } else {
+        vec![("clang", "llvm-profdata merge -sparse *.profraw -o x.profdata && llvm-cov export -format=text -instr-profile=x.profdata <binary> > coverage.json".into())]
+    }
+}
+
+/// What is wrong, and what to change, when a coverage export is given beside
+/// a Monarch run's profiles: `cov`, the export ingest would take, and
+/// `also`, the directory's own when `--coverage` names another. Both are
+/// named, as ingest refuses both: the fix "or drop --coverage" left the
+/// directory's, refused next (review of 30e4bed). `ingest` says the same.
+pub fn monarch_export_conflict(cov: &Path, also: Option<&Path>) -> (String, String) {
+    match also {
+        None => (
+            format!("{} is a coverage export, and --monarch-profiles makes the Monarch run's profiles the coverage", cov.display()),
+            "take the export out of the directory you ingest (or drop --coverage), or leave out --monarch-profiles".into(),
+        ),
+        Some(e) => (
+            format!(
+                "{} (--coverage) and {} (in the directory) are coverage exports, and --monarch-profiles makes the Monarch run's profiles the coverage",
+                cov.display(),
+                e.display()
+            ),
+            format!("drop --coverage and take {} out of the directory you ingest, or leave out --monarch-profiles", e.display()),
+        ),
+    }
+}
+
+/// The coverage of a Monarch run's profiles: no export may be here, and the
+/// run must be one ingest can make coverage of.
+fn monarch_route(out: &mut Vec<Finding>, cov: Option<&Path>, also: Option<&Path>, binding: &Result<crate::monarch_cov::RunCoverage, crate::monarch_cov::Refusal>) {
+    if let Some(p) = cov {
+        let (what, fix) = monarch_export_conflict(p, also);
+        out.push(Finding {
+            level: Level::Wrong,
+            kind: "coverage-conflict",
+            what,
+            why: "ingest refuses the two together: the evidence has one coverage, from one source",
+            fixes: vec![("any", fix)],
+        });
+    }
+    match binding {
+        Err(refused) => out.push(Finding {
+            level: Level::Wrong,
+            kind: "monarch-run-refused",
+            what: refused.reason.clone(),
+            why: "ingest makes the coverage from the run's profiles and the instrumented binary the run executed; without both there is none to make, and ingest refuses the run",
+            fixes: refused.fixes.iter().map(|f| ("monarch", f.clone())).collect(),
+        }),
+        Ok(run) if cov.is_none() => out.push(Finding {
+            level: Level::Note,
+            kind: "coverage-from-profiles",
+            what: format!(
+                "no coverage export, as --monarch-profiles needs: the coverage is the Monarch run's profiles ({} of {} tests'), merged at ingest with the binary it ran, {}",
+                run.used,
+                run.tests,
+                run.binary.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            why: "this is the binary the run executed, by digest, and those are the profiles ingest uses, each read and checked against the size and digest the run recorded. What the merged coverage records -- branches, MC/DC -- is decided by the profiles and is not checked here; whether the run's commit is this build's source revision, ingest decides, as that needs the files the build used",
+            fixes: Vec::new(),
+        }),
+        Ok(_) => {}
+    }
+}
+
+/// `--object-mcdc` with no export: the evidence has no source coverage.
+/// Weaker, not merely a note, when profile data is here that was never
+/// exported: the source coverage was measured, and is about to be left out.
+fn object_mcdc_only(dir: &Path, raws: &[String]) -> Finding {
+    if raws.is_empty() {
+        Finding {
+            level: Level::Note,
+            kind: "object-mcdc-only",
+            what: format!("no coverage export in {}: with --object-mcdc the evidence holds the campaign's object-code MC/DC and no source coverage", dir.display()),
+            why: "--object-mcdc needs no export; source coverage, if it is wanted beside the object-code MC/DC, needs one here or --coverage",
+            fixes: Vec::new(),
+        }
+    } else {
+        Finding {
+            level: Level::Weaker,
+            kind: "profile-not-exported",
+            what: format!("raw profile data is here but no export: {}; with --object-mcdc the evidence then holds no source coverage", raws.join(", ")),
+            why: "the run happened and the counters exist, but the step that turns them into the JSON butterfly reads was not run, so the source coverage they hold is left out",
+            fixes: export_fixes(raws),
+        }
+    }
+}
+
 fn fixes_for_instrumented() -> Vec<(&'static str, String)> {
     vec![
         ("build.sh", "build twice from one source list: the second build with no --coverage / -fprofile-* / -fcoverage-* flag, and ingest *that* binary".into()),
@@ -149,6 +268,25 @@ fn fixes_for_instrumented() -> Vec<(&'static str, String)> {
 /// `objects` are the candidate binaries discovery found, `skipped` the ones it
 /// rejected as instrumented, and `cov` the coverage export if there is one.
 pub fn check(dir: &Path, objects: &[PathBuf], skipped: &[(PathBuf, Toolchain)], cov: Option<&Path>, cov_state: Option<Coverage>, su: &[PathBuf]) -> Vec<Finding> {
+    check_route(dir, objects, skipped, cov, cov_state, su, &Route::Export)
+}
+
+/// The fix systems that are `ingest`'s own ways to coverage without an
+/// export: a Monarch run's per-test profiles, and object-code MC/DC alone.
+/// `run` ingests the export its build makes and takes neither option, so it
+/// does not offer these fixes.
+pub const INGEST_ROUTES: [&str; 2] = ["monarch", "omcdc"];
+
+/// [`check`], for an ingest whose coverage comes by `route`.
+pub fn check_route(
+    dir: &Path,
+    objects: &[PathBuf],
+    skipped: &[(PathBuf, Toolchain)],
+    cov: Option<&Path>,
+    cov_state: Option<Coverage>,
+    su: &[PathBuf],
+    route: &Route,
+) -> Vec<Finding> {
     let mut out = Vec::new();
 
     // ---- an object at all -------------------------------------------------
@@ -181,7 +319,27 @@ pub fn check(dir: &Path, objects: &[PathBuf], skipped: &[(PathBuf, Toolchain)], 
     }
 
     // ---- the coverage export ---------------------------------------------
+    //
+    // Where the coverage comes from is the ingest's to say. A Monarch run's
+    // profiles replace the export, and ingest refuses one beside them, so
+    // telling that build to produce one is advice that breaks the run it is
+    // about. Object-code MC/DC can stand without one.
+    let raws = if cov.is_none() { raw_profiles(dir) } else { Vec::new() };
+    let export_route = match route {
+        Route::Export => true,
+        Route::MonarchProfiles(binding, also) => {
+            monarch_route(&mut out, cov, also.as_deref(), binding);
+            false
+        }
+        Route::ObjectMcdc => {
+            if cov.is_none() {
+                out.push(object_mcdc_only(dir, &raws));
+            }
+            cov.is_some()
+        }
+    };
     match (cov, cov_state.as_ref()) {
+        _ if !export_route => {}
         (None, _) => out.push(Finding {
             level: Level::Wrong,
             kind: "no-coverage",
@@ -191,6 +349,11 @@ pub fn check(dir: &Path, objects: &[PathBuf], skipped: &[(PathBuf, Toolchain)], 
                 ("clang", "llvm-profdata merge -sparse *.profraw -o x.profdata && llvm-cov export -format=text ... > coverage.json".into()),
                 ("gcc", "gcov -b --json-format --stdout *.gcda > coverage.json".into()),
                 ("bazel", "declare the export as a rule output; a sandboxed build leaves it where you will not find it".into()),
+                (
+                    "monarch",
+                    "the coverage of a Monarch run's per-test profiles needs no export here: ingest with --monarch-results and --monarch-profiles, and give doctor the same".into(),
+                ),
+                ("omcdc", "object-code MC/DC alone needs none either: ingest with --object-mcdc, and give doctor the same".into()),
             ],
         }),
         // An export that is there and cannot be read. `ingest` will refuse
@@ -270,28 +433,14 @@ pub fn check(dir: &Path, objects: &[PathBuf], skipped: &[(PathBuf, Toolchain)], 
     //
     // Stopping one step early looks like having no coverage at all, and the
     // fix is completely different from actually not having instrumented.
-    if cov.is_none() {
-        let raws: Vec<String> = std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.ends_with(".profraw") || n.ends_with(".profdata") || n.ends_with(".gcda"))
-            .collect();
-        if !raws.is_empty() {
-            let gcc = raws.iter().any(|n| n.ends_with(".gcda"));
-            out.push(Finding {
-                level: Level::Wrong,
-                kind: "profile-not-exported",
-                what: format!("raw profile data is here but no export: {}", raws.join(", ")),
-                why: "the run happened and the counters exist; the step that turns them into the JSON butterfly reads was not run, so this looks exactly like a build that was never instrumented",
-                fixes: if gcc {
-                    vec![("gcc", "gcov -b --json-format --stdout *.gcda > coverage.json".into())]
-                } else {
-                    vec![("clang", "llvm-profdata merge -sparse *.profraw -o x.profdata && llvm-cov export -format=text -instr-profile=x.profdata <binary> > coverage.json".into())]
-                },
-            });
-        }
+    if *route == Route::Export && !raws.is_empty() {
+        out.push(Finding {
+            level: Level::Wrong,
+            kind: "profile-not-exported",
+            what: format!("raw profile data is here but no export: {}", raws.join(", ")),
+            why: "the run happened and the counters exist; the step that turns them into the JSON butterfly reads was not run, so this looks exactly like a build that was never instrumented",
+            fixes: export_fixes(&raws),
+        });
     }
 
     // ---- stack usage ------------------------------------------------------

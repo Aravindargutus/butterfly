@@ -135,7 +135,7 @@ cargo uninstall butterfly
 | `changes <evidence>` | change impact (§12.1.1): the commits and tickets that touched each function, read from git history and written back into the evidence, with a cache next to it so re-runs only walk what changed |
 | `impact <evidence>` | the re-verification obligations those changes create, from the evidence alone (no git); `--fail-on blocker\|major\|any` exits 3 for CI; `--json` for machines; `--write` stores them in the evidence |
 | `tags <evidence>` | **optional.** write a source definition index (`<evidence-stem>.tags.json`, e.g. `evidence.tags.json`) beside the evidence for "go to definition" in the viewer. Needs [Universal Ctags](https://ctags.io); its absence changes nothing else. **Not certification evidence** — a navigation aid, kept out of the evidence deliberately. |
-| `doctor <dir>` | check a build directory *before* ingesting it: is everything butterfly needs here, and if not, what should the build produce instead — with the fix named beside it, per build system where the build system is the cause and per toolchain where it is not. Exit 3 when something would make the evidence **wrong** rather than merely thinner. |
+| `doctor <dir>` | check a build directory *before* ingesting it: is everything butterfly needs here, and if not, what should the build produce instead — with the fix named beside it, per build system where the build system is the cause and per toolchain where it is not. Exit 3 when something would make the evidence **wrong** rather than merely thinner. Give it the coverage options `ingest` will get (`--coverage`, `--monarch-results` with `--monarch-profiles`, `--object-mcdc`): where the coverage comes from decides what the directory must hold. |
 | `claims <evidence>` | compare the requirements document's own traceability claims with what the build measured. Exit 3 when they disagree, `--json` for machines. |
 | `requirements <input…>` | **optional.** read low-level requirement text from YAML, CSV or Markdown into `requirements.json` beside the evidence, so a `@satisfies` tag can show what it refers to. A directory is walked for `llr.yaml`, `llr.csv` and `llr.md` (and `.yml`/`.markdown`). Kept out of the evidence deliberately: prose is owned by the requirements tool and baselined on its own schedule. |
 | `trace check` | **opt-in.** DO-178C trace data from your own YAML records: system, high-level and low-level requirements, test cases and procedures. Checks every record and link and gives each trace obligation one outcome under a profile and your software level. Exit 3 for CI, `--json` for machines. Active only with a `[trace]` section in `butterfly.toml`; see [Trace data](#trace-data-butterfly-trace-check). |
@@ -383,7 +383,7 @@ by any hosted run.
 | Direct recursion<br><code>c.recursion</code> | Handled, with caveats | CI builds the example, but the test proves the call-graph model on hand-built evidence; no test asserts what butterfly reports for the recursion in this example. Tracked in #175. | `c-callgraph` | `ui/callgraph.test.cjs::recursion terminates and is drawn as a cycle rather than a second node` |
 | Mutual recursion<br><code>c.mutual-recursion</code> | Handled, with caveats | CI builds the example, but the test proves the call-graph model on hand-built evidence; no test asserts what butterfly reports for the recursion in this example. Tracked in #175. | `c-callgraph` | `ui/callgraph.test.cjs::mutual recursion terminates` |
 | A static library archive (.a) passed as the object<br><code>c.static-archive</code> | Not supported | Refused by design, with a message saying to link the library into a test image or pass its members: an archive has no single control-flow graph. | — |  |
-| An unlinked object file (.o)<br><code>c.unlinked-object</code> | Handled, with caveats | Shown on the library's five objects from `build-lib.sh`, against the same library linked with its harness. Every object is named UNLINKED in the evidence; only the first object's symbols, stack and data coupling are analysed, global-data references stay relocations so coupling is not reported, stack chains stop at the unit boundary, and with no entry point no dead code is claimed. Linking the library with its harness is the supported route. | `c-lib` | `crates/ingest/tests/unlinked_objects.rs::unlinked_objects_under_report_coupling_stack_and_the_entry_point` |
+| An unlinked object file (.o)<br><code>c.unlinked-object</code> | Handled, with caveats | Shown on the library's five objects from `build-lib.sh`, against the same library linked with its harness. Every object is named UNLINKED in the evidence; only the first object's symbols, stack and data coupling are analysed, global-data references stay relocations so coupling is not reported, stack chains stop at the unit boundary, and with no entry point no dead code is claimed. Linking the library with its harness is the supported route. An ELF object the analyses would read wrong is refused instead, saying why, and what to pass where there is a way around it: code in more than one section (`-ffunction-sections`, or a C++ inline function or template emitted out of line, which takes a section of its own), 64-bit PowerPC ELFv1 function descriptors, or a line-table relocation that is not applied (RISC-V and LoongArch linker relaxation, which `-mno-relax` avoids, or any relocation of a target not known here, such as Lanai). That is shown on committed objects, in `crates/ingest/tests/unlinked_elf_refused.rs`. | `c-lib` | `crates/ingest/tests/unlinked_objects.rs::unlinked_objects_under_report_coupling_stack_and_the_entry_point` |
 | Dynamic stack frames: alloca and variable-length arrays<br><code>c.dynamic-frame</code> | Handled, with caveats | A VLA and an alloca are reported not bounded, reason "dynamic frame (alloca / VLA)", and so is every caller above them; the worst case shown is the static part of the frame. The `.su` says so where there is one; without it (and `.stack_sizes` leaves such functions out) the run-time `sp` write is recognised in the function body -- until #168 that path reported the VLA bounded by its static frame. The body scan knows clang's AArch64, x86-64, Arm and RISC-V shapes and errs towards dynamic within them (a register-sized adjustment it cannot tell from a VLA reads as dynamic), but a shape within them it does not know reads as a static frame; on any other architecture the prologue is not read either, so without a `.su` the frame is unknown and the stack is not bounded. Its x86-64 shape was checked on clang's disassembly here, and runs on an ingested x86-64 image only in hosted CI. On AArch64 Darwin such a function calls the stack probe `___chkstk_darwin` through its GOT slot (`adrp`/`ldr`/`blr x16`); the slot is resolved to the symbol the image binds it to, so the probe is a direct, runtime-check helper call and not a function-pointer call -- until #271 it read as an indirect call. The same resolution covers ELF `R_*_GLOB_DAT` slots (AArch64 `adrp`/`ldr`/`blr`, x86-64 `call *foo@GOTPCREL(%rip)`), checked here on lld-linked images and in unit tests, not on an ingested ELF image in this example, and, in a position-independent ELF image, `.got` slots an `R_*_RELATIVE` relocation fills with the start of a function of the image (#325). | `c-constructs` | `crates/ingest/tests/c_constructs.rs::a_vla_and_an_alloca_are_unbounded_without_the_su` |
 | goto<br><code>c.goto</code> | Handled, with caveats | A goto is an ordinary jump in the object-code graph: a cleanup path, a backward retry and a goto into a loop body (irreducible flow) all come out with no block called unreachable, the never-taken gotos and their labels' code uncovered, and the back edge covered. The shared return block of `goto_cleanup` borrows the closing brace, which llvm-cov counts inside the zero-count `undo_a:` label; it is projected covered by inference, because the covered `return rc;` block (the only code of its line, no call) jumps to it unconditionally, and shown as `shared-line` with that reasoning. Until #270 it read uncovered. The rule proves entry only along such an edge: a shared return reached only from blocks whose own evidence is shared, or through a call, keeps the projection of its borrowed line. | `c-constructs` | `crates/ingest/tests/c_constructs.rs::goto_paths_are_edges_and_the_untaken_ones_are_uncovered` |
 | Unions<br><code>c.union</code> | Handled, with caveats | A union is one object: a global's data coupling and a local's variable accesses are attributed to the whole union, never to a member, so writing it as `float` and reading it as `uint32_t` shows as a write and a read of the same variable -- true of the storage, silent on the type pun. Local accesses are read on AArch64 only; elsewhere the variable is listed with the reason. | `c-constructs` | `crates/ingest/tests/c_constructs.rs::unions_and_bitfields_are_whole_objects` |
@@ -698,7 +698,8 @@ in provenance:
   source revision.
 
 Refused, naming why: a run that recorded no profiles, one with no usable
-profile (with each test's reason; no evidence is written), one not bound to
+profile (each reason with the tests that hold it, five named and the rest
+counted; no evidence is written), one not bound to
 the build, profile records that disagree with each other, and the
 combination with `--tests` or a build coverage export.
 
@@ -1324,6 +1325,26 @@ reported rather than silently dropped — a directory holding *only* instrumente
 binaries otherwise looks exactly like one holding none, and those two need very
 different advice.
 
+### Coverage from somewhere else
+
+The coverage does not always come from an export in the build directory. Give
+`doctor` the coverage options `ingest` will get, and it checks the directory
+for that route. The rest of an `ingest` command line (`--source-root`,
+`--config`, `--object`, a campaign's results) it does not check, and an
+`ingest` that names no build directory has none for it to check.
+
+| option | what the directory must hold |
+|---|---|
+| `--coverage <export>` | nothing more: that export is checked instead of the directory's |
+| `--monarch-results <file> --monarch-profiles <dir>` | **no** export, since `ingest` refuses one beside a Monarch run's profiles, naming both when `--coverage` names another than the directory's; and the instrumented binary the run executed, matched by digest. A run `ingest` would refuse here is WRONG, with the reason it gives and the fix for that reason: a results file it cannot read (past a size limit, the fix is that limit, whichever it is), a run of another binary (with none in the directory, the fix also names the object limit, past which discovery leaves a binary out), a run that recorded no profiles, a profiles directory it does not open (missing, unreadable, not a directory, or a symlink, also when the path ends in `/` or `/.` or `..` follows a symlink in it), or one that holds none of the run's profiles it can use, each read and checked against the size and digest the run recorded. Then the tests are named by reason, five of each and the rest counted, with a fix for each reason and for what the reason leaves unsaid: a profile or a test's directory that could not be read is said so, with why, and is to be made readable, and a profile the results record outside its test's directory makes the results file the fault. Where the directory given is the run's own, as its results name it, the fix is not to give it again but to restore what was moved or removed since the run. Whether the run's commit is the build's source revision, `ingest` decides: that needs the files the build used. |
+| `--object-mcdc <campaign>` | an export is optional. Without one the evidence holds the campaign's object-code MC/DC and no source coverage, which is a note (WEAKER when profile data lies here unexported); one that is here is checked as ever. `ingest` also needs the project's `butterfly.toml` and the campaign's results, which `doctor` does not check. |
+
+Without them `doctor` expects an export in the directory. A Monarch build then
+reads "WRONG no coverage export", and the fixes beside it name these options:
+making an export there would make `ingest` refuse the run. `butterfly run`
+ingests the export its build makes and takes none of these options, so its
+doctor phase does not offer them.
+
 ## The gates in the viewer
 
 `butterfly serve` can now answer the first question anyone asks — **does this
@@ -1453,18 +1474,96 @@ report clean, change nothing here.
 
 The files the build used are the coverage file list plus the files the DWARF
 line tables name, so a generated header compiled in counts even when it is
-untracked or ignored. The state is one of three, never two:
+untracked or ignored.
+
+A line-table name relative to a directory the tables do not record (no
+absolute `DW_AT_comp_dir`: `-fdebug-prefix-map=<dir>=.`, or a hand-written
+assembly unit) does not say which file it is: another file of that name can
+sit where the source root puts it. It is placed only where a file has the MD5
+the line tables record for it (DWARF 5 records one per file, and clang writes
+it): at that path from the source root, or a file ingest read whose path ends
+with it. That file is then judged as any is, and the record notes the MD5
+placed it: an MD5 tells files apart by accident, not by design, and it says
+which content the build read, not which file. So where another file of the
+working copy that ends with the name has the same MD5, and one of the two is
+as the revision holds it and the other is not (an untracked or changed copy
+of a tracked file), or the placed file is outside the working copy, or the
+other could not be read, the name is not placed either, and the doubt names
+both. Where both differ from the revision, the record is `modified`
+whichever the build read: both are judged, and a note names them. Files git
+or svn ignore, and files inside a submodule or an external, are not looked
+at. In an SVN working copy an unversioned link to a file is looked at, as git
+lists one, and a versioned file is as the revision holds it only when `svn
+status` reports no change and, where its properties allow the comparison,
+its bytes have its base checksum: `svn status` alone misses an edit that
+keeps the file's size and time. Where the file system finds a name in any
+case, as macOS's does by default, names are matched without regard to case.
+Past 100,000 untracked (git) or unversioned (SVN) entries, or with an
+unversioned directory that could not be read, what the other files say is
+not known, and no name an MD5 placed is judged. With no MD5 (DWARF 4, GCC, an
+assembly unit's `.file`), not the same one from every unit that names the
+file, or where no file has the one recorded, which file the build read is not
+known. That is a doubt, as a file that could not be read is: `unknown` with
+the reason, never a file judged on a guess. The file an absolute name gives
+is judged only by bytes with the MD5 the line tables record for it, where
+they record one: a file edited since the build, or edited for it and put
+back, is not what the build read, and is a doubt, as an absolute name the
+units record different MD5s for is. A file outside the working copy is not
+judged at all. An absolute name that is a directory names no file, and is a
+doubt too. Names that share a reason make one doubt, naming the first five
+and counting the rest, and so do the files that could not be read, each
+named with why. For a definite state, build the analysis image without the
+prefix map, or with clang's DWARF 5. An unlinked ELF object's (`.o`) line
+tables are read with its relocations applied, as a linker applies them; an
+object whose line tables hold a relocation that is not applied is not
+analysed (see `c.unlinked-object` in the support matrix).
+
+A name is resolved as the kernel resolves it: with `link -> a/b`, the
+absolute line-table name `<repo>/link/../util.c` is `a/util.c`, the file the
+compiler opened, though its text folds to the top-level `util.c`. The
+symlinks on the path the build named a file by (a coverage export's name, a
+line-table name, or the path from the source root where an MD5 placed a
+relative name) are judged too, where the revision holds them: a tracked link
+retargeted since the commit, or a link standing where the revision holds a
+file, a directory or a submodule, is `modified` (`content`), even when the
+file it now leads to is unchanged. A link the revision does not hold is
+followed, and the files read through it are judged where it leads. A
+directory a `..` leaves is judged too: where the revision holds a link or a
+file there, it is `modified` (`content`). A `..` after a name that no
+directory is at now (removed since the build, a file, or never there) is not
+taken by its text: what was there when the build ran, and so which file it
+read, is not known. A build directory removed since the build, through which
+the tables name `<repo>/build/../src/a.c`, makes such a name. Where nothing
+is at that name and the revision holds a link or a file there, it is
+`modified` (`missing`), since a `..` cannot follow a file; where a file is at
+it and the revision holds a link or a directory there, it is `modified`
+(`content`); otherwise the record is `unknown`, naming the line-table name.
+This holds outside the working copy too: with `/work/alias -> <repo>/a/b`
+removed since the build, `/work/alias/../util.c` reads by its text as
+`/work/util.c`, but the build read `<repo>/a/util.c`, so the name is never
+listed as outside the working copy. An image whose line tables were not
+read names none of the files its code was compiled from: one with none (built
+without `-g`, stripped, or a linked Mach-O image without its dSYM beside it),
+or with compressed debug sections (`-gz`, or a linker's
+`--compress-debug-sections`), which butterfly does not read. `ingest` says so
+in a caveat naming the image, and the record is `unknown`, naming such images
+with why, unless a file is `modified`. The coverage export's own names are as
+`llvm-cov` gives them, with `..` already folded by its text: a `..` after a
+symlink is resolved only where the line tables name the file.
+
+The state is one of three, never two:
 
 | state | means |
 |---|---|
 | `clean` | every file the build used that is in the working copy matched HEAD byte for byte |
-| `modified` | at least one did not: it differs (`content`, or only in `lineEndings`), HEAD does not hold it (`notInRevision`: untracked, or added but not committed), it is gone from disk (`missing`), or a submodule is not at the commit HEAD records (`submoduleCommit`) |
-| `unknown` | it could not be established, with the reason: git missing, a repository git refuses (dubious ownership, `safe.directory`), no commits yet, a timeout, a corrupt repository, a file that could not be read, an SVN working copy that is locked or too new for the client (see [SVN](#svn)), or no git or SVN working copy at all |
+| `modified` | at least one did not: it differs (`content`, or only in `lineEndings`), HEAD does not hold it (`notInRevision`: untracked, or added but not committed), it is gone from disk (`missing`), or a submodule is not at the commit HEAD records (`submoduleCommit`); a symlink on a path the build named, a directory a `..` there left, or a file a `..` came after, that is not as the revision holds it is `content`, and a link or file the revision holds there that is gone, with a `..` after it, is `missing` |
+| `unknown` | it could not be established, with the reason: git missing, a repository git refuses (dubious ownership, `safe.directory`), no commits yet, a timeout, a corrupt repository, a file that could not be read, a relative line-table name no MD5 places, a file an absolute line-table name gives whose bytes are not what the build read, a line-table name with a `..` after a name no directory is at now, an image whose line tables were not read (none, or compressed), an SVN working copy that is locked or too new for the client (see [SVN](#svn)), or no git or SVN working copy at all |
 
 The record also holds the commit id (40 hex digits, or 64 in a SHA-256
 repository), the changed files the build uses (at most 200, with the exact
-count), a separate count of changed paths the build does **not** use (an
-edited README), the files outside the working copy (a vendored SDK, system
+count), a separate count of changed paths the evidence does not name
+(`outsideBuild`: an edited README, or a header included only for its types or
+macros, which the build did use), the files outside the working copy (a vendored SDK, system
 headers), listed as not under version control rather than as modified, each
 submodule holding build files with its checked-out and recorded commits, the
 `origin` remote with any credentials removed, and the git that ran. A change
@@ -1499,8 +1598,8 @@ the proof where it can be:
 `svn status` also gives the rest: `modified`, `conflicted` and `obstructed`
 are `content`; `added`, `replaced`, unversioned and ignored files the build
 used are `notInRevision`; `missing` and deleted files are `missing`. A change
-to properties alone is not a change. Changes the build does not use are
-counted in `outsideBuild` from the same status.
+to properties alone is not a change. Changed paths the evidence does not
+name are counted in `outsideBuild` from the same status.
 
 The working copy's shape is recorded under `svn` and named in the caveat,
 clean or not: a mixed revision (the range), switched paths (`S`), and
@@ -2100,7 +2199,29 @@ justifications. The defences that follow from that:
   run's executable, dSYM, `build-info.txt`, `.su` files and `obj/` tree are
   then removed through that descriptor, all the way down. A swap of the
   directory for a link after the check cannot redirect the removal into the
-  link's target.
+  link's target. A symlink at `build`'s `out_dir`, or at the directory `run`
+  clears and writes (`--out-dir`), is refused, also when the path ends in
+  `/` or `/.`, or when `..` follows a symlink in it: `..` there names the
+  parent of where the link points, not of the directory the link is in. A
+  link above that directory is followed when it was there before the build
+  began, as your choice; one the build puts there, or at the directory
+  itself, is refused, naming it. `build` runs a `clang`, `gcc` or `rustc`
+  variant's compiler and linker, `dsymutil` and `llvm-profdata` in the
+  directory it opened, naming their outputs relative to it. The coverage
+  build's output (its `-o`, or a custom command's `{out}`), the coverage
+  run's profile (`LLVM_PROFILE_FILE`) and its `{exe}`, and a custom
+  variant's `{out}` are absolute paths, so a command that replaces the output
+  directory, or a variant's, with a link writes its own output through that
+  link: that is detected, not prevented. After each command `build` checks
+  that the output directory, and each variant's, is still the one it opened,
+  and a command that leaves one replaced stops the build when it returns,
+  before its next command and before anything more is removed, read or
+  written there. An `out_dir` that names a file is refused,
+  naming it. `run` checks the build directory again after the build script,
+  and before it writes the evidence or the report and before it serves them:
+  a directory left replaced while `ingest` reads it is refused before
+  anything is written. The outputs are written through the directory
+  checked.
 * **Host-header allow-list.** Requests are answered only for `localhost`,
   `127.0.0.1`, `::1` and the address you bound, as the `--listen` host was
   written. Without this, any web page the user visits could reach the port by

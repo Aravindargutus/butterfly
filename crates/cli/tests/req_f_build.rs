@@ -181,6 +181,70 @@ fn req_f_a_failing_or_empty_build_command_fails_the_build_and_writes_no_evidence
     }
 }
 
+/// REQ-F-BUILD-OUT-DIR-LINK: BF-SYMLINK-001 lists the directory `butterfly
+/// build` keeps its outputs in among those a symlink at is refused. A link
+/// at `out_dir` -- spelt with a trailing `/` or `/.` too -- is refused
+/// before anything runs, and nothing in its target is removed, written or
+/// created. The build followed it (review of 23e46aa).
+#[cfg(unix)]
+#[test]
+fn req_f_a_symlinked_out_dir_is_refused_and_its_target_is_untouched() {
+    for (tag, out_dir) in [("plain", "out"), ("slash", "out/"), ("dot", "out/."), ("double", "out//")] {
+        let d = scratch(&format!("out-link-{tag}"));
+        let victim = d.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("coverage.json"), "PRECIOUS_COVERAGE").unwrap();
+        std::fs::write(victim.join("evidence-V.json"), "PRECIOUS_EVIDENCE").unwrap();
+        std::os::unix::fs::symlink(&victim, d.join("out")).unwrap();
+        let ran = d.join("ran");
+        let cfg = custom_cfg(&d, &format!(r#"["sh", "-c", "touch '{}'"]"#, ran.display()));
+        let text = std::fs::read_to_string(&cfg).unwrap().replace("out_dir = \"out\"", &format!("out_dir = \"{out_dir}\""));
+        std::fs::write(&cfg, text).unwrap();
+        let o = build(&cfg, &[], &[]);
+        let e = stderr(&o);
+        assert!(!o.status.success(), "{tag}: {e}");
+        assert!(e.contains("is a symlink; refusing to remove or write the build's outputs through it"), "{tag}: {e}");
+        assert!(!ran.exists(), "{tag}: nothing runs");
+        assert_eq!(std::fs::read_to_string(victim.join("coverage.json")).unwrap(), "PRECIOUS_COVERAGE", "{tag}");
+        assert_eq!(std::fs::read_to_string(victim.join("evidence-V.json")).unwrap(), "PRECIOUS_EVIDENCE", "{tag}");
+        assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 2, "{tag}: nothing is created in the target");
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// BF-SYMLINK-001: `..` after a symlink in `out_dir` names the parent of the
+/// link's target: `variants/..`, with `variants` a link, had the build's
+/// outputs written into the target's parent (review of 30e4bed). Refused
+/// before anything runs. And an `out_dir` that is a file is refused naming
+/// it: the build failed with "File exists (os error 17)" and no path.
+#[cfg(unix)]
+#[test]
+fn req_f_dotdot_after_a_link_and_a_file_as_out_dir_are_refused_before_anything_runs() {
+    let d = scratch("out-odd");
+    let victim = d.join("victim");
+    std::fs::create_dir_all(victim.join("inner")).unwrap();
+    std::fs::write(victim.join("coverage.json"), "PRECIOUS_COVERAGE").unwrap();
+    std::os::unix::fs::symlink(victim.join("inner"), d.join("variants")).unwrap();
+    std::fs::write(d.join("plain"), "a file").unwrap();
+    let ran = d.join("ran");
+    let cfg = custom_cfg(&d, &format!(r#"["sh", "-c", "touch '{}'"]"#, ran.display()));
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    for (out_dir, why) in [
+        ("variants/..", format!("`..` after the symlink {} names the parent of where the link points", d.join("variants").display())),
+        ("plain", format!("{} is not a directory; out_dir names the directory the build keeps its outputs in", d.join("plain").display())),
+    ] {
+        std::fs::write(&cfg, text.replace("out_dir = \"out\"", &format!("out_dir = \"{out_dir}\""))).unwrap();
+        let o = build(&cfg, &[], &[]);
+        let e = stderr(&o);
+        assert!(!o.status.success(), "{out_dir}: {e}");
+        assert!(e.contains(&why), "{out_dir}: {e}");
+        assert!(!ran.exists(), "{out_dir}: nothing runs");
+    }
+    assert_eq!(std::fs::read_to_string(victim.join("coverage.json")).unwrap(), "PRECIOUS_COVERAGE");
+    assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 2, "nothing is created in the target");
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// REQ-F-BUILD-OWN-ENV: "your own build (`build.sh` under `run`, the compile
 /// and test commands of `build`) ... runs with your environment"
 /// (README.md:1612-1615), unlike butterfly's helper programs.
@@ -255,6 +319,126 @@ fn c_project(dir: &Path, single: bool, fast_flags: &str, small_flags: &str) -> P
 
 fn load(p: &Path) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))).unwrap()
+}
+
+/// BF-SYMLINK-001: a link a command of the build puts at `out_dir` or
+/// `out/<variant>` after they were checked -- here the coverage run's, and a
+/// variant's build command's -- stops the build before anything more is
+/// removed, written or read there, and nothing in the link's target is
+/// touched. The build went on by the name: llvm-profdata wrote the target's
+/// profile, its build-info.txt was rewritten, and the evidence was built
+/// from the target's files (review of 30e4bed). A link back to the
+/// directory itself, moved, stops it too: a check that followed the link
+/// would take it for the directory.
+#[cfg(unix)]
+#[test]
+fn req_f_a_link_a_build_command_puts_at_an_output_directory_stops_the_build() {
+    if !clang_ready() {
+        return;
+    }
+    for (tag, at, back) in [("coverage-run", "out", false), ("variant-build", "out/O0", false), ("coverage-run-back", "out", true), ("variant-build-back", "out/O0", true)] {
+        let d = scratch(&format!("midlink-{tag}"));
+        std::fs::write(d.join("a.c"), "int f(int x) { return x ? 1 : 2; }\nint main(void) { return f(0) - 2; }\n").unwrap();
+        let victim = d.join("victim");
+        let precious = ["coverage/default.profraw", "coverage/default.profdata", "coverage.json", "evidence-O0.json", "O0/a.out", "O0/keep.su", "O0/build-info.txt"];
+        for rel in precious {
+            let p = victim.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "PRECIOUS").unwrap();
+        }
+        let target = if back {
+            d.join(format!("{at}.real"))
+        } else if at == "out" {
+            victim.clone()
+        } else {
+            victim.join("O0")
+        };
+        let swap = format!("mv '{0}/{at}' '{0}/{at}.real' && ln -s '{1}' '{0}/{at}'", d.display(), target.display());
+        let a_c = d.join("a.c");
+        let (run, variant) = if at == "out" {
+            (format!(r#"["sh", "-c", "'{{exe}}' && {swap}"]"#), format!(r#"["clang", "-O0", "-g", "{}", "-o", "{{out}}"]"#, a_c.display()))
+        } else {
+            (r#"["{exe}"]"#.to_string(), format!(r#"["sh", "-c", "clang -O0 -g '{}' -o '{{out}}' && {swap}"]"#, a_c.display()))
+        };
+        let cfg = d.join("butterfly-build.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[project]\nname = \"t\"\nsource_root = \".\"\nout_dir = \"out\"\n\n[compiler]\nkind = \"custom\"\n\n[coverage]\ncommand = [\"clang\", \"-O0\", \"-g\", \"-fprofile-instr-generate\", \"-fcoverage-mapping\", \"a.c\", \"-o\", \"{{out}}\"]\nrun = {run}\n\n[[variant]]\nname = \"O0\"\ncommand = {variant}\n"
+            ),
+        )
+        .unwrap();
+        let o = build(&cfg, &[], &[]);
+        let e = stderr(&o);
+        assert!(!o.status.success(), "{tag}: {e}");
+        assert!(e.contains(&format!("{} is no longer the directory the build checked", d.join(at).display())), "{tag}: {e}");
+        for rel in precious {
+            assert_eq!(std::fs::read_to_string(victim.join(rel)).unwrap(), "PRECIOUS", "{tag}: {rel}");
+        }
+        assert_eq!(evidence_files(&victim).len(), 1, "{tag}: nothing is added to the target");
+        assert!(evidence_files(&d.join(format!("{at}.real"))).is_empty(), "{tag}: no evidence of the target's files beside the build's");
+        assert!(!back || evidence_files(&d.join("out")).is_empty(), "{tag}: no evidence written through the link");
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// BF-SYMLINK-001, what is detected and not prevented (review of 5b3d964):
+/// the coverage run's profile (LLVM_PROFILE_FILE) and a custom variant's
+/// `{out}` are absolute paths, so a command that replaces the output
+/// directory, or a variant's, with a link writes its own output through
+/// it -- here the run's profile, from a copy of the program run after the
+/// swap, and the variant's executable land in the link's target. The build
+/// stops when that command returns, before its next step: llvm-profdata
+/// does not run, build-info.txt is not written, and nothing else in the
+/// target is touched.
+#[cfg(unix)]
+#[test]
+fn req_f_a_command_writing_through_a_link_it_put_at_an_output_directory_is_stopped_when_it_returns() {
+    if !clang_ready() {
+        return;
+    }
+    for (tag, at, written, next) in [("coverage-run", "out", "coverage/default.profraw", "coverage/default.profdata"), ("variant-build", "out/O0", "O0/a.out", "build-info.txt")] {
+        let d = scratch(&format!("through-{tag}"));
+        std::fs::write(d.join("a.c"), "int f(int x) { return x ? 1 : 2; }\nint main(void) { return f(0) - 2; }\n").unwrap();
+        let victim = d.join("victim");
+        let precious = ["coverage/default.profraw", "coverage/default.profdata", "coverage.json", "evidence-O0.json", "O0/a.out", "O0/keep.su", "O0/build-info.txt"];
+        for rel in precious {
+            let p = victim.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "PRECIOUS").unwrap();
+        }
+        let target = if at == "out" { victim.clone() } else { victim.join("O0") };
+        let swap = format!("mv '{0}/{at}' '{0}/{at}.real' && ln -s '{1}' '{0}/{at}'", d.display(), target.display());
+        let a_c = d.join("a.c");
+        let (run, variant) = if at == "out" {
+            (format!(r#"["sh", "-c", "cp '{{exe}}' ./run-me && {swap} && ./run-me"]"#), format!(r#"["clang", "-O0", "-g", "{}", "-o", "{{out}}"]"#, a_c.display()))
+        } else {
+            (r#"["{exe}"]"#.to_string(), format!(r#"["sh", "-c", "{swap} && clang -O0 -g '{}' -o '{{out}}'"]"#, a_c.display()))
+        };
+        let cfg = d.join("butterfly-build.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[project]\nname = \"t\"\nsource_root = \".\"\nout_dir = \"out\"\n\n[compiler]\nkind = \"custom\"\n\n[coverage]\ncommand = [\"clang\", \"-O0\", \"-g\", \"-fprofile-instr-generate\", \"-fcoverage-mapping\", \"a.c\", \"-o\", \"{{out}}\"]\nrun = {run}\n\n[[variant]]\nname = \"O0\"\ncommand = {variant}\n"
+            ),
+        )
+        .unwrap();
+        let o = build(&cfg, &[], &[]);
+        let e = stderr(&o);
+        assert!(!o.status.success(), "{tag}: {e}");
+        assert!(e.contains(&format!("{} is no longer the directory the build checked", d.join(at).display())), "{tag}: {e}");
+        // the limit: the command's own output followed the name
+        assert_ne!(std::fs::read(victim.join(written)).unwrap(), b"PRECIOUS", "{tag}: the command wrote {written} through the link");
+        // and the build went no further
+        for rel in precious.iter().filter(|r| **r != written) {
+            assert_eq!(std::fs::read_to_string(victim.join(rel)).unwrap(), "PRECIOUS", "{tag}: {rel}");
+        }
+        let real = d.join(format!("{at}.real"));
+        assert!(!real.join(next).exists(), "{tag}: the step after the command did not run");
+        assert_eq!(evidence_files(&victim).len(), 1, "{tag}: no evidence is added to the target");
+        assert!(evidence_files(&real).is_empty(), "{tag}: and none beside the build's own outputs");
+        let _ = std::fs::remove_dir_all(d);
+    }
 }
 
 /// REQ-F-BUILD-VARIANTS: "one instrumented build + run for coverage, then

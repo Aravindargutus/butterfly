@@ -183,16 +183,78 @@ pub struct HeldDir {
 
 /// Open the directory `name` in `dir` -- or at `path` when `dir` is `None` --
 /// refusing a symlink there.
+///
+/// A trailing `/` or `/.` names the directory a link points to, and the
+/// kernel follows the link before `O_NOFOLLOW` applies, so `link/` would open
+/// what `link` is refused for: the name is opened as its components spell
+/// it, which drops both. A link is refused as "it is a symlink", which the
+/// kernels say as ELOOP (Linux) or ENOTDIR (macOS).
 fn open_dir_nofollow(dir: Option<&File>, name: &Path) -> std::io::Result<File> {
     use std::os::fd::{AsRawFd, FromRawFd};
+    let name: PathBuf = name.components().collect();
     let c = cstr(name.as_os_str())?;
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let at = dir.map_or(libc::AT_FDCWD, |d| d.as_raw_fd());
     let fd = unsafe { libc::openat(at, c.as_ptr(), flags) };
     if fd < 0 {
-        return Err(std::io::Error::last_os_error());
+        let e = std::io::Error::last_os_error();
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let link = matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR))
+            && unsafe { libc::fstatat(at, c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK;
+        return Err(if link { std::io::Error::other(IsSymlink) } else { e });
     }
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// A symlink where a directory of its own was asked for, as the kernels'
+/// ELOOP and ENOTDIR for one are reported.
+#[derive(Debug)]
+struct IsSymlink;
+
+impl std::fmt::Display for IsSymlink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("it is a symlink")
+    }
+}
+
+impl std::error::Error for IsSymlink {}
+
+/// `..` after a symlink. The kernel takes `link/..` for the parent of where
+/// the link points, not for the directory the link is in, so the name leads
+/// somewhere it does not say: `build/..`, with `build` a link, wrote into
+/// the parent of the link's target (review of 30e4bed).
+#[derive(Debug)]
+pub struct DotDotAfterLink(pub PathBuf);
+
+impl std::fmt::Display for DotDotAfterLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "`..` after the symlink {} names the parent of where the link points, not the directory the link is in; name the directory without `..` after a symlink",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for DotDotAfterLink {}
+
+/// The first symlink in `path` that a `..` follows, if any.
+pub fn link_before_dotdot(path: &Path) -> Option<PathBuf> {
+    let mut at = PathBuf::new();
+    for c in path.components() {
+        if c == std::path::Component::ParentDir && !at.as_os_str().is_empty() && std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Some(at);
+        }
+        at.push(c);
+    }
+    None
+}
+
+/// Whether two open files are the same file.
+fn same_file(a: &File, b: &File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!((a.metadata(), b.metadata()), (Ok(x), Ok(y)) if (x.dev(), x.ino()) == (y.dev(), y.ino()))
 }
 
 /// The names in the directory open as `dir`, without `.` and `..`.
@@ -248,9 +310,62 @@ fn remove_tree_at(dir: &File, name: &std::ffi::OsStr) -> std::io::Result<()> {
 impl HeldDir {
     /// Open the directory at `path`, refusing a symlink as its final
     /// component. The directories above it are resolved once, now: they are
-    /// the ones the operator chose.
+    /// the ones the operator chose. `..` after a symlink is refused: it names
+    /// the parent of the link's target, not of the link.
     pub fn open(path: &Path) -> std::io::Result<HeldDir> {
+        if let Some(link) = link_before_dotdot(path) {
+            return Err(std::io::Error::other(DotDotAfterLink(link)));
+        }
         Ok(HeldDir { file: open_dir_nofollow(None, path)?, path: path.to_path_buf() })
+    }
+
+    /// The final component of the name it was opened by.
+    pub fn name(&self) -> &std::ffi::OsStr {
+        self.path.file_name().unwrap_or_default()
+    }
+
+    /// The same directory, named as the kernel names it now: every link on
+    /// the way resolved.
+    pub fn at_real_path(self) -> Result<HeldDir> {
+        let path = path_of(&self.file)?;
+        Ok(HeldDir { file: self.file, path })
+    }
+
+    /// Make the directory `name` here.
+    pub fn mkdir(&self, name: &std::ffi::OsStr) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let c = cstr(name)?;
+        cvt(unsafe { libc::mkdirat(self.file.as_raw_fd(), c.as_ptr(), 0o777) })?;
+        Ok(())
+    }
+
+    /// Whether `name` here is the directory `dir` itself: a directory of its
+    /// own, not a link to it nor another directory made in its place.
+    pub fn holds(&self, name: &std::ffi::OsStr, dir: &HeldDir) -> bool {
+        open_dir_nofollow(Some(&self.file), Path::new(name)).is_ok_and(|f| same_file(&f, &dir.file))
+    }
+
+    /// Whether `name` here is a regular file, asked without following a
+    /// symlink.
+    pub fn has_file(&self, name: &std::ffi::OsStr) -> bool {
+        cstr(name).ok().and_then(|c| stat_at(&self.file, &c)).is_some_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFREG)
+    }
+
+    /// Start `cmd` in this directory. The child changes to it through a
+    /// descriptor of its own, never by the name, so neither the command nor
+    /// an output it writes by a relative name can be moved by a link put
+    /// where the directory was (review of 30e4bed).
+    pub fn start_in(&self, cmd: &mut std::process::Command) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        // kept open by the command for as long as it may start
+        let dir = self.file.try_clone()?;
+        // SAFETY: fchdir is async-signal-safe, and runs in the child between
+        // fork and exec on a descriptor open in it.
+        unsafe {
+            cmd.pre_exec(move || if libc::fchdir(dir.as_raw_fd()) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) });
+        }
+        Ok(())
     }
 
     /// The directory `name` in this one, opened through this one's
@@ -373,6 +488,139 @@ impl HeldDir {
         let c = cstr(name)?;
         cvt(unsafe { libc::mkdirat(self.file.as_raw_fd(), c.as_ptr(), 0o777) })?;
         Ok(HeldDir { file: open_dir_nofollow(Some(&self.file), Path::new(name))?, path: self.path.join(name) })
+    }
+}
+
+// ---- a directory a command may make, replace or link ---------------------
+//
+// `run` reads and writes its build directory after the build script ran,
+// and `build` its output directories after each command it runs. Checking
+// only the directory's own name after the command let a link the command
+// put above it be followed (`out` a link, for `--out-dir out/build`), and
+// what was read by the name afterwards came from wherever it led then
+// (review of 30e4bed).
+//
+// The directories above that are there before the command are the ones the
+// operator chose, links among them included -- macOS's /tmp is one -- and
+// are held open then, as the name leads to them. After the command, the
+// rest of the name is opened from the deepest of them still at its name,
+// one component at a time and refusing a symlink: a link the command made,
+// at the directory or above it, is never followed, and a directory it
+// removed and made again is found.
+
+/// A symlink on the way to a directory an [`Anchor`] names, where none was
+/// when it was anchored: the name up to and including the link.
+#[derive(Debug)]
+pub struct SymlinkAt(pub PathBuf);
+
+impl std::fmt::Display for SymlinkAt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is a symlink", self.0.display())
+    }
+}
+
+impl std::error::Error for SymlinkAt {}
+
+/// The symlink an error from [`Anchor::open`] names, if that is why it
+/// failed.
+pub fn symlink_at(e: &std::io::Error) -> Option<&Path> {
+    e.get_ref().and_then(|i| i.downcast_ref::<SymlinkAt>()).map(|s| s.0.as_path())
+}
+
+/// The first `k` components of `path`: the working directory for none.
+fn leading(path: &Path, k: usize) -> PathBuf {
+    if k == 0 {
+        PathBuf::from(".")
+    } else {
+        path.components().take(k).collect()
+    }
+}
+
+/// A directory's name, taken before a command that may make, replace or link
+/// it, to open it after the command as the operator named it; see the
+/// section above.
+#[derive(Debug)]
+pub struct Anchor {
+    /// The name, its components collected: no trailing `/` or `/.`.
+    path: PathBuf,
+    /// Each directory above it that was there when anchored, by how many of
+    /// the name's components lead to it, held as the name led to it then.
+    held: Vec<(usize, File)>,
+}
+
+impl Anchor {
+    /// Anchor `path` now. `..` after a symlink is refused, as by
+    /// [`HeldDir::open`].
+    pub fn new(path: &Path) -> std::io::Result<Anchor> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path: PathBuf = path.components().collect();
+        if path.as_os_str().is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "an empty directory name"));
+        }
+        if let Some(link) = link_before_dotdot(&path) {
+            return Err(std::io::Error::other(DotDotAfterLink(link)));
+        }
+        let mut held = Vec::new();
+        for k in usize::from(path.has_root())..path.components().count() {
+            match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC).open(leading(&path, k)) {
+                Ok(f) => held.push((k, f)),
+                Err(_) => break,
+            }
+        }
+        Ok(Anchor { path, held })
+    }
+
+    /// The name anchored.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The directory the name leads to now, opened from the deepest
+    /// directory held that is still at its name. A symlink on the rest of
+    /// the way is a [`SymlinkAt`]; nothing there is `NotFound`, and a file
+    /// `NotADirectory`.
+    pub fn open(&self) -> std::io::Result<HeldDir> {
+        use std::os::unix::fs::MetadataExt;
+        for (k, f) in self.held.iter().rev() {
+            let (Ok(now), Ok(then)) = (std::fs::metadata(leading(&self.path, *k)), f.metadata()) else { continue };
+            if (now.dev(), now.ino()) == (then.dev(), then.ino()) {
+                return self.walk(*k, f);
+            }
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("no directory above {} is still the one it was", self.path.display())))
+    }
+
+    fn walk(&self, k: usize, from: &File) -> std::io::Result<HeldDir> {
+        use std::path::Component;
+        let mut dir = from.try_clone()?;
+        let mut at: PathBuf = self.path.components().take(k).collect();
+        for c in self.path.components().skip(k) {
+            at.push(c);
+            let name = match c {
+                Component::Normal(n) => Path::new(n),
+                Component::ParentDir => Path::new(".."),
+                // `.` leads only, and a root is always held
+                _ => continue,
+            };
+            dir = open_dir_nofollow(Some(&dir), name).map_err(|e| {
+                if e.get_ref().is_some_and(|i| i.is::<IsSymlink>()) {
+                    std::io::Error::other(SymlinkAt(at.clone()))
+                } else {
+                    std::io::Error::new(e.kind(), format!("{}: {e}", at.display()))
+                }
+            })?;
+        }
+        Ok(HeldDir { file: dir, path: self.path.clone() })
+    }
+
+    /// Whether the name still leads to `dir`, as [`open`](Self::open) finds
+    /// it now; why not, if it does not.
+    pub fn leads_to(&self, dir: &HeldDir) -> std::result::Result<(), String> {
+        match self.open() {
+            Ok(now) if same_file(&now.file, &dir.file) => Ok(()),
+            Ok(_) => Err("another directory is there now".into()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 }
 
@@ -673,9 +921,16 @@ mod tests {
         fs::write(v.join("obj/deep/er/old.o"), "old").unwrap();
         std::os::unix::fs::symlink(&outside, v.join("obj/deep/link")).unwrap();
 
-        // a symlink as the final component is refused outright
+        // a symlink as the final component is refused outright, also when a
+        // trailing slash names the directory it points to; a directory's own
+        // name with one opens
         std::os::unix::fs::symlink(&outside, d.join("alias")).unwrap();
-        assert!(HeldDir::open(&d.join("alias")).is_err(), "a link is not held as a directory");
+        for name in ["alias", "alias/", "alias//", "alias/."] {
+            let e = HeldDir::open(&d.join(name)).expect_err("a link is not held as a directory");
+            assert_eq!(e.to_string(), "it is a symlink", "{name}");
+        }
+        assert!(HeldDir::open(Path::new(&format!("{}/", outside.display()))).is_ok());
+        assert!(HeldDir::open(Path::new("/")).is_ok());
 
         let held = HeldDir::open(&v).unwrap();
         fs::rename(&v, d.join("moved")).unwrap();
@@ -691,6 +946,100 @@ mod tests {
         held.unlink(OsStr::new("stale.su")).unwrap();
         assert_eq!(held.entry(OsStr::new("stale.su")).unwrap(), Entry::Absent);
         assert!(held.unlink(OsStr::new("obj")).is_err(), "unlink never removes a directory");
+        let _ = fs::remove_dir_all(d);
+    }
+
+    /// A link a command makes after the anchor, at the directory or above
+    /// it, is refused by name; links that were there before are followed;
+    /// a directory removed and made again is found (review of 30e4bed).
+    #[test]
+    fn an_anchored_name_follows_only_the_links_that_were_there_before() {
+        use std::os::unix::fs::symlink;
+        let d = scratch("anchor");
+        let (real, victim) = (d.join("real"), d.join("victim"));
+        fs::create_dir_all(real.join("out/build")).unwrap();
+        fs::create_dir_all(victim.join("build")).unwrap();
+        symlink(&real, d.join("chosen")).unwrap();
+        let name = d.join("chosen/out/build");
+        let a = Anchor::new(&name).unwrap();
+        let held = a.open().unwrap();
+        assert!(a.leads_to(&held).is_ok());
+        // removed and made again, the parent with it: the new one
+        fs::remove_dir_all(real.join("out")).unwrap();
+        fs::create_dir_all(real.join("out/build")).unwrap();
+        let again = a.open().unwrap();
+        assert!(!same_file(&again.file, &held.file), "the directory made again, not the one removed");
+        assert_eq!(a.leads_to(&held).unwrap_err(), "another directory is there now");
+        // a link put above it: refused by name, not followed
+        fs::remove_dir_all(real.join("out")).unwrap();
+        symlink(&victim, real.join("out")).unwrap();
+        let e = a.open().unwrap_err();
+        assert_eq!(symlink_at(&e), Some(d.join("chosen/out").as_path()), "{e}");
+        assert!(a.leads_to(&again).unwrap_err().ends_with("chosen/out is a symlink"));
+        // and at it
+        fs::remove_file(real.join("out")).unwrap();
+        fs::create_dir_all(real.join("out")).unwrap();
+        symlink(victim.join("build"), real.join("out/build")).unwrap();
+        assert_eq!(symlink_at(&a.open().unwrap_err()), Some(name.as_path()));
+        // absent, and a file there
+        fs::remove_file(real.join("out/build")).unwrap();
+        assert_eq!(a.open().unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        fs::write(real.join("out/build"), "").unwrap();
+        assert_eq!(a.open().unwrap_err().kind(), std::io::ErrorKind::NotADirectory);
+        // nothing of it there when anchored: every part opened after
+        let b = Anchor::new(&d.join("fresh/a/b")).unwrap();
+        fs::create_dir_all(d.join("fresh/a/b")).unwrap();
+        assert!(b.open().is_ok());
+        fs::remove_dir_all(d.join("fresh")).unwrap();
+        fs::create_dir_all(d.join("fresh")).unwrap();
+        symlink(&victim, d.join("fresh/a")).unwrap();
+        assert_eq!(symlink_at(&b.open().unwrap_err()), Some(d.join("fresh/a").as_path()));
+        // relative to the working directory too
+        let rel = Anchor::new(Path::new("no-such-dir-anchored/x")).unwrap();
+        assert_eq!(rel.open().unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// `..` after a symlink names the parent of the link's target: refused
+    /// wherever a directory is named, and `..` after a directory is not
+    /// (review of 30e4bed).
+    #[test]
+    fn dotdot_after_a_symlink_is_refused() {
+        use std::os::unix::fs::symlink;
+        let d = scratch("dotdot");
+        fs::create_dir_all(d.join("victim/inner")).unwrap();
+        fs::create_dir_all(d.join("proj/sub")).unwrap();
+        symlink(d.join("victim/inner"), d.join("proj/link")).unwrap();
+        for (name, link) in [("proj/link/..", "proj/link"), ("proj/link/../x", "proj/link"), ("proj/sub/../link/../x", "proj/sub/../link")] {
+            let name = d.join(name);
+            assert_eq!(link_before_dotdot(&name), Some(d.join(link)), "{}", name.display());
+            for e in [Anchor::new(&name).unwrap_err(), HeldDir::open(&name).unwrap_err()] {
+                assert!(e.to_string().starts_with("`..` after the symlink "), "{e}");
+            }
+        }
+        for name in [d.join("proj/sub/.."), d.join("proj/sub/../sub")] {
+            assert_eq!(link_before_dotdot(&name), None);
+            assert!(HeldDir::open(&name).is_ok() && Anchor::new(&name).unwrap().open().is_ok(), "{}", name.display());
+        }
+    }
+
+    /// A command started in a held directory runs in it, and writes a
+    /// relative name in it, whatever its name leads to by then -- even when
+    /// it is told to start by that name.
+    #[test]
+    fn a_command_started_in_a_held_directory_runs_there_whatever_its_name_leads_to() {
+        let d = scratch("start-in");
+        fs::create_dir_all(d.join("out")).unwrap();
+        fs::create_dir_all(d.join("victim")).unwrap();
+        let held = HeldDir::open(&d.join("out")).unwrap();
+        fs::rename(d.join("out"), d.join("out.real")).unwrap();
+        std::os::unix::fs::symlink(d.join("victim"), d.join("out")).unwrap();
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "echo written > f"]).current_dir(d.join("out"));
+        held.start_in(&mut c).unwrap();
+        assert!(c.status().unwrap().success());
+        assert_eq!(fs::read_to_string(d.join("out.real/f")).unwrap(), "written\n");
+        assert!(!d.join("victim/f").exists());
+        assert!(!held.has_file(std::ffi::OsStr::new("g")) && held.has_file(std::ffi::OsStr::new("f")));
         let _ = fs::remove_dir_all(d);
     }
 

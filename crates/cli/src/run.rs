@@ -146,22 +146,38 @@ pub fn build(project_dir: &Path, script: &Path, rep: &mut Report) -> Result<()> 
 /// run that stops at any phase leaves none of an earlier run's (#287). A
 /// symlinked build directory is refused rather than followed, and removals go
 /// through a `HeldDir` opened with `O_NOFOLLOW`.
-pub fn clear_outputs(build_dir: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(build_dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("inspecting {}", build_dir.display())),
-        Ok(m) if m.file_type().is_symlink() => {
-            bail!("{} is a symlink; refusing to clear outputs through a symlinked --out-dir", build_dir.display());
+pub fn clear_outputs(anchor: &butterfly_ingest::fsauth::Anchor) -> Result<()> {
+    let held = match anchor.open() {
+        Ok(held) => held,
+        Err(e) => {
+            if let Some(at) = butterfly_ingest::fsauth::symlink_at(&e) {
+                bail!("{} is a symlink; refusing to clear outputs through a symlinked --out-dir", at.display());
+            }
+            if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
+                return Ok(());
+            }
+            return Err(e).with_context(|| format!("opening {} as a directory of its own (a symlink there is refused)", anchor.path().display()));
         }
-        Ok(m) if !m.is_dir() => return Ok(()),
-        Ok(_) => {}
-    }
-    let held =
-        butterfly_ingest::fsauth::HeldDir::open(build_dir).with_context(|| format!("opening {} as a directory of its own (a symlink there is refused)", build_dir.display()))?;
+    };
     for name in ["evidence.json", "report.html"] {
         crate::remove_output_in(&held, std::ffi::OsStr::new(name))?;
     }
     Ok(())
+}
+
+/// Refuse to go on when the build directory's name no longer leads to the
+/// directory checked after the build. What was read by the name -- by
+/// doctor, discovery and ingest -- may have come from wherever it led
+/// then: a link put there during discovery had the evidence built from
+/// another build's files, written beside this one's, and served by a name
+/// that opened the other's (review of 30e4bed).
+pub fn still(anchor: &butterfly_ingest::fsauth::Anchor, held: &butterfly_ingest::fsauth::HeldDir) -> Result<()> {
+    anchor.leads_to(held).map_err(|why| {
+        anyhow::anyhow!(
+            "{} is no longer the directory checked after the build ({why}); refusing to write or serve evidence that may have been read from somewhere else",
+            anchor.path().display()
+        )
+    })
 }
 
 /// Everything `doctor` would say, folded into the run.
@@ -187,7 +203,12 @@ pub fn doctor(dir: &Path, verbose: bool, rep: &mut Report) -> Result<Vec<preflig
             }),
         }
     });
-    let findings = preflight::check(dir, &opts.objects, &opts.instrumented_skipped, cov.as_deref(), cov_state, &opts.stack_usage);
+    let mut findings = preflight::check(dir, &opts.objects, &opts.instrumented_skipped, cov.as_deref(), cov_state, &opts.stack_usage);
+    // `run` ingests the export its build makes: the ways to coverage without
+    // one are `ingest`'s options, which `run` does not take
+    for f in &mut findings {
+        f.fixes.retain(|(system, _)| !preflight::INGEST_ROUTES.contains(system));
+    }
 
     eprintln!("directory : {}", dir.display());
     if let Some(c) = &cov {

@@ -16,7 +16,7 @@
 //! `svn status` missing an edit that the hash comparison finds.
 
 use butterfly_ingest::helper::Bounds;
-use butterfly_ingest::revision::{inspect, BuildFile, Request};
+use butterfly_ingest::revision::{inspect, BuildFile, Recorded, Request};
 use butterfly_model::revision::{Change, SourceRevision, SourceState, Vcs, LIST_CAP};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -134,8 +134,9 @@ fn standard() -> Option<Fx> {
 /// them itself.
 fn inspect_req(start: &Path, read: &[PathBuf], dwarf: &[PathBuf], tweak: impl FnOnce(&mut Request)) -> SourceRevision {
     let bytes: Vec<Vec<u8>> = read.iter().map(|p| fs::read(p).unwrap()).collect();
-    let mut files: Vec<BuildFile> = read.iter().zip(&bytes).map(|(p, b)| BuildFile { path: p.clone(), bytes: Some(b.as_slice()) }).collect();
-    files.extend(dwarf.iter().map(|p| BuildFile { path: p.clone(), bytes: None }));
+    let mut files: Vec<BuildFile> =
+        read.iter().zip(&bytes).map(|(p, b)| BuildFile { path: p.clone(), bytes: Some(b.as_slice()), recorded: Recorded::Nothing, spelled: None }).collect();
+    files.extend(dwarf.iter().map(|p| BuildFile { path: p.clone(), bytes: None, recorded: Recorded::Nothing, spelled: None }));
     let mut req = Request::new(start.to_path_buf(), files);
     tweak(&mut req);
     let r = inspect(&req);
@@ -146,6 +147,30 @@ fn inspect_req(start: &Path, read: &[PathBuf], dwarf: &[PathBuf], tweak: impl Fn
 
 fn run(start: &Path, read: &[PathBuf], dwarf: &[PathBuf]) -> SourceRevision {
     inspect_req(start, read, dwarf, |_| {})
+}
+
+/// [`run`], with what the line tables record of each name they give.
+fn run_recorded(start: &Path, read: &[PathBuf], dwarf: &[(PathBuf, Recorded)]) -> SourceRevision {
+    run_recorded_with(start, read, dwarf, |_| {})
+}
+
+/// [`run_recorded`], with the request changed by `tweak` first.
+fn run_recorded_with(start: &Path, read: &[PathBuf], dwarf: &[(PathBuf, Recorded)], tweak: impl FnOnce(&mut Request)) -> SourceRevision {
+    let bytes: Vec<Vec<u8>> = read.iter().map(|p| fs::read(p).unwrap()).collect();
+    let mut files: Vec<BuildFile> =
+        read.iter().zip(&bytes).map(|(p, b)| BuildFile { path: p.clone(), bytes: Some(b.as_slice()), recorded: Recorded::Nothing, spelled: None }).collect();
+    files.extend(dwarf.iter().map(|(p, r)| BuildFile { path: p.clone(), bytes: None, recorded: *r, spelled: None }));
+    let mut req = Request::new(start.to_path_buf(), files);
+    tweak(&mut req);
+    let r = inspect(&req);
+    r.check().unwrap_or_else(|e| panic!("{e}: {r:#?}"));
+    r
+}
+
+/// The MD5 a DWARF 5 line table records of a file holding `text`.
+fn md5_of(text: &str) -> Recorded {
+    use md5::Digest;
+    Recorded::Md5(md5::Md5::digest(text.as_bytes()).into())
 }
 
 fn changes(r: &SourceRevision) -> Vec<(String, Change)> {
@@ -254,6 +279,294 @@ fn an_unversioned_file_counts_only_if_the_build_used_it() {
     let r = run(d, &[d.join("src/a.c")], &[]);
     assert_eq!(r.state, SourceState::Clean, "an unversioned file the build did not use leaves it clean");
     assert_eq!(r.outside_build, Some(1), "notes.txt; the ignored generated header is a build product, not a change");
+}
+
+/// A name relative to a directory the line tables do not record is placed
+/// only where a file has the MD5 they record for it, as for git. Landing on
+/// nothing, on a file without that MD5 -- the review's case, a modified
+/// `drivers/util.c` named `util.c` beside an unrelated top-level one, which
+/// read clean -- or with no MD5 to go by, it is a doubt, never a file judged
+/// on a guess.
+#[test]
+fn a_relative_name_is_placed_only_by_the_md5_the_line_tables_record() {
+    let Some(fx) = repo_with(
+        "relative",
+        &[
+            ("src/a.c", "int a(void) {\n  return 1;\n}\n"),
+            ("src/inc.h", "#define X 1\n"),
+            ("drivers/util.c", "int util(void) { return 1; }\n"),
+            ("util.c", "int top(void) { return 2; }\n"),
+        ],
+    ) else {
+        return;
+    };
+    let d = &fx.wc;
+    let a = [d.join("src/a.c")];
+    let r = run_recorded(d, &a, &[(PathBuf::from("src/inc.h"), md5_of("#define X 1\n"))]);
+    assert_eq!(r.state, SourceState::Clean, "{r:#?}");
+    assert_eq!(r.verified_count, 2);
+    assert!(r.notes.iter().any(|n| n.starts_with("1 file(s) the line tables name only relative")), "{:?}", r.notes);
+
+    let r = run_recorded(d, &a, &[(PathBuf::from("src/inc.h"), Recorded::Nothing)]);
+    assert!(unknown_reason(&r).contains("record no checksum of it (a DWARF 5 MD5)"), "{r:#?}");
+    assert_eq!(r.verified_count, 1, "{r:#?}");
+
+    let r = run(d, &a, &[PathBuf::from("start.rs")]);
+    assert!(changes(&r).is_empty(), "{r:#?}");
+    let why = unknown_reason(&r);
+    assert!(why.contains("start.rs: the line tables name it only relative") && why.contains("not known"), "{why}");
+    assert_eq!(r.verified_count, 1, "{r:#?}");
+
+    let modified = "int util(void) { return 42; }\n";
+    write(d, "drivers/util.c", modified);
+    let r = run_recorded(d, &a, &[(PathBuf::from("util.c"), md5_of(modified))]);
+    assert!(unknown_reason(&r).starts_with("util.c: the line tables name it only relative") && unknown_reason(&r).contains("the build read another file"), "{r:#?}");
+    assert_eq!(r.verified_count, 1, "{r:#?}");
+
+    write(d, "gen.h", "#define G 1\n");
+    let r = run_recorded(d, &a, &[(PathBuf::from("gen.h"), md5_of("#define G 1\n"))]);
+    assert_eq!(changes(&r), vec![("gen.h".to_string(), Change::NotInRevision)]);
+
+    // nothing at the name from the source root: the end of a file ingest
+    // read places it, with that file's MD5, and with another MD5 it is not
+    // that file; with an MD5 and nothing it can name, it lands on nothing
+    let src_a = "int a(void) {\n  return 1;\n}\n";
+    for name in ["a.c", "../src/a.c"] {
+        let r = run_recorded(d, &a, &[(PathBuf::from(name), md5_of(src_a))]);
+        assert_eq!((r.state.clone(), r.verified_count), (SourceState::Clean, 1), "{name}: {r:#?}");
+        assert!(r.notes.iter().any(|n| n.starts_with("1 file(s) the line tables name only relative")), "{name}: {:?}", r.notes);
+    }
+    let r = run_recorded(d, &a, &[(PathBuf::from("a.c"), md5_of("int a(void) {\n  return 9;\n}\n"))]);
+    let why = unknown_reason(&r);
+    assert!(why.starts_with("a.c: the line tables name it only relative") && why.contains("the build read another file"), "{why}");
+    let r = run_recorded(d, &a, &[(PathBuf::from("gone.c"), md5_of("int g;\n"))]);
+    let why = unknown_reason(&r);
+    assert!(
+        why.starts_with("gone.c: the line tables name it only relative") && why.contains("no file is at that path from the source root, nor does a file ingest read end with it"),
+        "{why}"
+    );
+    // two MD5s for one name: not one file
+    let r = run_recorded(d, &a, &[(PathBuf::from("src/inc.h"), Recorded::Conflicting)]);
+    assert!(unknown_reason(&r).contains("do not record the same MD5 for it in every unit that names it"), "{r:#?}");
+    // placed by its MD5, a changed file is judged as any file is
+    write(d, "src/inc.h", "#define X 3\n");
+    let r = run_recorded(d, &a, &[(PathBuf::from("src/inc.h"), md5_of("#define X 3\n"))]);
+    assert_eq!(changes(&r), vec![("src/inc.h".to_string(), Change::Content)]);
+    // named both ways, the absolute name is judged, and the relative one is
+    // not taken for it on the guess
+    let r = run_recorded(d, &a, &[(PathBuf::from("gone.h"), Recorded::Nothing), (d.join("gone.h"), Recorded::Nothing)]);
+    assert_eq!(changes(&r), vec![("gone.h".to_string(), Change::NotInRevision)], "{r:#?}");
+    assert!(r.notes.iter().any(|n| n.starts_with("gone.h: the line tables name it only relative")), "{:?}", r.notes);
+
+    // many: one doubt, the first five named
+    let names: Vec<PathBuf> = (0..7).map(|i| PathBuf::from(format!("gone{i}.c"))).collect();
+    let r = run(d, &a, &names);
+    let why = unknown_reason(&r);
+    assert!(why.starts_with("7 files the line tables name only relative") && why.ends_with(": gone0.c, gone1.c, gone2.c, gone3.c, gone4.c, and 2 more"), "{why}");
+    assert_eq!(r.verified_count, 1, "{r:#?}");
+}
+
+/// An MD5 identifies content, not a path, as for git (review of 23e46aa):
+/// where another file that ends with the name has the MD5 and one of the two
+/// is as the revision holds it and the other is not -- unversioned, even
+/// in a directory svn status reports only as a whole, or changed -- the
+/// name is not placed, and the record is unknown naming both.
+#[test]
+fn a_copy_with_the_md5_in_another_standing_leaves_the_name_unplaced() {
+    let util = "int util(void) { return 1; }\n";
+    let Some(fx) = repo_with("copies", &[("src/app.c", "int app(void) { return 0; }\n"), ("util.c", util), ("drivers/util.c", "int util(void) { return 7; }\n")]) else {
+        return;
+    };
+    let d = &fx.wc;
+    let app = [d.join("src/app.c")];
+    let named = [(PathBuf::from("util.c"), md5_of(util))];
+    let ambiguous = |r: &SourceRevision, list: &str| {
+        let why = unknown_reason(r);
+        assert!(
+            why.starts_with(&format!("util.c ({list}): the line tables name it only relative"))
+                && why.contains("more than one file that ends with it could be the one the build read"),
+            "{why}"
+        );
+        assert!(changes(r).is_empty(), "{r:#?}");
+        assert_eq!(r.verified_count, 1, "src/app.c alone: {r:#?}");
+    };
+    let r = run_recorded(d, &app, &named);
+    assert_eq!((r.state.clone(), r.verified_count), (SourceState::Clean, 2), "{r:#?}");
+
+    // unversioned, two directories down in one svn status reports as a whole
+    write(d, "vendor/x/util.c", util);
+    ambiguous(&run_recorded(d, &app, &named), "util.c, vendor/x/util.c");
+    // ignored, it is not looked at
+    fx.svn(&["propset", "-q", "svn:ignore", "vendor", "."]);
+    let r = run_recorded(d, &app, &named);
+    assert_eq!(r.state, SourceState::Clean, "{r:#?}");
+    fx.svn(&["revert", "-q", "."]);
+    fs::remove_dir_all(d.join("vendor")).unwrap();
+
+    // a versioned file changed to the same content: either file
+    write(d, "drivers/util.c", util);
+    ambiguous(&run_recorded(d, &app, &named), "util.c, drivers/util.c");
+    // both as the revision holds them: placed, and clean
+    fx.svn(&["commit", "-q", "-m", "same"]);
+    fx.svn(&["update", "-q"]);
+    let r = run_recorded(d, &app, &named);
+    assert_eq!((r.state.clone(), r.verified_count), (SourceState::Clean, 2), "{r:#?}");
+    // the placed file changed, and a copy as the revision holds it: either
+    // file
+    write(d, "util.c", "int util(void) { return 2; }\n");
+    fx.svn(&["commit", "-q", "-m", "edited"]);
+    fx.svn(&["update", "-q"]);
+    write(d, "util.c", util);
+    ambiguous(&run_recorded(d, &app, &named), "util.c, drivers/util.c");
+    // neither as the revision holds it: modified whichever it was, and both
+    // are named, not only the one placed (review of 30e4bed)
+    write(d, "drivers/util.c", "int util(void) { return 2; }\n");
+    fx.svn(&["commit", "-q", "-m", "edited too", "drivers/util.c"]);
+    fx.svn(&["update", "-q"]);
+    write(d, "drivers/util.c", util);
+    let r = run_recorded(d, &app, &named);
+    assert_eq!(changes(&r), vec![("drivers/util.c".to_string(), Change::Content), ("util.c".to_string(), Change::Content)], "{r:#?}");
+    assert!(
+        r.notes.iter().any(|n| n.starts_with("util.c (util.c, drivers/util.c): the line tables name it only relative") && n.contains("none as the revision holds it")),
+        "{:?}",
+        r.notes
+    );
+    assert!(r.notes.iter().any(|n| n.contains("Files svn ignores, and files inside an external, were not looked at")), "{:?}", r.notes);
+
+    // placed by a file ingest read outside the working copy, which is not
+    // judged here: another file inside with the MD5 could be the one read
+    let outside = scratch("copies-outside");
+    write(&outside, "x/util.c", util);
+    write(d, "lib/x/util.c", util);
+    let r = run_recorded(&d.join("src"), &[d.join("src/app.c"), outside.join("x/util.c")], &[(PathBuf::from("x/util.c"), md5_of(util))]);
+    let why = unknown_reason(&r);
+    assert!(
+        why.starts_with(&format!("x/util.c ({} (outside the working copy), lib/x/util.c): the line tables name it only relative", outside.join("x/util.c").display())),
+        "{why}"
+    );
+    assert_eq!((r.verified_count, r.unversioned.clone()), (1, vec![outside.join("x/util.c").display().to_string()]), "{r:#?}");
+}
+
+/// An unversioned link to a copy of the file, and a versioned copy edited
+/// with its size and time kept, are files the build could have read, as git
+/// finds them (review of 30e4bed): the walk passed over the link, and svn
+/// status, trusted for a versioned copy, does not see the edit. Each read
+/// `clean`.
+#[test]
+fn a_link_and_an_edit_svn_status_cannot_see_are_other_files_an_md5_could_name() {
+    let util = "int util(int x) {\n  return x * 2;\n}\n";
+    let base = "int util(int x) {\n  return x * 3;\n}\n";
+    let Some(fx) = repo_with("unseen", &[("src/app.c", "int app(void) { return 0; }\n"), ("util.c", util), ("drivers/util.c", base)]) else {
+        return;
+    };
+    let d = &fx.wc;
+    let app = [d.join("src/app.c")];
+    let named = [(PathBuf::from("util.c"), md5_of(util))];
+    let r = run_recorded(d, &app, &named);
+    assert_eq!((r.state.clone(), r.verified_count), (SourceState::Clean, 2), "the control: {r:#?}");
+    // drivers/util.c edited to util.c's bytes, the same length, its time put
+    // back: the build in drivers/ read a modified file
+    let p = d.join("drivers/util.c");
+    let when = fs::metadata(&p).unwrap().modified().unwrap();
+    write(d, "drivers/util.c", util);
+    fs::File::options().write(true).open(&p).unwrap().set_modified(when).unwrap();
+    assert_eq!(fx.svn(&["status", "drivers/util.c"]), "", "the control: svn status is fooled");
+    let why = unknown_reason(&run_recorded(d, &app, &named));
+    assert!(why.starts_with("util.c (util.c, drivers/util.c): the line tables name it only relative"), "{why}");
+    write(d, "drivers/util.c", base);
+    assert_eq!(fx.svn(&["status", "drivers/util.c"]), "", "as the revision holds it again");
+    // an unversioned link to a byte copy outside the working copy
+    let outside = scratch("unseen-outside");
+    write(&outside, "util.c", util);
+    fs::create_dir_all(d.join("vendor")).unwrap();
+    std::os::unix::fs::symlink(outside.join("util.c"), d.join("vendor/util.c")).unwrap();
+    let why = unknown_reason(&run_recorded(d, &app, &named));
+    assert!(why.starts_with("util.c (util.c, vendor/util.c): the line tables name it only relative"), "{why}");
+}
+
+/// As for git (review of 30e4bed): where what the other files say of an MD5
+/// placement could not be established -- more unversioned entries than are
+/// looked through, or an unversioned directory that could not be read -- no
+/// name an MD5 placed is judged, and no note says it was placed.
+#[test]
+fn a_placement_whose_other_files_could_not_be_checked_is_not_judged() {
+    let util = "int util(void) { return 1; }\n";
+    let Some(fx) = repo_with("unchecked", &[("src/app.c", "int app(void) { return 0; }\n"), ("drivers/util.c", util)]) else {
+        return;
+    };
+    let d = &fx.wc;
+    write(d, "util.c", util);
+    write(d, "scratch/a.txt", "a\n");
+    let app = [d.join("src/app.c")];
+    let named = [(PathBuf::from("util.c"), md5_of(util))];
+    let why = unknown_reason(&run_recorded(d, &app, &named));
+    assert!(why.starts_with("util.c (util.c, drivers/util.c): the line tables name it only relative"), "the control: {why}");
+    let not_judged = |r: &SourceRevision, because: &str| {
+        assert!(changes(r).is_empty(), "util.c is not judged where the MD5 alone placed it: {r:#?}");
+        assert_eq!(r.verified_count, 1, "src/app.c alone: {r:#?}");
+        let why = unknown_reason(r);
+        assert!(why.starts_with("util.c: the line tables name it only relative") && why.contains(&format!("could not be established ({because}")), "{why}");
+        assert!(!r.notes.iter().any(|n| n.contains("were placed where a file has the MD5")), "no note claims a placement: {:?}", r.notes);
+    };
+    not_judged(&run_recorded_with(d, &app, &named, |q| q.max_walk_entries = 0), "the unversioned directories hold more than 0 entries");
+    use std::os::unix::fs::PermissionsExt;
+    let locked = d.join("scratch");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    // a privileged user reads it all the same: nothing to see then
+    if fs::read_dir(&locked).is_err() {
+        not_judged(&run_recorded(d, &app, &named), &locked.display().to_string());
+    }
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// As for git (review of 30e4bed): the file an absolute name gives is judged
+/// only by bytes with the MD5 the line tables record for it, and svn's word
+/// that it is modified is not taken for an edit the build did not read.
+#[test]
+fn an_absolute_name_is_judged_only_by_the_md5_the_line_tables_record() {
+    let Some(fx) = standard() else { return };
+    let d = &fx.wc;
+    let a = [d.join("src/a.c")];
+    let inc = d.join("src/inc.h");
+    let (head, edited) = ("#define X 1\n", "#define X 2\n");
+    let r = run_recorded(d, &a, &[(inc.clone(), md5_of(head))]);
+    assert_eq!((r.state.clone(), r.verified_count), (SourceState::Clean, 2), "the control: {r:#?}");
+    // edited for the build, reverted before ingest: another version
+    let r = run_recorded(d, &a, &[(inc.clone(), md5_of(edited))]);
+    assert_eq!((changes(&r), r.verified_count), (vec![], 1), "src/inc.h is not judged: {r:#?}");
+    assert!(unknown_reason(&r).starts_with("src/inc.h: the line tables record an MD5 for it that the file there has not, so the build read another version of it"), "{r:#?}");
+    // edited after the build: svn status says modified, by an edit the
+    // build did not read
+    write(d, "src/inc.h", edited);
+    let r = run_recorded(d, &a, &[(inc.clone(), md5_of(head))]);
+    assert!(changes(&r).is_empty() && unknown_reason(&r).starts_with("src/inc.h: the line tables record an MD5"), "{r:#?}");
+    assert_eq!(changes(&run_recorded(d, &a, &[(inc.clone(), md5_of(edited))])), vec![("src/inc.h".to_string(), Change::Content)]);
+    let r = run_recorded(d, &a, &[(inc.clone(), Recorded::Conflicting)]);
+    assert!(changes(&r).is_empty() && unknown_reason(&r).starts_with("src/inc.h: the line tables record more than one MD5 for it"), "{r:#?}");
+}
+
+/// As for git (review of 30e4bed): where the file system finds a name in
+/// any case, a name the build spelled in another case is matched without
+/// regard to case; where case tells names apart, it is no file.
+#[test]
+fn a_name_in_another_case_is_matched_where_the_file_system_ignores_case() {
+    let util = "int util(void) { return 1; }\n";
+    let Some(fx) = repo_with("case", &[("src/app.c", "int app(void) { return 0; }\n"), ("util.c", util)]) else {
+        return;
+    };
+    let d = &fx.wc;
+    let app = [d.join("src/app.c")];
+    let named = [(PathBuf::from("UTIL.c"), md5_of(util))];
+    if !d.join("UTIL.C").exists() {
+        let why = unknown_reason(&run_recorded(d, &app, &named));
+        assert!(why.starts_with("UTIL.c: the line tables name it only relative") && why.contains("no file is at that path"), "{why}");
+        return;
+    }
+    let r = run_recorded(d, &app, &named);
+    assert_eq!((r.state.clone(), r.verified_count), (SourceState::Clean, 2), "the control: {r:#?}");
+    write(d, "drivers/util.c", util);
+    let why = unknown_reason(&run_recorded(d, &app, &named));
+    assert!(why.starts_with("UTIL.c (util.c, drivers/util.c): the line tables name it only relative"), "{why}");
 }
 
 #[test]
@@ -751,4 +1064,206 @@ fn a_clean_svn_record_says_what_its_checksums_and_status_rest_on() {
     assert!(c.contains("svn status alone") && c.contains("timestamp"), "{c:?}");
     // the checksum caveat counts only the files compared by hash
     assert!(c.contains("1 file(s) the build used were compared with the base checksums"), "{c:?}");
+}
+
+// ---- links and `..` on the path the build named (review of 5b3d964) ------
+
+/// As for git: a versioned symlink retargeted since the base -- svn status
+/// says `M` -- is modified, whether the line tables give its absolute name
+/// or a relative one that its MD5 places; a versioned directory that a link
+/// stands in for -- `~`, obstructed -- is modified too; and a link the
+/// revision does not hold is followed.
+#[test]
+fn a_versioned_symlink_retargeted_since_the_base_is_modified() {
+    let b = "int b(int x) {\n  return x * 5;\n}\n";
+    let Some(fx) = repo_with(
+        "relink",
+        &[
+            ("src/a.c", "int a(void) {\n  return 1;\n}\n"),
+            ("a2.c", "int a2(int x) {\n  return x * 7;\n}\n"),
+            ("b.c", b),
+            ("inc/util.h", "#define U 1\n"),
+            ("vendor/util.h", "#define U 1\n"),
+        ],
+    ) else {
+        return;
+    };
+    let d = &fx.wc;
+    std::os::unix::fs::symlink("a2.c", d.join("link.c")).unwrap();
+    fx.svn(&["add", "-q", "link.c"]);
+    fx.svn(&["commit", "-q", "-m", "link"]);
+    fx.svn(&["update", "-q"]);
+    let app = [d.join("src/a.c")];
+    let r = run(d, &app, &[d.join("link.c")]);
+    assert_eq!((r.state.clone(), r.verified_count), (SourceState::Clean, 3), "the control: {r:#?}");
+    fs::remove_file(d.join("link.c")).unwrap();
+    std::os::unix::fs::symlink("b.c", d.join("link.c")).unwrap();
+    assert_eq!(fx.svn(&["status", "link.c"]), "M       link.c", "the control: svn sees the link retargeted");
+    let modified = vec![("link.c".to_string(), Change::Content)];
+    let r = run(d, &app, &[d.join("link.c")]);
+    assert_eq!((r.state.clone(), changes(&r)), (SourceState::Modified, modified.clone()), "{r:#?}");
+    let r = run_recorded(d, &app, &[(PathBuf::from("link.c"), md5_of(b))]);
+    assert_eq!((r.state.clone(), changes(&r)), (SourceState::Modified, modified), "{r:#?}");
+
+    fs::remove_dir_all(d.join("inc")).unwrap();
+    std::os::unix::fs::symlink("vendor", d.join("inc")).unwrap();
+    let r = run(d, &app, &[d.join("inc/util.h")]);
+    assert_eq!((r.state.clone(), changes(&r)), (SourceState::Modified, vec![("inc".to_string(), Change::Content)]), "{r:#?}");
+
+    std::os::unix::fs::symlink("vendor", d.join("unversioned")).unwrap();
+    let r = run(d, &app, &[d.join("unversioned/util.h")]);
+    assert_eq!((r.state.clone(), r.verified_count), (SourceState::Clean, 2), "{r:#?}");
+}
+
+/// As for git: with `link -> a/b`, `<wc>/link/../util.c` is `a/util.c`,
+/// which the build read, not the top-level `util.c` its text folds to. With
+/// only the versioned link removed since, the link is missing, and with a
+/// directory or a file in its place it is obstructed: modified either way,
+/// not clean over the top-level `util.c` (review of 96981a4). A `..` after
+/// a name no directory is at, which svn holds nothing at either, is
+/// unknown.
+#[test]
+fn dotdot_after_a_symlinked_directory_names_the_file_the_kernel_reaches() {
+    let Some(fx) = repo_with(
+        "dotdot-link",
+        &[
+            ("src/a.c", "int a(void) {\n  return 1;\n}\n"),
+            ("util.c", "int util(int x) {\n  return x * 2;\n}\n"),
+            ("a/util.c", "int util(int x) {\n  return x * 4;\n}\n"),
+            ("a/b/keep", "keep\n"),
+        ],
+    ) else {
+        return;
+    };
+    let d = &fx.wc;
+    std::os::unix::fs::symlink("a/b", d.join("link")).unwrap();
+    fx.svn(&["add", "-q", "link"]);
+    // not `-m link`: svn refuses a log message that names a versioned path
+    // (E205005)
+    fx.svn(&["commit", "-q", "-m", "Add directory symlink for revision test"]);
+    fx.svn(&["update", "-q"]);
+    let app = [d.join("src/a.c")];
+    let name = d.join("link/../util.c");
+    let top = d.canonicalize().unwrap();
+    let r = run(d, &app, std::slice::from_ref(&name));
+    assert_eq!((r.state.clone(), r.verified_count), (SourceState::Clean, 3), "the control: {r:#?}");
+    let nowhere = d.join("nowhere/../util.c");
+    let why = unknown_reason(&run(d, &app, std::slice::from_ref(&nowhere)));
+    let doubt =
+        format!("{} (no directory is at {} now): the line tables give it with a `..` after a name that no directory is at now", nowhere.display(), top.join("nowhere").display());
+    assert!(why.starts_with(&doubt), "{why}");
+    write(d, "a/util.c", "int util(int x) {\n  return x * 5; /* edit */\n}\n");
+    let r = run(d, &app, std::slice::from_ref(&name));
+    assert_eq!((r.state.clone(), changes(&r)), (SourceState::Modified, vec![("a/util.c".to_string(), Change::Content)]), "{r:#?}");
+    fs::remove_file(d.join("link")).unwrap();
+    let r = run(d, &app, std::slice::from_ref(&name));
+    assert_eq!((r.state.clone(), changes(&r)), (SourceState::Modified, vec![("link".to_string(), Change::Missing)]), "{r:#?}");
+    let lost = format!("(no directory is at {} now)", top.join("link").display());
+    assert!(r.notes.iter().any(|n| n.contains(&lost)), "{r:#?}");
+    fs::create_dir(d.join("link")).unwrap();
+    assert_eq!(fx.svn(&["status", "link"]), "~       link", "the control: svn sees the link obstructed");
+    let r = run(d, &app, std::slice::from_ref(&name));
+    assert_eq!((r.state.clone(), changes(&r), r.verified_count), (SourceState::Modified, vec![("link".to_string(), Change::Content)], 3), "{r:#?}");
+    fs::remove_dir(d.join("link")).unwrap();
+    fs::write(d.join("link"), "a/b\n").unwrap();
+    assert_eq!(fx.svn(&["status", "link"]), "~       link", "the control: a file in its place is obstructed too");
+    let r = run(d, &app, &[name]);
+    assert_eq!((r.state.clone(), changes(&r)), (SourceState::Modified, vec![("link".to_string(), Change::Content)]), "{r:#?}");
+    assert!(r.notes.iter().any(|n| n.contains(&lost)), "{r:#?}");
+}
+
+/// `clang` on `PATH`, if there is one.
+fn clang() -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("clang")).find(|c| c.is_file()))
+}
+
+/// Through ingest, as the review of 96981a4 ran it: one object, compiled
+/// with clang's DWARF 4 line tables -- which record no MD5 -- from
+/// `link/../util.c`, with `link -> a/b` and `a/util.c` edited, reads that
+/// file modified; with only the versioned link removed since, the same
+/// object reads the link missing, not clean over the top-level `util.c` the
+/// name's text leads to. The same through a link outside the working copy,
+/// `alias -> <wc>/a/b`: with only that link removed, the object reads
+/// unknown, and the name is not listed as outside (review of 3e06950).
+#[test]
+fn ingest_judges_a_dotdot_name_by_the_link_it_went_through_and_its_removal() {
+    let Some(clang) = clang() else {
+        butterfly_testsupport::fixture_missing("clang on PATH, to compile the object whose line tables this reads");
+        return;
+    };
+    let Some(fx) = repo_with(
+        "ingest-dotdot",
+        &[
+            ("src/a.c", "int a(void) {\n  return 1;\n}\n"),
+            ("util.c", "int util(int x) {\n  return x * 2;\n}\n"),
+            ("a/util.c", "int util(int x) {\n  return x * 4;\n}\n"),
+            ("a/b/keep", "keep\n"),
+        ],
+    ) else {
+        return;
+    };
+    let d = &fx.wc;
+    std::os::unix::fs::symlink("a/b", d.join("link")).unwrap();
+    fx.svn(&["add", "-q", "link"]);
+    fx.svn(&["commit", "-q", "-m", "Add directory symlink for revision test"]);
+    fx.svn(&["update", "-q"]);
+    write(d, "a/util.c", "int util(int x) {\n  return x * 5; /* edit */\n}\n");
+    let out = scratch("ingest-dotdot-out");
+    let a = d.join("src/a.c");
+    fs::write(out.join("coverage.json"), export(&[a.to_str().unwrap()])).unwrap();
+    let object = out.join("u.o");
+    let cc = Command::new(&clang).current_dir(d).env("PWD", d).args(["-c", "-O0", "-gdwarf-4", "link/../util.c", "-o"]).arg(&object).output().unwrap();
+    assert!(cc.status.success(), "clang: {}", String::from_utf8_lossy(&cc.stderr));
+    let revision_of = |object: &Path| {
+        let opts =
+            butterfly_ingest::IngestOptions { coverage_json: out.join("coverage.json"), objects: vec![object.to_path_buf()], source_root: Some(d.clone()), ..Default::default() };
+        let ev = butterfly_ingest::ingest(&opts).unwrap();
+        assert!(ev.validate().is_ok());
+        ev.provenance.source_revision.unwrap()
+    };
+    let revision = || revision_of(&object);
+    let r = revision();
+    assert_eq!((r.state.clone(), changes(&r)), (SourceState::Modified, vec![("a/util.c".to_string(), Change::Content)]), "the control: {r:#?}");
+    fs::remove_file(d.join("link")).unwrap();
+    let r = revision();
+    assert_eq!((r.state.clone(), changes(&r)), (SourceState::Modified, vec![("link".to_string(), Change::Missing)]), "{r:#?}");
+    fx.svn(&["revert", "-q", "link"]);
+    assert!(d.join("link").symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()), "svn revert put the link back");
+
+    // through a link OUTSIDE the working copy, into it (review of 3e06950):
+    // `{work}/alias -> {wc}/a/b`, so `{work}/alias/../util.c` is a/util.c. The
+    // same object, with only that link removed since, reads unknown: its
+    // text leads to `{work}/util.c`, outside, but the build read a/util.c, so
+    // the name is not listed as outside either
+    let work = scratch("ingest-dotdot-work");
+    std::os::unix::fs::symlink(d.join("a/b"), work.join("alias")).unwrap();
+    let outside = out.join("alias.o");
+    let cc = Command::new(&clang).current_dir(&work).env("PWD", &work).args(["-c", "-O0", "-gdwarf-4", "alias/../util.c", "-o"]).arg(&outside).output().unwrap();
+    assert!(cc.status.success(), "clang: {}", String::from_utf8_lossy(&cc.stderr));
+    let r = revision_of(&outside);
+    assert_eq!((r.state.clone(), changes(&r)), (SourceState::Modified, vec![("a/util.c".to_string(), Change::Content)]), "the control, the link intact: {r:#?}");
+    fs::remove_file(work.join("alias")).unwrap();
+    let r = revision_of(&outside);
+    assert!(changes(&r).is_empty(), "{r:#?}");
+    let why = unknown_reason(&r);
+    let name = work.join("alias/../util.c");
+    assert!(why.starts_with(&format!("{} (no directory is at {} now): the line tables give it with a `..`", name.display(), work.join("alias").display())), "{why}");
+    assert!(!r.unversioned.iter().any(|u| u.ends_with("util.c")), "listed as outside the working copy: {r:#?}");
+}
+
+/// As for git: an image whose line tables were not read names none of the
+/// files its code was compiled from, so the record is unknown and names it,
+/// unless a file is modified.
+#[test]
+fn images_whose_line_tables_were_not_read_leave_the_record_unknown() {
+    let Some(fx) = standard() else { return };
+    let d = &fx.wc;
+    let app = [d.join("src/a.c")];
+    assert_eq!(run(d, &app, &[]).state, SourceState::Clean, "the control");
+    let r = inspect_req(d, &app, &[], |q| q.unread_lines = vec![("/out/img".into(), "there are none, and no .dSYM is beside it".into())]);
+    let why = unknown_reason(&r);
+    assert!(why.starts_with("the DWARF line tables of /out/img were not read (there are none, and no .dSYM is beside it)"), "{why}");
+    write(d, "src/a.c", "int a(void) {\n  return 2;\n}\n");
+    let r = inspect_req(d, &app, &[], |q| q.unread_lines = vec![("/out/img".into(), "there are none".into())]);
+    assert_eq!((r.state.clone(), changes(&r)), (SourceState::Modified, vec![("src/a.c".to_string(), Change::Content)]), "{r:#?}");
 }

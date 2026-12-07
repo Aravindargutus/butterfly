@@ -191,6 +191,14 @@ impl Limits {
     }
 }
 
+/// Whether an error from the readers here is a limit's refusal, not the
+/// file's: every limit's names the variable that raises it. What to change
+/// is then the limit, whichever it is (review of 30e4bed: only the
+/// per-file cap of the results was told so).
+pub fn is_limit(e: &str) -> bool {
+    e.contains("BUTTERFLY_MAX_")
+}
+
 /// Bytes, the way a person would say them.
 pub fn human(n: u64) -> String {
     if n >= MIB {
