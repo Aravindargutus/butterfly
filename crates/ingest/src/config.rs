@@ -378,12 +378,13 @@ impl TagFinder {
                 self.tags_in(line, &mut first);
             }
             let mut declared: std::collections::BTreeMap<usize, Vec<String>> = std::collections::BTreeMap::new();
-            if l >= 2 && text.get(l - 1).is_some_and(|s| s.trim_start().starts_with('{')) {
+            // A line continuing a macro definition (`#define F(x) \`) is
+            // the macro's, never a declaration's or a header's.
+            let in_macro = |n: usize| n >= 2 && text.get(n - 2).is_some_and(|t| t.trim_end().ends_with('\\'));
+            if l >= 2 && code.line(l).starts_with('{') {
                 let code_of = |n: usize| code.line(n);
-                let blank = |n: usize| text.get(n - 1).is_none_or(|t| t.trim().is_empty());
-                // A line continuing a macro definition (`#define F(x) \`)
-                // is the macro's, never a declaration's.
-                let in_macro = |n: usize| n >= 2 && text.get(n - 2).is_some_and(|t| t.trim_end().ends_with('\\'));
+                // Blank, and not inside a block comment.
+                let blank = |n: usize| !code.in_comment(n) && text.get(n - 1).is_none_or(|t| t.trim().is_empty());
                 let mut skipped = 0;
                 while l > 1 && skipped < DECLARATION_LINES {
                     let n = l - 1;
@@ -435,7 +436,7 @@ impl TagFinder {
                 // is read through, as before, judged by its code so a comment
                 // before it does not change that; a `--` comment by how it
                 // starts.
-                if !code.line(l).is_empty() && !(code.line(l).starts_with('#') || s.starts_with("--")) {
+                if !code.line(l).is_empty() && (in_macro(l) || !(code.line(l).starts_with('#') || s.starts_with("--"))) {
                     break;
                 }
                 self.tags_in(s, &mut header);
@@ -515,16 +516,20 @@ fn continues_declaration(code: &str) -> bool {
 /// A source file's lines with their comments taken out, read once per file
 /// from its first line so every block comment is followed from where it
 /// opens (review of c9b5ca9).
-pub struct SourceCode(Vec<String>);
+pub struct SourceCode(Vec<(String, bool)>);
 
 impl SourceCode {
     pub fn of(text: &[String]) -> Self {
         SourceCode(code_parts(text))
     }
+    /// Whether line `n` (1-based) starts inside a block comment.
+    fn in_comment(&self, n: usize) -> bool {
+        n.checked_sub(1).and_then(|i| self.0.get(i)).is_some_and(|c| c.1)
+    }
     /// Line `n`'s code (1-based); empty for a blank or comment-only line, or
     /// one the file does not have.
     fn line(&self, n: usize) -> &str {
-        n.checked_sub(1).and_then(|i| self.0.get(i)).map_or("", |c| c.as_str())
+        n.checked_sub(1).and_then(|i| self.0.get(i)).map_or("", |c| c.0.as_str())
     }
 }
 
@@ -533,8 +538,9 @@ impl SourceCode {
 /// whole, so a `//` or `/*` in one is not a comment, and followed across
 /// lines: a string continued on the next line (Rust, or C with a `\`), a C++
 /// raw string (`R"delim(...)delim"`) and a Rust raw string (`r#"..."#`). A
-/// line of comment only, or blank, is empty.
-fn code_parts(text: &[String]) -> Vec<String> {
+/// line of comment only, or blank, is empty. Each line comes with whether it
+/// starts inside a block comment, so a blank line there is comment.
+fn code_parts(text: &[String]) -> Vec<(String, bool)> {
     /// Where a line starts: in code, in a block comment, or in a string that
     /// ends at `end` (`None`: a `"` not escaped by `\`).
     enum In {
@@ -543,9 +549,10 @@ fn code_parts(text: &[String]) -> Vec<String> {
         Str(Option<Vec<u8>>),
     }
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    let mut out: Vec<String> = Vec::with_capacity(text.len());
+    let mut out: Vec<(String, bool)> = Vec::with_capacity(text.len());
     let mut state = In::Code;
     for line in text {
+        let starts_in_comment = matches!(state, In::Comment);
         let b = line.as_bytes();
         let mut code = Vec::new();
         let mut i = 0;
@@ -658,7 +665,7 @@ fn code_parts(text: &[String]) -> Vec<String> {
                 }
             }
         }
-        out.push(String::from_utf8_lossy(&code).trim().to_string());
+        out.push((String::from_utf8_lossy(&code).trim().to_string(), starts_in_comment));
     }
     out
 }

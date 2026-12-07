@@ -68,6 +68,22 @@ fn what_ends_a_declaration_ends_the_search() {
         let src = format!("/* @satisfies REQ-1 */\n{between}\nint c(void)\n{{\n    return 3;\n}}\n");
         assert_eq!(f.find(&lines(&src), 4, 6), ["REQ-1"], "{between}");
     }
+    // a preprocessor line ends an Allman declaration: read by the header
+    // scan, it uses up the one comment line lookback allows, where taken
+    // into the declaration it would not
+    let narrow = Config { requirements: Requirements { lookback: 1, ..Config::default().requirements }, ..Config::default() }.finder().unwrap();
+    assert!(narrow.find(&lines("/* @satisfies REQ-1 */\n#ifdef FAST\nint c(void)\n{\n    return 3;\n}\n"), 4, 6).is_empty());
+    assert!(f.find(&lines("/* @satisfies REQ-1 */\nint a(int x)\n#ifdef FAST\n#endif\n{\n    return x;\n}\n"), 5, 7).is_empty());
+    // a macro's continuation line is the macro's, even starting with `#`
+    for brace in ["\n{", " {"] {
+        let src = format!("/* @satisfies REQ-1 */\n#define STR(x) \\\n    #x\nint c(void){brace}\n    return 3;\n}}\n");
+        let start = if brace == " {" { 4 } else { 5 };
+        assert!(f.find(&lines(&src), start, start + 2).is_empty(), "{brace:?}");
+    }
+    // the brace line is judged by its code, and a blank line inside a block
+    // comment between the signature and the brace is comment
+    assert_eq!(f.find(&lines("/* @satisfies REQ-1 */\nint allman(int x)\n/* body */ {\n    return x;\n}\n"), 3, 5), ["REQ-1"]);
+    assert_eq!(f.find(&lines("/* @satisfies REQ-1 */\nint allman(int x)\n/*\n * first\n\n * second\n */\n{\n    return x;\n}\n"), 8, 10), ["REQ-1"]);
     // a C++ member initialiser is the declaration's
     assert_eq!(f.find(&lines("// @satisfies REQ-1\nWidget::Widget(int x)\n    : value{x}\n{\n}\n"), 4, 5), ["REQ-1"]);
 }
