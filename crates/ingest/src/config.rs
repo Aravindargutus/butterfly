@@ -277,9 +277,13 @@ impl TagFinder {
     }
 
     /// Tags on individual lines of the body, regardless of scope: the object
-    /// code of those lines implements them.
-    pub fn find_lines(&self, text: &[String], line_start: u32, line_end: u32) -> std::collections::BTreeMap<u32, Vec<String>> {
-        let mut m = std::collections::BTreeMap::new();
+    /// code of those lines implements them. `has_code(l)` says whether line
+    /// `l` holds instrumented code. A tag on a comment line of its own, which
+    /// holds none, is the next code line's: on the comment line it claimed
+    /// 0 of 0 lines, a requirement no test could verify (#13). With no code
+    /// line after it in the function, it stays where it is.
+    pub fn find_lines(&self, text: &[String], line_start: u32, line_end: u32, has_code: impl Fn(u32) -> bool) -> std::collections::BTreeMap<u32, Vec<String>> {
+        let mut m: std::collections::BTreeMap<u32, Vec<String>> = std::collections::BTreeMap::new();
         let last = text.len().min(u32::MAX as usize) as u32;
         let Some(start) = line_start.checked_add(1) else { return m };
         let end = line_end.min(last);
@@ -287,8 +291,15 @@ impl TagFinder {
             if let Some(s) = text.get((l - 1) as usize) {
                 let mut tags = Vec::new();
                 self.tags_in(s, &mut tags);
-                if !tags.is_empty() {
-                    m.insert(l, tags);
+                if tags.is_empty() {
+                    continue;
+                }
+                let at = if is_comment(s.trim()) && !has_code(l) { (l + 1..=end).find(|&n| has_code(n)).unwrap_or(l) } else { l };
+                let on = m.entry(at).or_default();
+                for t in tags {
+                    if !on.contains(&t) {
+                        on.push(t);
+                    }
                 }
             }
         }
@@ -296,9 +307,11 @@ impl TagFinder {
     }
 
     /// Tags for the function at `line_start..=line_end` (1-based). With the
-    /// header scope, the comment block above the function: above its first
+    /// header scope, the comment block above the function -- above its first
     /// line, or above its declaration when that first line is an opening
-    /// brace of its own.
+    /// brace of its own -- and the declaration itself: the first line (a K&R
+    /// signature line), and with an Allman brace the declaration's lines and
+    /// any comment between them and the brace (#13).
     pub fn find(&self, text: &[String], line_start: u32, line_end: u32) -> Vec<String> {
         let mut tags = Vec::new();
         if self.scope == "header" || self.scope == "both" {
@@ -313,14 +326,33 @@ impl TagFinder {
             // comment line or one ending a previous statement or block.
             // Bounded on its own, so `lookback` still counts only the comment
             // lines above.
+            //
+            // The declaration is the function's, so a tag on it is too: the
+            // first line read by neither this scan nor `find_lines` (a K&R
+            // signature ending in `{   /* @satisfies X */`), the declaration's
+            // lines, and a comment between them and the brace (#13).
+            // Read upwards, as the header is, then put in source order.
+            let mut declared = Vec::new();
+            let mut first = Vec::new();
+            if let Some(line) = text.get(l.wrapping_sub(1)) {
+                self.tags_in(line, &mut first);
+            }
             if text.get(l.wrapping_sub(1)).is_some_and(|s| s.trim_start().starts_with('{')) {
                 let mut skipped = 0;
+                let mut in_declaration = false;
                 while l > 1 && skipped < DECLARATION_LINES {
                     let Some(prev) = text.get(l - 2) else { break };
                     let s = prev.trim();
-                    if s.is_empty() || is_comment(s) || s.ends_with(';') || s.ends_with('{') || s.ends_with('}') {
+                    // A comment directly above the brace sits between it and
+                    // the signature; above the signature, it is the header's.
+                    let between = !in_declaration && is_comment(s);
+                    if !between && (s.is_empty() || is_comment(s) || s.ends_with(';') || s.ends_with('{') || s.ends_with('}')) {
                         break;
                     }
+                    in_declaration |= !between;
+                    let mut on = Vec::new();
+                    self.tags_in(s, &mut on);
+                    declared.extend(on.into_iter().rev());
                     l -= 1;
                     skipped += 1;
                 }
@@ -343,7 +375,8 @@ impl TagFinder {
                 self.tags_in(s, &mut header);
             }
             header.reverse();
-            for t in header {
+            declared.reverse();
+            for t in header.into_iter().chain(declared).chain(first) {
                 if !tags.contains(&t) {
                     tags.push(t);
                 }
@@ -374,10 +407,6 @@ fn is_comment(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// A coverage export names a function starting past the end of the source
-    /// file on disk -- a stale export, evidence from another build, or a file
-    /// edited since ingest. The header lookback walked backwards from that
-    /// line and indexed the text directly.
     fn lines(src: &str) -> Vec<String> {
         src.lines().map(str::to_string).collect()
     }
@@ -415,6 +444,61 @@ mod tests {
         assert!(f.find(&text, 4, 6).is_empty());
     }
 
+    /// Aravindargutus/butterfly#13, the signature line: a tag at the end of
+    /// a K&R signature line is the function's. It was read by neither the
+    /// header scan (lines above the first) nor `find_lines` (lines after it).
+    #[test]
+    fn a_tag_on_the_declaration_is_the_functions() {
+        let f = Config::default().finder().unwrap();
+        let text = lines("int limit(int x, int lo, int hi) {   /* @satisfies REQ-A */\n    if (x < lo) return lo;   /* @satisfies REQ-C */\n    return x;\n}\n");
+        assert_eq!(f.find(&text, 1, 4), ["REQ-A"], "the signature line; REQ-C is line-level only");
+        // Allman: on the signature line, on a declaration line, and in a
+        // comment between the signature and its brace; the header comment
+        // still comes first
+        let text = lines("/* @satisfies REQ-1 */\nint allman(int x) /* @satisfies REQ-2 */\n{\n    return x;\n}\n");
+        assert_eq!(f.find(&text, 3, 5), ["REQ-1", "REQ-2"]);
+        let text = lines("// @satisfies REQ-1\nstatic int\nwide(int a, // @satisfies REQ-2\n     int b)\n/* @satisfies REQ-3 */\n{\n    return a + b;\n}\n");
+        assert_eq!(f.find(&text, 6, 8), ["REQ-1", "REQ-2", "REQ-3"]);
+        // a comment between the brace and the end of the previous function,
+        // with no declaration, takes nothing from above that function
+        let text = lines("/* @satisfies REQ-1 */\nint a(void)\n{\n    return 1;\n}\nint b(void)\n/* @satisfies REQ-5 */\n{\n    return 2;\n}\n");
+        assert_eq!(f.find(&text, 8, 10), ["REQ-5"]);
+        // body scope is unchanged: it reads the first line as before
+        let body = Config { requirements: Requirements { scope: "body".into(), ..Config::default().requirements }, ..Config::default() }.finder().unwrap();
+        let text = lines("/* @satisfies REQ-1 */\nint f(void) {   /* @satisfies REQ-A */\n    return 1;\n}\n");
+        assert_eq!(body.find(&text, 2, 4), ["REQ-A"]);
+    }
+
+    /// Aravindargutus/butterfly#13, a comment line of its own: its tag is the
+    /// next code line's, not the comment line's (0 of 0 lines).
+    #[test]
+    fn a_tag_on_a_comment_line_in_the_body_is_the_next_code_lines() {
+        let f = Config::default().finder().unwrap();
+        let text = lines(
+            "int limit(int x, int lo, int hi) {\n    /* @satisfies REQ-B */\n    if (x < lo) return lo;\n    if (x > hi) return hi;   /* @satisfies REQ-C */\n    return x;\n}\n",
+        );
+        // lines 1 and 3 to 6 hold code; line 2 is the comment
+        let code = |l: u32| l != 2;
+        let m = f.find_lines(&text, 1, 6, code);
+        assert_eq!(m.into_iter().collect::<Vec<_>>(), [(3, vec!["REQ-B".to_string()]), (4, vec!["REQ-C".to_string()])]);
+        // over a block comment and a line with no code, to the next that has
+        // some; merged with that line's own tag
+        let text = lines("void g(void) {\n    /*\n     * @satisfies REQ-1\n     */\n    int y;\n    y = h();   // @satisfies REQ-2\n}\n");
+        let m = f.find_lines(&text, 1, 7, |l| l == 1 || l >= 6);
+        assert_eq!(m.into_iter().collect::<Vec<_>>(), [(6, vec!["REQ-1".to_string(), "REQ-2".to_string()])]);
+        // a code line with no instrumented code keeps its own tag
+        let m = f.find_lines(&text.iter().map(|s| s.replace("int y;", "int y; // @satisfies REQ-3")).collect::<Vec<_>>(), 1, 7, |l| l == 1 || l >= 6);
+        assert_eq!(m.get(&5), Some(&vec!["REQ-3".to_string()]));
+        // with no code line after it in the function, the tag stays put
+        let text = lines("void k(void) {\n    work();\n    // @satisfies REQ-9\n}\n");
+        let m = f.find_lines(&text, 1, 4, |l| l <= 2);
+        assert_eq!(m.into_iter().collect::<Vec<_>>(), [(3, vec!["REQ-9".to_string()])]);
+    }
+
+    /// A coverage export names a function starting past the end of the source
+    /// file on disk -- a stale export, evidence from another build, or a file
+    /// edited since ingest. The header lookback walked backwards from that
+    /// line and indexed the text directly.
     #[test]
     fn a_function_starting_past_the_end_of_the_file_does_not_panic() {
         let cfg = Config::default().finder().unwrap();
@@ -422,7 +506,7 @@ mod tests {
         // the file has 3 lines; the export claims the function starts at 40
         let tags = cfg.find(&text, 40, 45);
         assert!(tags.is_empty(), "nothing to find, and nothing to panic over: {tags:?}");
-        let per_line = cfg.find_lines(&text, 40, 45);
+        let per_line = cfg.find_lines(&text, 40, 45, |_| true);
         assert!(per_line.is_empty());
     }
 

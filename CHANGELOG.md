@@ -241,6 +241,14 @@ nothing below is waiting on the tag.
   requirement read as NO CODE with nothing said; it now skips back over the
   declaration first (#12).
 
+- Two placements of a requirement tag in a C function are read as written
+  (#13). A tag at the end of the signature line (`int f(...) {   /* @satisfies
+  X */`) was read by neither the header scan nor the line-level one, and the
+  requirement read as NO CODE; it is now the function's, as is a tag on an
+  Allman declaration or between the signature and its brace. A tag on a
+  comment line of its own inside the body claimed that line, 0 of 0 lines,
+  which no test could verify; it is now the next code line's.
+
 ### Baselines and change impact
 
 - `butterfly baseline` freezes an analysis baseline (DO-178C 4.4.2.c). An

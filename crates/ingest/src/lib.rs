@@ -1221,7 +1221,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         let lines_covered = (line_start..=line_end).filter(|l| file.lines.get((*l - 1) as usize).map(|c| matches!(c.count, Some(n) if n > 0)).unwrap_or(false)).count();
 
         let requirements = tags.find(&file.text, line_start, line_end);
-        let line_requirements = tags.find_lines(&file.text, line_start, line_end);
+        let line_requirements = tags.find_lines(&file.text, line_start, line_end, |l| l > 0 && file.lines.get((l - 1) as usize).is_some_and(|c| c.count.is_some()));
         let name = demangle(&cfn.name);
         // Both columns or neither, normalised once: the function is keyed by
         // this pair and its records are filed under it, so a record with one
