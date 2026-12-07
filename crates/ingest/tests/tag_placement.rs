@@ -35,9 +35,13 @@ fn a_tag_on_the_declaration_is_the_functions() {
     assert_eq!(f.find(&text, 1, 6), ["REQ-A"]);
     let text = lines("// @satisfies REQ-1\nstatic int\nwide(int a, // @satisfies REQ-2\n     int b)\n/* @satisfies REQ-3 */\n{\n    return a + b;\n}\n");
     assert_eq!(f.find(&text, 6, 8), ["REQ-1", "REQ-2", "REQ-3"]);
-    // lookback counts comment lines only, not the declaration's
+    // lookback counts comment lines only, not the declaration's, and a tag
+    // further up than lookback comment lines is not read
     let narrow = Config { requirements: Requirements { lookback: 1, ..Config::default().requirements }, ..Config::default() }.finder().unwrap();
     assert_eq!(narrow.find(&text, 6, 8), ["REQ-1", "REQ-2", "REQ-3"]);
+    let far = lines("// @satisfies REQ-FAR\n// more\nstatic int\nwide(int a,\n     int b)\n{\n    return a + b;\n}\n");
+    assert!(narrow.find(&far, 6, 8).is_empty());
+    assert_eq!(f.find(&far, 6, 8), ["REQ-FAR"]);
 }
 
 /// BF-TAGS-001: what ends the declaration ends the search, whatever comment
@@ -57,6 +61,12 @@ fn what_ends_a_declaration_ends_the_search() {
         let src = format!("/* @satisfies REQ-1 */\n{above}\nint c(void)\n{{\n    return 3;\n}}\n");
         let brace = src.lines().position(|l| l == "{").unwrap() as u32 + 1;
         assert!(f.find(&lines(&src), brace, brace + 2).is_empty(), "{above}");
+    }
+    // attribute and preprocessor lines are read through, as before, whatever
+    // comment they carry
+    for between in ["#[inline]", "#ifdef FAST", "/* cfg */ #ifdef FAST"] {
+        let src = format!("/* @satisfies REQ-1 */\n{between}\nint c(void)\n{{\n    return 3;\n}}\n");
+        assert_eq!(f.find(&lines(&src), 4, 6), ["REQ-1"], "{between}");
     }
     // a C++ member initialiser is the declaration's
     assert_eq!(f.find(&lines("// @satisfies REQ-1\nWidget::Widget(int x)\n    : value{x}\n{\n}\n"), 4, 5), ["REQ-1"]);
@@ -83,7 +93,17 @@ fn a_comment_lines_tag_does_not_reach_other_code() {
     // a closing brace, and the end of the function
     assert_eq!(at("void g(int x) {\n    if (x) {\n        // @satisfies REQ-1\n    }\n    return;\n}\n", 6, &|_| true), [3]);
     assert_eq!(at("void k(void) {\n    work();\n    // @satisfies REQ-9\n}\n", 4, &|l| l <= 2), [3]);
+    // a preprocessor line next
+    assert_eq!(at("void g(void) {\n    // @satisfies REQ-1\n#if X\n    y = h();\n#endif\n}\n", 6, &|_| true), [2]);
+    // over blank and comment lines, to the next source line
+    assert_eq!(at("void g(void) {\n    // @satisfies REQ-1\n\n    /* more */\n    /*\n     * still\n     */\n    y = h();\n}\n", 9, &|_| true), [8]);
+    // raw and multi-line strings holding `/*` open no comment
+    for s in ["let s = r#\"quote \" /* not a comment\"#;", "let s = \"two\n    lines /* not a comment\";"] {
+        let src = format!("fn a() {{\n    {s}\n}}\nfn b() {{\n    // @satisfies REQ-1\n    work();\n}}\n");
+        let n = src.lines().count() as u32;
+        assert_eq!(f.find_lines(&lines(&src), n - 3, n, |_| true).into_keys().collect::<Vec<_>>(), [n - 1], "{s}");
+    }
     // a raw string holding `/*` opens no comment
-    let text = lines("void a(void) {\n    const char *s = R\"(quote \" /* not a comment)\";\n}\nvoid b(void) {\n    /* @satisfies REQ-1 */\n    work();\n}\n");
+    let text = lines("void a(void) {\n    const char *s = R\"(quote \" /* not a comment)\";\n}\nvoid b(void) {\n    // @satisfies REQ-1\n    work();\n}\n");
     assert_eq!(f.find_lines(&text, 4, 7, |_| true).into_keys().collect::<Vec<_>>(), [6]);
 }

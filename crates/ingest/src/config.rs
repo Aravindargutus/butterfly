@@ -431,9 +431,11 @@ impl TagFinder {
                 // Comment or blank by its code, comments taken out, so a
                 // statement that starts with a comment or a `*` ends the
                 // header, and a block comment's lines with no leading `*` do
-                // not (review of 7374ce1); an attribute or preprocessor line,
-                // and a `--` comment, by how it starts.
-                if !code.line(l).is_empty() && !(s.starts_with('#') || s.starts_with("--")) {
+                // not (review of 7374ce1). An attribute or preprocessor line
+                // is read through, as before, judged by its code so a comment
+                // before it does not change that; a `--` comment by how it
+                // starts.
+                if !code.line(l).is_empty() && !(code.line(l).starts_with('#') || s.starts_with("--")) {
                     break;
                 }
                 self.tags_in(s, &mut header);
@@ -887,7 +889,7 @@ mod tests {
         // a constructor whose parameter list ends on a later line in `) :`
         assert_eq!(find("// @satisfies REQ-1\nWidget::Widget(\n    int a,\n    int b) :\n    a_(a),\n    b_(b)\n{\n}\n", 7, 8), ["REQ-1"]);
         // raw and multi-line strings do not open a comment
-        let text = lines("void a(void) {\n    const char *s = R\"(quote \" /* not a comment)\";\n}\nvoid b(void) {\n    /* @satisfies REQ-1 */\n    work();\n}\n");
+        let text = lines("void a(void) {\n    const char *s = R\"(quote \" /* not a comment)\";\n}\nvoid b(void) {\n    // @satisfies REQ-1\n    work();\n}\n");
         assert_eq!(f.find_lines(&text, 4, 7, |_| true).into_keys().collect::<Vec<_>>(), [6]);
         let text = lines("fn a() {\n    let s = r#\"quote \" /* not a comment\"#;\n}\nfn b() {\n    // @satisfies REQ-1\n    work();\n}\n");
         assert_eq!(f.find_lines(&text, 4, 7, |_| true).into_keys().collect::<Vec<_>>(), [6]);
