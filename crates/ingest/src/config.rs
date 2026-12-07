@@ -428,7 +428,12 @@ impl TagFinder {
                 // `Evidence::validate` exists to have an opinion.
                 let Some(line) = text.get(l - 1) else { continue };
                 let s = line.trim();
-                if !is_comment(s) && !s.is_empty() {
+                // Comment or blank by its code, comments taken out, so a
+                // statement that starts with a comment or a `*` ends the
+                // header, and a block comment's lines with no leading `*` do
+                // not (review of 7374ce1); an attribute or preprocessor line,
+                // and a `--` comment, by how it starts.
+                if !code.line(l).is_empty() && !(s.starts_with('#') || s.starts_with("--")) {
                     break;
                 }
                 self.tags_in(s, &mut header);
@@ -467,11 +472,19 @@ fn continues_declaration(code: &str) -> bool {
     if code.is_empty() || code.starts_with('#') || code.ends_with(';') || code.ends_with('{') {
         return false;
     }
-    if code.ends_with(':') && !code.contains('(') {
+    if code.ends_with(':') && !code.contains(['(', ')']) {
         return false;
     }
     if code.ends_with('}') {
-        return !code.starts_with('}') && !code.contains(';') && !code.contains("){") && !code.contains(") {");
+        // An initialiser's braces follow its name or type with nothing
+        // between (`value{x}`, `vector<int>{}`); a body's follow a `)`, a
+        // qualifier or a space (`f() {}`, `f() const {}`).
+        let named = code.rfind('{').and_then(|k| k.checked_sub(1)).is_some_and(|k| {
+            let c = code.as_bytes()[k];
+            c.is_ascii_alphanumeric() || c == b'_' || c == b'>'
+        });
+        let qualifier = ["const{", "noexcept{", "override{", "final{"].iter().any(|q| code.contains(q));
+        return named && !qualifier && !code.starts_with('}') && !code.contains(';');
     }
     true
 }
@@ -493,54 +506,119 @@ impl SourceCode {
 }
 
 /// Every line of `text` with comments taken out and trimmed: `//` to the end
-/// of the line, and `/* */` followed across lines, with string and character
-/// literals kept whole so a `//` or `/*` in one is not a comment. A line of
-/// comment only, or blank, is empty.
+/// of the line, and `/* */` followed across lines. String literals are kept
+/// whole, so a `//` or `/*` in one is not a comment, and followed across
+/// lines: a string continued on the next line (Rust, or C with a `\`), a C++
+/// raw string (`R"delim(...)delim"`) and a Rust raw string (`r#"..."#`). A
+/// line of comment only, or blank, is empty.
 fn code_parts(text: &[String]) -> Vec<String> {
+    /// Where a line starts: in code, in a block comment, or in a string that
+    /// ends at `end` (`None`: a `"` not escaped by `\`).
+    enum In {
+        Code,
+        Comment,
+        Str(Option<Vec<u8>>),
+    }
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let mut out: Vec<String> = Vec::with_capacity(text.len());
-    let mut in_block = false;
+    let mut state = In::Code;
     for line in text {
         let b = line.as_bytes();
         let mut code = Vec::new();
         let mut i = 0;
         while i < b.len() {
-            if in_block {
-                if b[i..].starts_with(b"*/") {
-                    in_block = false;
-                    i += 2;
-                } else {
-                    i += 1;
+            match &state {
+                In::Comment => {
+                    if b[i..].starts_with(b"*/") {
+                        state = In::Code;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
                 }
-                continue;
+                In::Str(end) => {
+                    match end {
+                        None if b[i] == b'\\' => {
+                            code.extend_from_slice(&b[i..(i + 2).min(b.len())]);
+                            i += 2;
+                        }
+                        None if b[i] == b'"' => {
+                            code.push(b'"');
+                            state = In::Code;
+                            i += 1;
+                        }
+                        Some(e) if b[i..].starts_with(e) => {
+                            code.extend_from_slice(e);
+                            i += e.len();
+                            state = In::Code;
+                        }
+                        _ => {
+                            code.push(b[i]);
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+                In::Code => {}
             }
             if b[i..].starts_with(b"//") {
                 break;
             }
             if b[i..].starts_with(b"/*") {
-                in_block = true;
+                state = In::Comment;
                 code.push(b' ');
                 i += 2;
                 continue;
             }
-            let quote = b[i];
-            // A string literal, or a character literal: one byte ('x'), an
-            // escape ('\n', '\'', '\x41'), or one UTF-8 character. A lone '
-            // (a Rust lifetime) is code.
-            let close = match quote {
-                b'"' => {
-                    let mut j = i + 1;
-                    while j < b.len() && b[j] != b'"' {
-                        j += if b[j] == b'\\' { 2 } else { 1 };
-                    }
-                    Some(j.min(b.len() - 1))
+            let free = |k: usize| k == 0 || !ident(b[k - 1]);
+            // A Rust raw string: r"..", r#".."#, br#".."#.
+            if b[i] == b'r' && (free(i) || (b[i - 1] == b'b' && free(i - 1))) {
+                let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
+                if b.get(i + 1 + hashes) == Some(&b'"') {
+                    let mut end = vec![b'"'];
+                    end.extend(std::iter::repeat_n(b'#', hashes));
+                    code.extend_from_slice(&b[i..i + 2 + hashes]);
+                    i += 2 + hashes;
+                    state = In::Str(Some(end));
+                    continue;
                 }
-                b'\'' => match b.get(i + 1) {
+            }
+            // A C++ raw string: R"delim(..)delim", with an encoding prefix
+            // (u8R, uR, UR, LR) or none.
+            if b[i] == b'R'
+                && b.get(i + 1) == Some(&b'"')
+                && (free(i) || [&b"u8"[..], b"u", b"U", b"L"].iter().any(|p| i >= p.len() && &b[i - p.len()..i] == *p && free(i - p.len())))
+            {
+                if let Some(open) = b[i + 2..].iter().take(17).position(|&c| c == b'(') {
+                    let delim = &b[i + 2..i + 2 + open];
+                    let mut end = vec![b')'];
+                    end.extend_from_slice(delim);
+                    end.push(b'"');
+                    code.extend_from_slice(&b[i..i + 3 + open]);
+                    i += 3 + open;
+                    state = In::Str(Some(end));
+                    continue;
+                }
+            }
+            if b[i] == b'"' {
+                code.push(b'"');
+                i += 1;
+                state = In::Str(None);
+                continue;
+            }
+            // A character literal: one byte ('x'), an escape ('\n', '\'',
+            // '\x41'), or one UTF-8 character. A lone ' (a Rust lifetime) is
+            // code.
+            let close = if b[i] == b'\'' {
+                match b.get(i + 1) {
                     Some(b'\\') => (i + 3..b.len().min(i + 13)).find(|&j| b[j] == b'\''),
                     Some(c) if *c >= 0x80 => (i + 2..b.len().min(i + 6)).find(|&j| b[j] == b'\''),
                     Some(_) => (b.get(i + 2) == Some(&b'\'')).then_some(i + 2),
                     None => None,
-                },
-                _ => None,
+                }
+            } else {
+                None
             };
             match close {
                 Some(j) => {
@@ -556,12 +634,6 @@ fn code_parts(text: &[String]) -> Vec<String> {
         out.push(String::from_utf8_lossy(&code).trim().to_string());
     }
     out
-}
-
-/// A line the header scan reads through: a comment, a doc comment, or an
-/// attribute or preprocessor line.
-fn is_comment(s: &str) -> bool {
-    s.starts_with("//") || s.starts_with("/*") || s.starts_with('*') || s.starts_with("*/") || s.starts_with("#[") || s.starts_with("--") || s.starts_with('#')
 }
 
 #[cfg(test)]
@@ -760,6 +832,39 @@ mod tests {
         // a one-line body above is a previous function's, not a declaration
         assert!(find("/* @satisfies REQ-1 */\nint a(void) {}\nint b(void)\n{\n    return 2;\n}\n", 4, 6).is_empty());
         assert!(find("/* @satisfies REQ-1 */\nint a(void) { return 1; }\nint b(void)\n{\n    return 2;\n}\n", 4, 6).is_empty());
+    }
+
+    /// Review of 7374ce1: the header scan judges lines by their code; a
+    /// one-line body with a qualifier or a comment before its braces is not
+    /// an initialiser; a constructor's multi-line parameter list ending in
+    /// `) :` is the declaration's; strings are followed across lines.
+    #[test]
+    fn header_scan_bodies_constructors_and_strings() {
+        let f = Config::default().finder().unwrap();
+        let find = |src: &str, start: u32, end: u32| f.find(&lines(src), start, end);
+        // a statement that starts with a comment or a `*` ends the header
+        assert!(find("/* @satisfies REQ-1 */\n/* forward decl */ int proto(void);\nint f(int x)\n{\n    return x;\n}\n", 4, 6).is_empty());
+        assert!(find("static const char\n*table_name = \"default\"; /* @satisfies REQ-VAR */\nint f(int x)\n{\n    return x;\n}\n", 4, 6).is_empty());
+        assert!(find("/* @satisfies REQ-1 */\n/* forward decl */ int proto(void);\nint f(int x) {\n    return x;\n}\n", 3, 5).is_empty(), "K&R too");
+        // a block comment's lines with no leading `*` are comment
+        assert_eq!(find("/*\n   Clamp input to range.\n   @satisfies REQ-1\n*/\nint f(int x)\n{\n    return x;\n}\n", 6, 8), ["REQ-1"]);
+        assert_eq!(find("/*\n   @satisfies REQ-1\n*/\nint f(int x) {\n    return x;\n}\n", 4, 6), ["REQ-1"]);
+        // attributes and `--` comments are still read through
+        assert_eq!(find("/// @satisfies REQ-1\n#[inline]\nfn f() {\n}\n", 3, 4), ["REQ-1"]);
+        assert_eq!(find("-- @satisfies REQ-1\nfunction f\n", 2, 2), ["REQ-1"]);
+        // one-line bodies above are a previous function's
+        for body in ["void a(void) /* stub */ {}", "void a() const {}", "void a() noexcept {}", "void a() const{}", "Widget::Widget(int x) : v(x) {}", "namespace detail {}"] {
+            assert!(find(&format!("/* @satisfies REQ-1 */\n{body}\nvoid b(void)\n{{\n    return;\n}}\n"), 4, 6).is_empty(), "{body}");
+        }
+        // a constructor whose parameter list ends on a later line in `) :`
+        assert_eq!(find("// @satisfies REQ-1\nWidget::Widget(\n    int a,\n    int b) :\n    a_(a),\n    b_(b)\n{\n}\n", 7, 8), ["REQ-1"]);
+        // raw and multi-line strings do not open a comment
+        let text = lines("void a(void) {\n    const char *s = R\"(quote \" /* not a comment)\";\n}\nvoid b(void) {\n    /* @satisfies REQ-1 */\n    work();\n}\n");
+        assert_eq!(f.find_lines(&text, 4, 7, |_| true).into_keys().collect::<Vec<_>>(), [6]);
+        let text = lines("fn a() {\n    let s = r#\"quote \" /* not a comment\"#;\n}\nfn b() {\n    // @satisfies REQ-1\n    work();\n}\n");
+        assert_eq!(f.find_lines(&text, 4, 7, |_| true).into_keys().collect::<Vec<_>>(), [6]);
+        let text = lines("fn a() {\n    let s = \"two\n    lines /* not a comment\";\n}\nfn b() {\n    // @satisfies REQ-1\n    work();\n}\n");
+        assert_eq!(f.find_lines(&text, 5, 8, |_| true).into_keys().collect::<Vec<_>>(), [7]);
     }
 
     /// A coverage export names a function starting past the end of the source
