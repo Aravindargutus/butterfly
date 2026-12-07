@@ -1109,6 +1109,9 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     // from `step(int)`) are two functions with records of their own (#22).
     let mut records_of: HashMap<DeclKey, Vec<&coverage::CovFunction>> = HashMap::new();
     let mut unplaced_decisions: Vec<String> = Vec::new();
+    // Each file's lines with comments taken out, read once for all its
+    // functions' tags.
+    let mut source_code: HashMap<usize, config::SourceCode> = HashMap::new();
     for cfn in &cov.functions {
         let Some(body) = cfn.regions.iter().find(|r| r.kind == coverage::KIND_CODE) else { continue };
         let fname = cfn.filenames.get(body.file_id).cloned().unwrap_or_default();
@@ -1220,8 +1223,9 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         let lines_total = (line_start..=line_end).filter(|l| file.lines.get((*l - 1) as usize).map(|c| c.count.is_some()).unwrap_or(false)).count();
         let lines_covered = (line_start..=line_end).filter(|l| file.lines.get((*l - 1) as usize).map(|c| matches!(c.count, Some(n) if n > 0)).unwrap_or(false)).count();
 
-        let requirements = tags.find(&file.text, line_start, line_end);
-        let line_requirements = tags.find_lines(&file.text, line_start, line_end);
+        let code = source_code.entry(file_id).or_insert_with(|| config::SourceCode::of(&file.text));
+        let requirements = tags.find_in(&file.text, code, line_start, line_end);
+        let line_requirements = tags.find_lines_in(&file.text, code, line_start, line_end, |l| l > 0 && file.lines.get((l - 1) as usize).is_some_and(|c| c.count.is_some()));
         let name = demangle(&cfn.name);
         // Both columns or neither, normalised once: the function is keyed by
         // this pair and its records are filed under it, so a record with one

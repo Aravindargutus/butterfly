@@ -235,6 +235,24 @@ nothing below is waiting on the tag.
   file, so a large run is not bounded by the argument limit (review of
   7515f80).
 
+- A requirement tag above a C function whose opening brace is on a line of
+  its own (Allman style) is found. The header scan started at the brace,
+  where the coverage region starts, and stopped at the signature, so the
+  requirement read as NO CODE with nothing said; it now skips back over the
+  declaration first (#12).
+
+- Two placements of a requirement tag in a C function are read as written
+  (#13). A tag at the end of the signature line (`int f(...) {   /* @satisfies
+  X */`) was read by neither the header scan nor the line-level one, and the
+  requirement read as NO CODE; it is now the function's, as is a tag on an
+  Allman declaration or between the signature and its brace. A tag on a
+  comment line of its own inside the body claimed that line, 0 of 0 lines,
+  which no test could verify; it is now the next source line's, when that
+  line holds instrumented code and is not a preprocessor line or a closing
+  brace. Lines are judged with their comments taken out, so a trailing
+  comment no longer hides the `;` or `}` that ends the line above an Allman
+  declaration.
+
 ### Baselines and change impact
 
 - `butterfly baseline` freezes an analysis baseline (DO-178C 4.4.2.c). An

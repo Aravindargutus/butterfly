@@ -1563,6 +1563,31 @@ Requirement-tag patterns are regexes (capture group 1 = the ID). The file is
 picked up from the source root or the build directory, or passed with
 `--config`; the patterns used are recorded in provenance.
 
+With `scope = "header"`, a function's tags are those in the comment lines
+directly above it, read upwards for up to `lookback` comment lines. "Above
+it" means above its declaration. When the function's first line is an opening
+brace of its own (C in Allman style, where the coverage region starts at the
+brace), the declaration above that brace is skipped first, over as many lines
+as it spans (up to 32), so the comment above the signature is read (#12).
+
+A tag on the declaration itself is the function's too: at the end of the
+signature line (`int f(int x) {   /* @satisfies X */`), on any line of an
+Allman declaration, or in a comment between the signature and its brace
+(#13). One placement is still mis-read: a tag above a macro invocation with no
+`;` that stands directly above the declaration is read as the function's.
+
+Inside a function, a tag at the end of a code line is a line-level tag on that
+line, whatever the scope. A tag on a comment line of its own is the next
+source line's, over blank and comment lines only: the comment line holds no
+code, so it would claim 0 of 0 lines, which no test can verify (#13). The tag
+stays on the comment line when that next line holds no instrumented code
+(compiled out, say, under an `#if`), is a preprocessor line or a closing
+brace, or when there is none in the function: moving further would credit it to
+code it was not written for.
+
+These rules read each line's code with its comments taken out, so a trailing
+comment does not change where a declaration or a statement ends.
+
 ### `[change]` — tickets in commit messages
 
 ```toml
