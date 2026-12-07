@@ -289,6 +289,19 @@ impl TagFinder {
     /// there is none in the function, the tag stays where it is: moving past
     /// such a line would credit it to code it was not written for.
     pub fn find_lines(&self, text: &[String], line_start: u32, line_end: u32, has_code: impl Fn(u32) -> bool) -> std::collections::BTreeMap<u32, Vec<String>> {
+        self.find_lines_in(text, &SourceCode::of(text), line_start, line_end, has_code)
+    }
+
+    /// [`find_lines`](Self::find_lines) with the file's [`SourceCode`] read
+    /// once for all its functions.
+    pub fn find_lines_in(
+        &self,
+        text: &[String],
+        code: &SourceCode,
+        line_start: u32,
+        line_end: u32,
+        has_code: impl Fn(u32) -> bool,
+    ) -> std::collections::BTreeMap<u32, Vec<String>> {
         let mut m: std::collections::BTreeMap<u32, Vec<String>> = std::collections::BTreeMap::new();
         let last = text.len().min(u32::MAX as usize) as u32;
         let Some(start) = line_start.checked_add(1) else { return m };
@@ -296,11 +309,7 @@ impl TagFinder {
         if start > end {
             return m;
         }
-        // Each line's code with its comments taken out, read forwards from
-        // the function's first line so a block comment is followed across
-        // lines.
-        let code = code_parts(text, line_start.max(1) as usize, end as usize);
-        let code_of = |n: u32| code.get((n - line_start.max(1)) as usize).map_or("", |c| c.as_str());
+        let code_of = |n: u32| code.line(n as usize);
         for l in start..=end {
             if let Some(s) = text.get((l - 1) as usize) {
                 let mut tags = Vec::new();
@@ -334,6 +343,12 @@ impl TagFinder {
     /// signature line), and with an Allman brace the declaration's lines and
     /// any comment between them and the brace (#13).
     pub fn find(&self, text: &[String], line_start: u32, line_end: u32) -> Vec<String> {
+        self.find_in(text, &SourceCode::of(text), line_start, line_end)
+    }
+
+    /// [`find`](Self::find) with the file's [`SourceCode`] read once for all
+    /// its functions.
+    pub fn find_in(&self, text: &[String], code: &SourceCode, line_start: u32, line_end: u32) -> Vec<String> {
         let mut tags = Vec::new();
         if self.scope == "header" || self.scope == "both" {
             let mut header = Vec::new();
@@ -364,16 +379,15 @@ impl TagFinder {
             }
             let mut declared: std::collections::BTreeMap<usize, Vec<String>> = std::collections::BTreeMap::new();
             if l >= 2 && text.get(l - 1).is_some_and(|s| s.trim_start().starts_with('{')) {
-                // The window the skip and its comment blocks can reach, read
-                // forwards so block comments are followed.
-                let lo = l.saturating_sub(DECLARATION_LINES + 1 + self.lookback).max(1);
-                let code = code_parts(text, lo, l - 1);
-                let code_of = |n: usize| code[n - lo].as_str();
+                let code_of = |n: usize| code.line(n);
                 let blank = |n: usize| text.get(n - 1).is_none_or(|t| t.trim().is_empty());
+                // A line continuing a macro definition (`#define F(x) \`)
+                // is the macro's, never a declaration's.
+                let in_macro = |n: usize| n >= 2 && text.get(n - 2).is_some_and(|t| t.trim_end().ends_with('\\'));
                 let mut skipped = 0;
-                while l > lo && skipped < DECLARATION_LINES {
+                while l > 1 && skipped < DECLARATION_LINES {
                     let n = l - 1;
-                    if blank(n) {
+                    if blank(n) || in_macro(n) {
                         break;
                     }
                     if code_of(n).is_empty() {
@@ -381,10 +395,10 @@ impl TagFinder {
                         // the line above it continues a declaration, else the
                         // header above the declaration.
                         let mut top = n;
-                        while top > lo && code_of(top - 1).is_empty() && !blank(top - 1) {
+                        while top > 1 && code_of(top - 1).is_empty() && !blank(top - 1) && skipped + (n - top + 1) <= DECLARATION_LINES {
                             top -= 1;
                         }
-                        if top <= lo || !continues_declaration(code_of(top - 1)) || skipped + (n - top + 1) > DECLARATION_LINES {
+                        if top <= 1 || skipped + (n - top + 1) > DECLARATION_LINES || in_macro(top - 1) || !continues_declaration(code_of(top - 1)) {
                             break;
                         }
                         for k in top..=n {
@@ -444,26 +458,48 @@ const DECLARATION_LINES: usize = 32;
 
 /// Whether `code`, a line's code with its comments taken out, can be a line of
 /// a declaration above an opening brace: not empty, not a preprocessor line,
-/// and not ending a statement or block. A line ending in `}` that starts with
-/// `:` or `,` is a C++ member initialiser (`: value{x}`), still the
-/// declaration's.
+/// not ending a statement or opening a block, and not an access specifier,
+/// label or case (`public:`). A line ending in `}` is a C++ member
+/// initialiser (`: value{x}`, `b{y}`) and still the declaration's, unless it
+/// closes a block (`}`) or is a body on one line (`int a(void) { return 1; }`,
+/// `void f() {}`).
 fn continues_declaration(code: &str) -> bool {
-    !code.is_empty() && !code.starts_with('#') && !code.ends_with(';') && !code.ends_with('{') && !(code.ends_with('}') && !code.starts_with([':', ',']))
+    if code.is_empty() || code.starts_with('#') || code.ends_with(';') || code.ends_with('{') {
+        return false;
+    }
+    if code.ends_with(':') && !code.contains('(') {
+        return false;
+    }
+    if code.ends_with('}') {
+        return !code.starts_with('}') && !code.contains(';') && !code.contains("){") && !code.contains(") {");
+    }
+    true
 }
 
-/// The code of lines `from..=to` (1-based) with comments taken out and
-/// trimmed: `//` to the end of the line, and `/* */` followed across lines,
-/// with string and character literals kept whole so a `//` or `/*` in one
-/// is not a comment. A line of comment only, or blank, is empty. Read
-/// forwards from `from`. When `from` turns out to be inside a block comment
-/// opened above it -- a `*/` before any `/*` -- the lines up to that `*/`
-/// are comment, not code (review of 9df8416).
-fn code_parts(text: &[String], from: usize, to: usize) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+/// A source file's lines with their comments taken out, read once per file
+/// from its first line so every block comment is followed from where it
+/// opens (review of c9b5ca9).
+pub struct SourceCode(Vec<String>);
+
+impl SourceCode {
+    pub fn of(text: &[String]) -> Self {
+        SourceCode(code_parts(text))
+    }
+    /// Line `n`'s code (1-based); empty for a blank or comment-only line, or
+    /// one the file does not have.
+    fn line(&self, n: usize) -> &str {
+        n.checked_sub(1).and_then(|i| self.0.get(i)).map_or("", |c| c.as_str())
+    }
+}
+
+/// Every line of `text` with comments taken out and trimmed: `//` to the end
+/// of the line, and `/* */` followed across lines, with string and character
+/// literals kept whole so a `//` or `/*` in one is not a comment. A line of
+/// comment only, or blank, is empty.
+fn code_parts(text: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(text.len());
     let mut in_block = false;
-    let mut opened = false;
-    for n in from..=to {
-        let line = text.get(n.wrapping_sub(1)).map_or("", |s| s.as_str());
+    for line in text {
         let b = line.as_bytes();
         let mut code = Vec::new();
         let mut i = 0;
@@ -480,18 +516,8 @@ fn code_parts(text: &[String], from: usize, to: usize) -> Vec<String> {
             if b[i..].starts_with(b"//") {
                 break;
             }
-            if !opened && b[i..].starts_with(b"*/") {
-                // The window began inside a comment: all of it so far is
-                // comment.
-                out.iter_mut().for_each(String::clear);
-                code.clear();
-                opened = true;
-                i += 2;
-                continue;
-            }
             if b[i..].starts_with(b"/*") {
                 in_block = true;
-                opened = true;
                 code.push(b' ');
                 i += 2;
                 continue;
@@ -681,11 +707,12 @@ mod tests {
         assert_eq!(f.find_lines(&text, 1, 6, |_| true).into_keys().collect::<Vec<_>>(), [5]);
     }
 
-    /// A block comment opened above the lines the skip reads is comment, not
-    /// a declaration: the skip does not walk into it and carry the header
-    /// scan past `lookback` (review of 9df8416).
+    /// A long block comment above a declaration is comment, not a
+    /// declaration, however far above it opens and whatever it holds: the
+    /// skip does not walk into it and carry the header scan past `lookback`
+    /// (review of 9df8416 and c9b5ca9).
     #[test]
-    fn a_block_comment_opened_above_the_window_is_not_code() {
+    fn a_long_block_comment_above_a_declaration_is_not_code() {
         let mut src = String::from("/*\n");
         for n in 2..=64 {
             src += match n {
@@ -704,6 +731,35 @@ mod tests {
         src += " * @satisfies REQ-1\n */\nint f(int x)\n{\n    return x;\n}\n";
         let none = Config { requirements: Requirements { lookback: 0, ..Config::default().requirements }, ..Config::default() }.finder().unwrap();
         assert!(none.find(&lines(&src), 37, 39).is_empty(), "lookback = 0 reads no comment above");
+        // a `//` (a URL) or a `/*` inside the comment, before its `*/`
+        // (the brace is on line 37; with the default lookback, the tag two
+        // lines above the signature is read, so these look at the right lines)
+        let src = src.replace(" */\nint f", " * See https://example.com/spec */\nint f");
+        assert_eq!(f.find(&lines(&src), 37, 39), ["REQ-1"]);
+        assert!(none.find(&lines(&src), 37, 39).is_empty(), "a URL on the closing line");
+        let src = src.replacen(" * note\n", " * note /* not nested\n", 1);
+        assert_eq!(f.find(&lines(&src), 37, 39), ["REQ-1"]);
+        assert!(none.find(&lines(&src), 37, 39).is_empty(), "a `/*` inside the comment");
+        // a lookback that cannot be added to does not panic
+        let huge = Config { requirements: Requirements { lookback: usize::MAX, ..Config::default().requirements }, ..Config::default() }.finder().unwrap();
+        assert_eq!(huge.find(&lines("// @satisfies REQ-1\nint f(int x)\n{\n    return x;\n}\n"), 3, 5), ["REQ-1"]);
+    }
+
+    /// What stands above an Allman declaration and ends it (review of
+    /// c9b5ca9): an access specifier or label, and the body of a multi-line
+    /// macro. A C++ member initialiser is the declaration's, on the
+    /// signature line or in trailing-comma style.
+    #[test]
+    fn access_specifiers_macros_and_initialisers_around_a_declaration() {
+        let f = Config::default().finder().unwrap();
+        let find = |src: &str, start: u32, end: u32| f.find(&lines(src), start, end);
+        assert!(find("class Widget {\nprivate:\n    int x;\n    // @satisfies REQ-PRIV\npublic:\n    int get(void)\n    {\n        return x;\n    }\n};\n", 7, 9).is_empty());
+        assert!(find("/* @satisfies REQ-MACRO */\n#define LIMIT(x) \\\n    ((x) > 10 ? 10 : (x))\nint f(int x)\n{\n    return x;\n}\n", 5, 7).is_empty());
+        assert_eq!(find("// @satisfies REQ-1\nWidget::Widget(int x) : value{x}\n{\n}\n", 3, 4), ["REQ-1"]);
+        assert_eq!(find("// @satisfies REQ-1\nWidget::Widget(int x, int y)\n    : a{x},\n      b{y}\n{\n}\n", 5, 6), ["REQ-1"]);
+        // a one-line body above is a previous function's, not a declaration
+        assert!(find("/* @satisfies REQ-1 */\nint a(void) {}\nint b(void)\n{\n    return 2;\n}\n", 4, 6).is_empty());
+        assert!(find("/* @satisfies REQ-1 */\nint a(void) { return 1; }\nint b(void)\n{\n    return 2;\n}\n", 4, 6).is_empty());
     }
 
     /// A coverage export names a function starting past the end of the source
