@@ -80,6 +80,9 @@ fn what_ends_a_declaration_ends_the_search() {
         let start = if brace == " {" { 4 } else { 5 };
         assert!(f.find(&lines(&src), start, start + 2).is_empty(), "{brace:?}");
     }
+    // a comment ending in `\` continues no macro
+    assert_eq!(f.find(&lines("/// @satisfies REQ-1\n/// First line of doc\\\n#[inline]\nfn f() {\n}\n"), 4, 5), ["REQ-1"]);
+    assert_eq!(f.find(&lines("/* @satisfies REQ-1 */\nint allman(int x)\n/*\n * diagram: / \\\n */\n{\n    return x;\n}\n"), 6, 8), ["REQ-1"]);
     // the brace line is judged by its code, and a blank line inside a block
     // comment between the signature and the brace is comment
     assert_eq!(f.find(&lines("/* @satisfies REQ-1 */\nint allman(int x)\n/* body */ {\n    return x;\n}\n"), 3, 5), ["REQ-1"]);

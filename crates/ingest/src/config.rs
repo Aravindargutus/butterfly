@@ -379,8 +379,10 @@ impl TagFinder {
             }
             let mut declared: std::collections::BTreeMap<usize, Vec<String>> = std::collections::BTreeMap::new();
             // A line continuing a macro definition (`#define F(x) \`) is
-            // the macro's, never a declaration's or a header's.
-            let in_macro = |n: usize| n >= 2 && text.get(n - 2).is_some_and(|t| t.trim_end().ends_with('\\'));
+            // the macro's, never a declaration's or a header's. Judged by
+            // the code of the line above, so a comment ending in `\` (a
+            // doc comment's hard line break) continues nothing.
+            let in_macro = |n: usize| n >= 2 && code.line(n - 1).ends_with('\\');
             if l >= 2 && code.line(l).starts_with('{') {
                 let code_of = |n: usize| code.line(n);
                 // Blank, and not inside a block comment.
