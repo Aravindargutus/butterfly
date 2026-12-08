@@ -898,19 +898,22 @@ fn resolve(p: &Path) -> Walked {
 }
 
 /// The path a name names before its last component is followed: each `..`
-/// taken as the kernel takes it -- the parent of a directory, or of where a
-/// link to one leads -- and every other component as written, so a link
-/// the name ends with is itself, not where it leads.
+/// after a directory taken as the kernel takes it, and every other
+/// component as written, so a link the name ends with is itself, not where
+/// it leads. From a `..` after a link on, the name is kept as written: the
+/// file it lands on is not a name the build gave, and is judged as another.
 fn named_by(name: &Path) -> PathBuf {
     let mut cur = PathBuf::new();
+    let mut as_written = false;
     for c in name.components() {
         match c {
             std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if cur.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
-                    cur = cur.canonicalize().unwrap_or_else(|_| cur.clone());
-                }
+            std::path::Component::ParentDir if !as_written && !cur.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) => {
                 cur.pop();
+            }
+            std::path::Component::ParentDir => {
+                as_written = true;
+                cur.push(c);
             }
             c => cur.push(c),
         }

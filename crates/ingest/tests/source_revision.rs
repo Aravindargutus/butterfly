@@ -1710,3 +1710,20 @@ fn a_placed_file_in_another_case_is_its_own_where_case_is_ignored() {
     assert!(!matches!(&r.state, SourceState::Unknown(why) if why.contains("more than one file")), "{r:#?}");
     assert!(!r.notes.iter().any(|n| n.contains("more than one file")), "{:?}", r.notes);
 }
+
+/// A `..` after a link in the name a placement was made by leads the build
+/// past the link: the file it lands on, by its own name, is another the
+/// build could have read, and with the link retargeted and the file clean
+/// the name is ambiguous (review of the fix for 4d39dca).
+#[test]
+fn a_dotdot_after_a_link_leaves_the_file_it_lands_on_another_name() {
+    let u = "int util(void) { return 1; }\n";
+    let d = repo_with("dotdot-after-link", &[("src/app.c", "int app;\n"), ("lib/util.c", u), ("lib/sub/keep", "k\n"), ("old/sub/keep", "k\n")]);
+    std::os::unix::fs::symlink("old/sub", d.join("inc")).unwrap();
+    g(&d, &["add", "-A"]);
+    g(&d, &["commit", "-q", "-m", "link"]);
+    fs::remove_file(d.join("inc")).unwrap();
+    std::os::unix::fs::symlink("lib/sub", d.join("inc")).unwrap();
+    let r = run_recorded(&d, &[d.join("src/app.c")], &[(PathBuf::from("inc/../util.c"), md5_of(u))]);
+    assert!(matches!(&r.state, SourceState::Unknown(why) if why.starts_with("inc/../util.c (inc/../util.c (through a link, at lib/util.c), lib/util.c)")), "{r:#?}");
+}
