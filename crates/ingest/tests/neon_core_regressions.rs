@@ -150,8 +150,8 @@ fn invalid_coverage_function_line_ranges_are_rejected_without_panic_or_oom() {
     let finder = cfg.finder().unwrap();
     let text = vec!["// @satisfies REQ-1".to_string(), "int f() {}".to_string()];
     assert_eq!(finder.find(&text, 0, u32::MAX), vec!["REQ-1".to_string()]);
-    assert!(finder.find_lines(&text, u32::MAX, u32::MAX).is_empty());
-    assert_eq!(finder.find_lines(&text, 0, u32::MAX).len(), 1);
+    assert!(finder.find_lines(&text, u32::MAX, u32::MAX, |_| true).is_empty());
+    assert_eq!(finder.find_lines(&text, 0, u32::MAX, |_| true).len(), 1);
 
     let mut ev = common::evidence(vec![common::file(&["int f() {}"], &[Some(1)])], vec![common::function(0, "f", 0, u32::MAX)]);
     ev.functions[0].line_start = 0;

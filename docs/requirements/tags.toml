@@ -1,0 +1,7 @@
+[BF-TAGS-001]
+statement = "With the header scope, a function's requirement tags are those in the comment lines directly above its declaration, read upwards for up to lookback comment lines, and those on the declaration itself: its first line (a signature line ending in its opening brace), and, when that first line is an opening brace of its own, the declaration's lines above it and any comment between them and the brace. Lines are judged with their comments taken out, whatever comment a line carries. A statement, a preprocessor line, a line continuing a macro, an access specifier or a previous function's body ends an Allman declaration; the comment lines above a declaration may include attribute and preprocessor lines, which are read through; any other line of code ends them, and no tag above it is read as this function's."
+tests = ["crates/ingest/tests/tag_placement.rs"]
+
+[BF-TAGS-002]
+statement = "A requirement tag on a comment line of its own inside a function is a line-level tag on the next source line, reached over blank and comment lines only, when that line holds instrumented code and is neither a preprocessor line nor a closing brace; otherwise it stays on the comment line. A tag at the end of a code line stays on that line. String literals are not comments, including C++ and Rust raw strings and strings continued across lines."
+tests = ["crates/ingest/tests/tag_placement.rs"]
