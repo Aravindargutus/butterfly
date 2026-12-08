@@ -255,6 +255,9 @@ struct Md5Placement {
     want: [u8; 16],
     /// The real path it was placed at.
     at: PathBuf,
+    /// The path it was placed by, before links are followed: not another
+    /// name the build could have read it by.
+    by: PathBuf,
     /// The names on the path from the source root it was placed by
     /// ([`Walked::through`]): judged with the file only where the placement
     /// stands, not where it is withdrawn ([`Prepared::placed_through`]).
@@ -317,9 +320,14 @@ struct Found {
     /// The placements where every file that could be the one the build
     /// read differs from the revision, so the record is modified whichever
     /// it read: the files, as shown, the placed one first, and the real
-    /// paths of the others, which are judged with it (review of 30e4bed).
-    also: BTreeMap<usize, (Vec<String>, Vec<PathBuf>)>,
+    /// paths of the others, which are judged with it (review of 30e4bed),
+    /// with the links on the way to each (review of 4d39dca).
+    also: BTreeMap<usize, (Vec<String>, Vec<Other>)>,
 }
+
+/// Another file a placement could name, judged with it: its real path, and
+/// the links on the way there.
+type Other = (PathBuf, BTreeSet<PathBuf>);
 
 /// `Err` when what the working copy's other files say of the MD5
 /// placements could not be established: then none of them is judged.
@@ -356,14 +364,23 @@ enum Between {
 
 impl Standing {
     /// How the record stands between the placed file and another file with
-    /// its MD5: `Some(true)` when that one is as the revision holds it,
-    /// `None` when it could not be read.
-    fn against(self, other: Option<bool>) -> Between {
+    /// its MD5, `None` when that one could not be read. Where either is not
+    /// known to be as the revision holds it or not, the record could differ.
+    fn against(self, other: Option<Standing>) -> Between {
         match (self, other) {
-            (_, None) | (Standing::Elsewhere, _) => Between::Differs,
-            (Standing::Same, Some(true)) => Between::Alike,
-            (Standing::Changed, Some(false)) => Between::BothChanged,
+            (Standing::Same, Some(Standing::Same)) => Between::Alike,
+            (Standing::Changed, Some(Standing::Changed)) => Between::BothChanged,
             _ => Between::Differs,
+        }
+    }
+
+    /// The standing of a file read by way of several names: changed where
+    /// any is, and otherwise not known where any is not.
+    fn and(self, other: Standing) -> Standing {
+        match (self, other) {
+            (Standing::Changed, _) | (_, Standing::Changed) => Standing::Changed,
+            (Standing::Elsewhere, _) | (_, Standing::Elsewhere) => Standing::Elsewhere,
+            _ => Standing::Same,
         }
     }
 }
@@ -387,9 +404,10 @@ impl<'a> Prepared<'a> {
     /// established -- judged with the files they placed. A withdrawn
     /// placement's are not, even where its file is judged by another name
     /// (review of 4d39dca).
-    fn placed_through(&self, ambiguity: &Ambiguity) -> Vec<&BTreeSet<PathBuf>> {
+    fn placed_through<'s>(&'s self, ambiguity: &'s Ambiguity) -> Vec<&'s BTreeSet<PathBuf>> {
         let Ok(found) = ambiguity else { return Vec::new() };
-        self.by_md5.iter().enumerate().filter(|(i, _)| !found.ambiguous.contains_key(i)).map(|(_, p)| &p.through).collect()
+        let others = found.also.iter().filter(|(i, _)| !found.ambiguous.contains_key(i)).flat_map(|(_, (_, real))| real.iter().map(|(_, through)| through));
+        self.by_md5.iter().enumerate().filter(|(i, _)| !found.ambiguous.contains_key(i)).map(|(_, p)| &p.through).chain(others).collect()
     }
 
     /// The files judged with the build's: the others an MD5 placement could
@@ -398,9 +416,22 @@ impl<'a> Prepared<'a> {
     fn also(&self, ambiguity: &Ambiguity) -> Vec<Placed<'a>> {
         let Ok(found) = ambiguity else { return Vec::new() };
         let judged: BTreeSet<&Path> = self.files.iter().map(|f| f.path.as_path()).collect();
-        let others: BTreeSet<&PathBuf> =
-            found.also.iter().filter(|(i, _)| !found.ambiguous.contains_key(i)).flat_map(|(_, (_, real))| real).filter(|p| !judged.contains(p.as_path())).collect();
+        let others: BTreeSet<&PathBuf> = found
+            .also
+            .iter()
+            .filter(|(i, _)| !found.ambiguous.contains_key(i))
+            .flat_map(|(_, (_, real))| real.iter().map(|(p, _)| p))
+            .filter(|p| !judged.contains(p.as_path()))
+            .collect();
         others.into_iter().map(|path| Placed { path: path.clone(), bytes: None, want: Recorded::Nothing, through: BTreeSet::new() }).collect()
+    }
+
+    /// Whether `p` is the name placement `i` was made by, or its file: not
+    /// another file it could name.
+    fn placed_by(&self, i: usize, p: &Path) -> bool {
+        let m = &self.by_md5[i];
+        let fold = |q: &Path| if self.fold { q.to_string_lossy().to_lowercase() } else { q.to_string_lossy().into_owned() };
+        m.at == p || fold(&m.by) == fold(p)
     }
 
     /// A file name as names are matched: in lower case where case is not
@@ -720,13 +751,13 @@ fn prepare<'a>(req: &Request<'a>, fold: bool) -> Prepared<'a> {
                         // names on it are the ones the build went through,
                         // judged only if the placement stands
                         let through = walk_on(&start.join(&f.path), &at).map(|w| w.through.into_iter().collect()).unwrap_or_default();
-                        by_md5.push(Md5Placement { shown, tail: end, want, at, through });
+                        by_md5.push(Md5Placement { shown, tail: end, want, at, by: start.join(&f.path), through });
                         continue;
                     }
                 }
                 // a file ingest read is placed already
                 if let Some(&i) = ending.iter().find(|&&i| *read_md5[i].get_or_insert_with(|| md5(read[i].1)) == want) {
-                    by_md5.push(Md5Placement { shown, tail: end, want, at: read[i].0.clone(), through: BTreeSet::new() });
+                    by_md5.push(Md5Placement { shown, tail: end, want, at: read[i].0.clone(), by: read[i].0.clone(), through: BTreeSet::new() });
                     continue;
                 }
                 match here {
@@ -1620,7 +1651,9 @@ fn count_outside(git: &Git, top: &Path, repo: &Repo, build: &BTreeSet<Vec<u8>>, 
     // untracked files git does not ignore, and files added to the index
     // that HEAD does not hold (review of 4d39dca)
     let others = git.ok(top, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?;
-    for rel in others.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+    // once each
+    let others: BTreeSet<&[u8]> = others.split(|b| *b == 0).filter(|r| !r.is_empty()).collect();
+    for rel in others {
         let rel = rel.strip_suffix(b"/").unwrap_or(rel);
         if !build.contains(rel) && !gitlinks.contains(rel) && !repo.tree.contains_key(rel) {
             n += 1;
@@ -1653,46 +1686,59 @@ fn git_ambiguous(git: &Git, top: &Path, repo: &Repo, prepared: &Prepared, req: &
     // as HEAD holds it: a regular file of HEAD's tree, byte for byte
     let as_head = |rel: &[u8], bytes: &[u8]| repo.tree.get(rel).is_some_and(|e| regular(e) && matches!(compare(bytes, &e.oid), Verdict::Same));
     let dirs = tree_dirs(&repo.tree);
-    // a name on the way to a file as `judge` finds it: as HEAD holds it, or
-    // one it says nothing of. A name in a submodule is judged there, not
-    // here, so it is not taken to be as HEAD holds it.
-    let name_as_head = |l: &Path| -> bool {
-        let Ok(rel) = l.strip_prefix(top) else { return true };
+    // a name on the way to a file as `judge` finds it: as HEAD holds it or
+    // one it says nothing of, changed, or a doubt or judged in a submodule,
+    // which is not known here
+    let name_standing = |l: &Path| -> Standing {
+        let Ok(rel) = l.strip_prefix(top) else { return Standing::Same };
         let rel = rel.as_os_str().as_bytes();
         if rel.is_empty() {
-            return true;
+            return Standing::Same;
         }
         if in_sub(rel) {
-            return false;
+            return Standing::Elsewhere;
         }
         let held = repo.tree.get(rel);
         let leaf = held.is_some_and(|e| e.mode != GITLINK);
+        let changed = |c: bool| if c { Standing::Changed } else { Standing::Same };
         match l.symlink_metadata() {
             Ok(m) if m.file_type().is_symlink() => match held {
-                Some(e) if e.mode == b"120000" => std::fs::read_link(l).is_ok_and(|t| matches!(blob_id(t.as_os_str().as_bytes(), e.oid.len() == 64), (id, false) if id == e.oid)),
-                Some(_) => false,
-                None => !dirs.contains(rel),
+                Some(e) if e.mode == b"120000" => match std::fs::read_link(l).map(|t| blob_id(t.as_os_str().as_bytes(), e.oid.len() == 64)) {
+                    Ok((id, false)) => changed(id != e.oid),
+                    _ => Standing::Elsewhere,
+                },
+                Some(_) => Standing::Changed,
+                None => changed(dirs.contains(rel)),
             },
-            Ok(m) if m.is_dir() => !leaf,
+            Ok(m) if m.is_dir() => changed(leaf),
             Ok(m) if m.is_file() => match held {
-                Some(e) => e.mode != b"120000",
-                None => !dirs.contains(rel),
+                Some(e) => changed(e.mode == b"120000"),
+                None => changed(dirs.contains(rel)),
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => !leaf,
-            _ => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => changed(leaf),
+            _ => Standing::Same,
         }
     };
-    // the file the build reads by `p` as HEAD holds it, and every link on
-    // the way there: what the record would say had the build read it by
-    // that name (review of 4d39dca)
-    let reads_as_head = |p: &Path, rel: &[u8], bytes: &[u8]| -> bool {
+    let links = |through: &mut dyn Iterator<Item = &PathBuf>| through.fold(Standing::Same, |s, l| s.and(name_standing(l)));
+    // the file the build reads by `p`, and every link on the way there:
+    // what the record would say had the build read it by that name
+    // (review of 4d39dca)
+    let reads = |p: &Path, rel: &[u8], bytes: &[u8]| -> Standing {
         let real = real_path(p);
         if real == p {
-            return as_head(rel, bytes);
+            return if as_head(rel, bytes) { Standing::Same } else { Standing::Changed };
         }
-        let Ok(r) = real.strip_prefix(top) else { return false };
-        let r = r.as_os_str().as_bytes();
-        !in_sub(r) && as_head(r, bytes) && resolve(p).through.iter().all(|l| name_as_head(l))
+        let file = match real.strip_prefix(top) {
+            Ok(r) if !in_sub(r.as_os_str().as_bytes()) => {
+                if as_head(r.as_os_str().as_bytes(), bytes) {
+                    Standing::Same
+                } else {
+                    Standing::Changed
+                }
+            }
+            _ => Standing::Elsewhere,
+        };
+        file.and(links(&mut resolve(p).through.iter()))
     };
     let named = |rel: &[u8]| Path::new(OsStr::from_bytes(rel)).file_name().is_some_and(|n| names.contains_key(&prepared.key(n)));
     // HEAD's files and links, the index's -- a file added and not committed
@@ -1710,15 +1756,15 @@ fn git_ambiguous(git: &Git, top: &Path, repo: &Repo, prepared: &Prepared, req: &
     // in one order, so the record is the same each time
     candidates.sort();
     candidates.dedup();
-    // the standing of each placed file, once, and how it is shown
-    let mut standing: HashMap<&Path, (String, Standing)> = HashMap::new();
+    // the standing of each placement, once, and how its file is shown
+    let mut standing: HashMap<usize, (String, Standing)> = HashMap::new();
     let mut spent = 0u64;
     for rel in candidates {
         let rel_path = Path::new(OsStr::from_bytes(&rel));
         let p = top.join(rel_path);
         // a link to the placed file is another name the build could have
         // read it by: only the placed file's own name is not another
-        let ids: Vec<usize> = prepared.could_name(&names, rel_path).into_iter().filter(|&i| prepared.by_md5[i].at != p).collect();
+        let ids: Vec<usize> = prepared.could_name(&names, rel_path).into_iter().filter(|&i| !prepared.placed_by(i, &p)).collect();
         if ids.is_empty() || in_sub(&rel) {
             continue;
         }
@@ -1737,31 +1783,31 @@ fn git_ambiguous(git: &Git, top: &Path, repo: &Repo, prepared: &Prepared, req: &
             return Err(format!("the files that end with their names hold more than {}", butterfly_model::limits::human(req.max_outside_bytes)));
         }
         let digest = bytes.as_deref().map(md5);
-        let here = bytes.as_deref().is_some_and(|b| reads_as_head(&p, &rel, b));
+        let here = bytes.as_deref().map(|b| reads(&p, &rel, b));
+        let through: BTreeSet<PathBuf> = resolve(&p).through.into_iter().collect();
         for i in ids {
             let m = &prepared.by_md5[i];
             if digest.is_some_and(|d| d != m.want) {
                 continue;
             }
-            let (shown, placed) = standing.entry(m.at.as_path()).or_insert_with(|| {
+            let (shown, placed) = standing.entry(i).or_insert_with(|| {
                 let Ok(rel) = m.at.strip_prefix(top) else { return (format!("{} (outside the working copy)", m.at.display()), Standing::Elsewhere) };
                 let rel = rel.as_os_str().as_bytes();
                 if in_sub(rel) {
                     return (format!("{} (in a submodule)", show(rel)), Standing::Elsewhere);
                 }
-                // as HEAD holds it, and so is every link the build went
-                // through to it
-                let same = read_file(&m.at, req.max_file_bytes).ok().flatten().is_some_and(|b| as_head(rel, &b)) && m.through.iter().all(|l| name_as_head(l));
-                (show(rel), if same { Standing::Same } else { Standing::Changed })
+                // with every link the build went through to it
+                let file = if read_file(&m.at, req.max_file_bytes).ok().flatten().is_some_and(|b| as_head(rel, &b)) { Standing::Same } else { Standing::Changed };
+                (show(rel), file.and(links(&mut m.through.iter())))
             });
             let other = if digest.is_some() { show(&rel) } else { format!("{} (unread)", show(&rel)) };
-            match placed.against(digest.map(|_| here)) {
+            match placed.against(here) {
                 Between::Alike => {}
                 Between::Differs => found.ambiguous.entry(i).or_insert_with(|| vec![shown.clone()]).push(other),
                 Between::BothChanged => {
                     let (shown_all, real_all) = found.also.entry(i).or_insert_with(|| (vec![shown.clone()], Vec::new()));
                     shown_all.push(other);
-                    real_all.push(real.clone());
+                    real_all.push((real.clone(), through.clone()));
                 }
             }
         }

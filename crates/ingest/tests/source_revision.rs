@@ -1483,7 +1483,103 @@ fn a_link_named_in_another_case_is_judged_where_the_file_system_ignores_case() {
         assert_eq!((r.state.clone(), changes(&r)), want, "{name}: {r:#?}");
         let r = run_recorded(&d, &app, &[(PathBuf::from(name), md5_of(b))]);
         assert_eq!((r.state.clone(), changes(&r)), want, "relative {name}: {r:#?}");
+        // the link it was placed by is not another file it could name
+        assert!(!r.notes.iter().any(|n| n.contains("more than one file")), "relative {name}: {:?}", r.notes);
     }
+}
+
+/// A relative name placed by a tracked link that now leads out of the
+/// working copy is not ambiguous with its own link: the link is judged.
+#[test]
+fn a_name_placed_by_a_link_out_of_the_working_copy_judges_the_link() {
+    let out = scratch("link-out-target").join("b.c");
+    let b = "int b(int x) {\n  return x * 5;\n}\n";
+    fs::write(&out, b).unwrap();
+    let d = repo_with("link-out", &[("src/a.c", "int a(void) {\n  return 1;\n}\n"), ("a2.c", "int a2;\n")]);
+    std::os::unix::fs::symlink("a2.c", d.join("link.c")).unwrap();
+    g(&d, &["add", "-A"]);
+    g(&d, &["commit", "-q", "-m", "link"]);
+    fs::remove_file(d.join("link.c")).unwrap();
+    std::os::unix::fs::symlink(&out, d.join("link.c")).unwrap();
+    let r = run_recorded(&d, &[d.join("src/a.c")], &[(PathBuf::from("link.c"), md5_of(b))]);
+    assert_eq!((r.state.clone(), changes(&r)), (SourceState::Modified, vec![("link.c".to_string(), Change::Content)]), "{r:#?}");
+}
+
+/// Each placement stands on the links of its own path, even where two
+/// place their names at one file; a copy whose standing is not known --
+/// reached by a link out of the working copy -- leaves the name ambiguous,
+/// not modified; and where both copies differ from the revision, the links
+/// on the way to the other are judged with it (review of the fix for
+/// 4d39dca).
+#[test]
+fn each_placement_and_each_copy_stands_on_its_own_links() {
+    let u = "#define U 1\n";
+    let d = repo_with("own-links", &[("src/a.c", "int a;\n"), ("vendor/util.h", u), ("old/util.h", "#define U 0\n"), ("a/inc/util.h", u)]);
+    std::os::unix::fs::symlink("old", d.join("inc")).unwrap();
+    g(&d, &["add", "-A"]);
+    g(&d, &["commit", "-q", "-m", "link"]);
+    fs::remove_file(d.join("inc")).unwrap();
+    std::os::unix::fs::symlink("vendor", d.join("inc")).unwrap();
+    write(&d, "b/vendor/util.h", u);
+    let read = [d.join("src/a.c"), d.join("vendor/util.h")];
+    let r = run_recorded(&d, &read, &[(PathBuf::from("inc/util.h"), md5_of(u)), (PathBuf::from("vendor/util.h"), md5_of(u))]);
+    assert!(matches!(r.state, SourceState::Unknown(_)) && changes(&r).is_empty(), "{r:#?}");
+
+    // a copy reached by an untracked link out of the working copy
+    let x = "int util(void) { return 2; }\n";
+    let out = scratch("own-links-out").join("util.c");
+    fs::write(&out, x).unwrap();
+    let d = repo_with("own-links-elsewhere", &[("src/app.c", "int app;\n"), ("util.c", "int util(void) { return 1; }\n")]);
+    write(&d, "util.c", x);
+    fs::create_dir_all(d.join("lib")).unwrap();
+    std::os::unix::fs::symlink(&out, d.join("lib/util.c")).unwrap();
+    let r = run_recorded(&d, &[d.join("src/app.c")], &[(PathBuf::from("util.c"), md5_of(x))]);
+    assert!(util_ambiguous(&r), "{r:#?}");
+
+    // both changed: the other by its retargeted link to a clean file
+    let d = repo_with("own-links-both", &[("src/app.c", "int app;\n"), ("util.c", "int util(void) { return 1; }\n"), ("clean.c", x), ("other.c", "int other;\n")]);
+    fs::create_dir_all(d.join("lib")).unwrap();
+    std::os::unix::fs::symlink("../other.c", d.join("lib/util.c")).unwrap();
+    g(&d, &["add", "-A"]);
+    g(&d, &["commit", "-q", "-m", "link"]);
+    write(&d, "util.c", x);
+    fs::remove_file(d.join("lib/util.c")).unwrap();
+    std::os::unix::fs::symlink("../clean.c", d.join("lib/util.c")).unwrap();
+    let r = run_recorded(&d, &[d.join("src/app.c")], &[(PathBuf::from("util.c"), md5_of(x))]);
+    assert_eq!((r.state.clone(), changes(&r)), (SourceState::Modified, vec![("lib/util.c".to_string(), Change::Content), ("util.c".to_string(), Change::Content)]), "{r:#?}");
+}
+
+/// A path the index holds at more than one stage -- an unmerged one, which
+/// HEAD does not hold -- is one change outside the build.
+#[test]
+fn an_unmerged_path_is_counted_outside_once() {
+    let d = repo_with("unmerged", &[("src/a.c", "int a;\n")]);
+    let base = g(&d, &["rev-parse", "--abbrev-ref", "HEAD"]).trim().to_string();
+    g(&d, &["checkout", "-q", "-b", "other"]);
+    write(&d, "new.c", "int x = 1;\n");
+    g(&d, &["add", "new.c"]);
+    g(&d, &["commit", "-q", "-m", "one"]);
+    g(&d, &["checkout", "-q", &base]);
+    write(&d, "new.c", "int x = 2;\n");
+    g(&d, &["add", "new.c"]);
+    g(&d, &["commit", "-q", "-m", "two"]);
+    // fails, with the conflict: run as `g` runs git, without its check
+    let _ = Command::new(git_exe())
+        .current_dir(&d)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &d)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+        .args(["merge", "-q", "other"])
+        .output();
+    assert!(g(&d, &["ls-files", "-u"]).lines().count() >= 2, "an add/add conflict");
+    let r = run(&d, &[d.join("src/a.c")], &[]);
+    assert_eq!(r.outside_build, Some(1), "{r:#?}");
 }
 
 /// The links on the path an MD5 placement was made by are judged only where

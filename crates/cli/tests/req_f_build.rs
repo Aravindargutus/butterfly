@@ -475,6 +475,39 @@ fn req_f_a_compile_that_links_obj_elsewhere_stops_the_build_before_the_next() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// The `.su` files are read by name after the build's last command: a
+/// command after the link -- here the compiler asked its version -- that
+/// puts a link where `obj` was stops the build before the evidence is
+/// written (review of the fix for 4d39dca).
+#[test]
+fn req_f_obj_linked_elsewhere_after_the_link_stops_the_build_before_the_evidence() {
+    if !clang_ready() {
+        return;
+    }
+    let d = scratch("obj-after-link");
+    let victim = d.join("victim");
+    let cfg = sources_project(&d, &[("a.c", "int a(void) { return 1; }\n"), ("b.c", "int a(void);\nint main(void) { return a() - 1; }\n")], "\"-g\"");
+    let cc = d.join("cc.sh");
+    std::fs::write(
+        &cc,
+        format!(
+            "#!/bin/sh\ncase \"$PWD:$*\" in */O0:*--version*) if [ -d obj ] && [ ! -L obj ]; then mv obj obj.real && cp -R obj.real '{0}' && ln -s '{0}' obj; fi;; esac\nexec clang \"$@\"\n",
+            victim.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&cc, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let text = std::fs::read_to_string(&cfg).unwrap().replace("cc = \"clang\"", &format!("cc = \"{}\"", cc.display()));
+    std::fs::write(&cfg, text).unwrap();
+    let o = build(&cfg, &[], &[]);
+    let e = stderr(&o);
+    assert!(victim.is_dir(), "the wrapper swapped obj: {e}");
+    assert!(!o.status.success(), "{e}");
+    assert!(e.contains("is no longer the directory the build made for the objects"), "{e}");
+    assert!(!d.join("variants/evidence-O0.json").exists(), "no evidence from the link's files");
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// REQ-F-BUILD-VARIANTS: "one instrumented build + run for coverage, then
 /// every `[[variant]]` in the TOML ... compiled, ingested" (README.md:1431-
 /// 1433), each to `<out_dir>/evidence-<name>.json` beside the config

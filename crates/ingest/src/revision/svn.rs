@@ -523,41 +523,53 @@ fn ambiguous(wc: &Wc, prepared: &super::Prepared, req: &Request) -> super::Ambig
         }
     };
     // a name on the way to a file as `judge_through` finds it: as svn holds
-    // it, or one it says nothing of. A name in a nested working copy is
-    // judged there, not here, so it is not taken to be as svn holds it.
-    let name_as_base = |l: &Path| -> bool {
-        let Ok(rel) = l.strip_prefix(&wc.root) else { return true };
+    // it or one it says nothing of, changed, or a doubt or judged in a
+    // nested working copy, which is not known here
+    let name_standing = |l: &Path| -> Standing {
+        let Ok(rel) = l.strip_prefix(&wc.root) else { return Standing::Same };
         let rel = rel.as_os_str().as_bytes();
         if rel.is_empty() {
-            return true;
+            return Standing::Same;
         }
         if nested_root(&wc.root, l, &mut HashMap::new()).is_some() {
-            return false;
+            return Standing::Elsewhere;
         }
         let file = wc.nodes.get(rel).is_some_and(|n| n.file || n.checksum.is_some());
         let item = wc.status.get(rel).map(|s| s.item.as_str());
+        let changed = |c: bool| if c { Standing::Changed } else { Standing::Same };
         match l.symlink_metadata() {
             Ok(m) if m.file_type().is_symlink() => match item.unwrap_or("normal") {
-                "unversioned" | "ignored" | "added" => true,
-                "incomplete" | "modified" | "replaced" | "obstructed" | "conflicted" | "deleted" => false,
-                _ => wc.nodes.get(rel).is_none_or(|n| n.file),
+                "unversioned" | "ignored" | "added" => Standing::Same,
+                "incomplete" | "deleted" => Standing::Elsewhere,
+                "modified" | "replaced" | "obstructed" | "conflicted" => Standing::Changed,
+                _ => changed(wc.nodes.get(rel).is_some_and(|n| !n.file)),
             },
-            Ok(m) if m.is_dir() => !file,
-            Ok(m) if m.is_file() => !matches!(item, Some("obstructed" | "replaced" | "conflicted")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => !file,
-            _ => true,
+            Ok(m) if m.is_dir() => changed(file),
+            Ok(m) if m.is_file() => changed(matches!(item, Some("obstructed" | "replaced" | "conflicted"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => changed(file),
+            _ => Standing::Same,
         }
     };
-    // the file the build reads by `p` as svn holds it, and every link on
-    // the way there: a versioned link is as svn holds it only where the
-    // file it leads to is too (review of 4d39dca)
-    let reads_as_base = |p: &Path, rel: &[u8], bytes: &[u8]| -> bool {
+    let links = |through: &mut dyn Iterator<Item = &PathBuf>| through.fold(Standing::Same, |s, l| s.and(name_standing(l)));
+    // the file the build reads by `p`, and every link on the way there: a
+    // versioned link is as svn holds it only where the file it leads to is
+    // too (review of 4d39dca)
+    let reads = |p: &Path, rel: &[u8], bytes: &[u8]| -> Standing {
         let real = super::real_path(p);
         if real == p {
-            return as_base(rel, bytes);
+            return if as_base(rel, bytes) { Standing::Same } else { Standing::Changed };
         }
-        let Ok(r) = real.strip_prefix(&wc.root) else { return false };
-        nested_root(&wc.root, &real, &mut HashMap::new()).is_none() && as_base(r.as_os_str().as_bytes(), bytes) && super::resolve(p).through.iter().all(|l| name_as_base(l))
+        let file = match real.strip_prefix(&wc.root) {
+            Ok(r) if nested_root(&wc.root, &real, &mut HashMap::new()).is_none() => {
+                if as_base(r.as_os_str().as_bytes(), bytes) {
+                    Standing::Same
+                } else {
+                    Standing::Changed
+                }
+            }
+            _ => Standing::Elsewhere,
+        };
+        file.and(links(&mut super::resolve(p).through.iter()))
     };
     let mut candidates: Vec<Vec<u8>> = wc.nodes.iter().filter(|(rel, n)| n.file && named(rel)).map(|(rel, _)| rel.clone()).collect();
     let mut walked = 0usize;
@@ -591,8 +603,8 @@ fn ambiguous(wc: &Wc, prepared: &super::Prepared, req: &Request) -> super::Ambig
     // in one order, so the record is the same each time
     candidates.sort();
     candidates.dedup();
-    // the standing of each placed file, once, and how it is shown
-    let mut standing: HashMap<&Path, (String, Standing)> = HashMap::new();
+    // the standing of each placement, once, and how its file is shown
+    let mut standing: HashMap<usize, (String, Standing)> = HashMap::new();
     let mut spent = 0u64;
     for rel in candidates {
         let rel_path = Path::new(OsStr::from_bytes(&rel));
@@ -600,7 +612,7 @@ fn ambiguous(wc: &Wc, prepared: &super::Prepared, req: &Request) -> super::Ambig
         let real = super::real_path(&p);
         // a link to the placed file is another name the build could have
         // read it by: only the placed file's own name is not another
-        let ids: Vec<usize> = prepared.could_name(&names, rel_path).into_iter().filter(|&i| prepared.by_md5[i].at != p).collect();
+        let ids: Vec<usize> = prepared.could_name(&names, rel_path).into_iter().filter(|&i| !prepared.placed_by(i, &p)).collect();
         if ids.is_empty() {
             continue;
         }
@@ -618,20 +630,20 @@ fn ambiguous(wc: &Wc, prepared: &super::Prepared, req: &Request) -> super::Ambig
             return Err(format!("the files that end with their names hold more than {}", butterfly_model::limits::human(req.max_outside_bytes)));
         }
         let digest = bytes.as_deref().map(super::md5);
-        let here = bytes.as_deref().is_some_and(|b| reads_as_base(&p, &rel, b));
+        let here = bytes.as_deref().map(|b| reads(&p, &rel, b));
+        let through: BTreeSet<PathBuf> = super::resolve(&p).through.into_iter().collect();
         for i in ids {
             let m = &prepared.by_md5[i];
             if digest.is_some_and(|d| d != m.want) {
                 continue;
             }
-            let (shown, placed) = standing.entry(m.at.as_path()).or_insert_with(|| {
+            let (shown, placed) = standing.entry(i).or_insert_with(|| {
                 let Ok(rel) = m.at.strip_prefix(&wc.root) else { return (format!("{} (outside the working copy)", m.at.display()), Standing::Elsewhere) };
                 let rel = rel.as_os_str().as_bytes();
                 let versioned = wc.nodes.get(rel).is_some_and(|n| n.file);
-                // as svn holds it, and so is every link the build went
-                // through to it
-                if versioned && read_file(&m.at, req.max_file_bytes).ok().flatten().is_some_and(|b| as_base(rel, &b)) && m.through.iter().all(|l| name_as_base(l)) {
-                    (show_rel(rel), Standing::Same)
+                // with every link the build went through to it
+                if versioned && read_file(&m.at, req.max_file_bytes).ok().flatten().is_some_and(|b| as_base(rel, &b)) {
+                    (show_rel(rel), links(&mut m.through.iter()))
                 } else if versioned || unversioned(rel) {
                     (show_rel(rel), Standing::Changed)
                 } else {
@@ -641,13 +653,13 @@ fn ambiguous(wc: &Wc, prepared: &super::Prepared, req: &Request) -> super::Ambig
                 }
             });
             let other = if digest.is_some() { show_rel(&rel) } else { format!("{} (unread)", show_rel(&rel)) };
-            match placed.against(digest.map(|_| here)) {
+            match placed.against(here) {
                 Between::Alike => {}
                 Between::Differs => found.ambiguous.entry(i).or_insert_with(|| vec![shown.clone()]).push(other),
                 Between::BothChanged => {
                     let (shown_all, real_all) = found.also.entry(i).or_insert_with(|| (vec![shown.clone()], Vec::new()));
                     shown_all.push(other);
-                    real_all.push(real.clone());
+                    real_all.push((real.clone(), through.clone()));
                 }
             }
         }

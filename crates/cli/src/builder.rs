@@ -499,6 +499,9 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
         // the `.su` files this variant's own compiles wrote; nothing else in
         // `vdir/obj` is read (#328 review)
         let mut unit_su = Vec::new();
+        // the directory the objects and their `.su` files are in, held: the
+        // `.su` files are read by name, by ingest, after more commands run
+        let mut obj_held: Option<butterfly_ingest::fsauth::HeldDir> = None;
         match kind {
             "clang" | "gcc" | "rustc" => {
                 let cc = if cfg.compiler.cc.is_empty() { default_cc(kind) } else { cfg.compiler.cc.clone() };
@@ -520,7 +523,9 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
                     argv.push(exe.clone());
                     run("variant build", Cwd::Held(&vheld), &argv, &[])?;
                 } else {
-                    unit_su = compile_and_link(&cc, &flags, &sources, &vheld, &exe, &|| still(&[&vheld]))?;
+                    let (su, obj) = compile_and_link(&cc, &flags, &sources, &vheld, &exe, &|| still(&[&vheld]))?;
+                    unit_su = su;
+                    obj_held = Some(obj);
                 }
             }
             _ => {
@@ -596,6 +601,11 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
         // read by name: still the directories checked, or the evidence is
         // of another build's files
         still(&[&vheld])?;
+        if let Some(obj) = &obj_held {
+            if !vheld.holds(std::ffi::OsStr::new(OBJ_DIR), obj) {
+                bail!("{} is no longer the directory the build made for the objects: a command it ran replaced it.", obj.path().display());
+            }
+        }
         ev.provenance.caveats.insert(0, format!("EXPLORATORY BUILD: variant `{}` was compiled by `butterfly build`, not by the configuration-controlled build. Use it to understand the optimiser; it is not certification evidence.", v.name));
         let ev_path = crate::publish_output(&held_out, &format!("evidence-{}.json", v.name), serde_json::to_string(&ev)?.as_bytes())?;
         eprintln!("  wrote {}  ({} instr, {} gaps)", ev_path.display(), ev.summary.instructions_total, ev.summary.gaps_total);
@@ -692,7 +702,14 @@ const OBJ_DIR: &str = "obj";
 /// relative to it, so a link put where the directory was cannot move an
 /// object, the executable or its dSYM bundle into the link's target
 /// (review of 30e4bed).
-fn compile_and_link(cc: &str, flags: &[String], sources: &[String], vheld: &butterfly_ingest::fsauth::HeldDir, exe: &str, still: &dyn Fn() -> Result<()>) -> Result<Vec<PathBuf>> {
+fn compile_and_link(
+    cc: &str,
+    flags: &[String],
+    sources: &[String],
+    vheld: &butterfly_ingest::fsauth::HeldDir,
+    exe: &str,
+    still: &dyn Fn() -> Result<()>,
+) -> Result<(Vec<PathBuf>, butterfly_ingest::fsauth::HeldDir)> {
     let vdir = vheld.path();
     let obj = fresh_obj_dir(vheld)?;
     // after each command, before the next: the variant directory and its
@@ -736,10 +753,12 @@ fn compile_and_link(cc: &str, flags: &[String], sources: &[String], vheld: &butt
     if mach_o && flags.iter().any(|f| f.starts_with("-g") && f != "-g0") {
         let (prog, args) = split_cmd(cc).split_first().map(|(p, a)| (p.clone(), a.to_vec())).unwrap_or_default();
         let dsymutil = probe(&prog, &args, &["-print-prog-name=dsymutil"], vdir).filter(|p| Path::new(p).is_absolute()).unwrap_or_else(|| "dsymutil".into());
+        // the probe ran the compiler too
+        checked()?;
         run("dsymutil", Cwd::Held(vheld), &[dsymutil, exe.into()], &[])?;
         checked()?;
     }
-    Ok(su)
+    Ok((su, obj))
 }
 
 /// `<index>-<stem>.o`: unique for every index, whatever the stems are.
