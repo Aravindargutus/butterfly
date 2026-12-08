@@ -1676,3 +1676,37 @@ fn a_dotdot_in_a_placed_name_is_no_link_to_another_name() {
     assert_eq!((r.state.clone(), changes(&r)), (SourceState::Modified, vec![("util.h".to_string(), Change::Content)]), "{r:#?}");
     assert!(!r.notes.iter().any(|n| n.contains("more than one file") || n.contains("through a link")), "{:?}", r.notes);
 }
+
+/// A `..` in the name a link placed a file by is taken before the link is
+/// compared: the link the name ends with is the placement's own, not
+/// another file that ends with it (review of the fix for 4d39dca).
+#[test]
+fn a_dotdot_before_the_link_a_name_was_placed_by_is_resolved() {
+    let u = "int util(void) { return 1; }\n";
+    let out = scratch("dotdot-link-target").join("util.c");
+    fs::write(&out, u).unwrap();
+    let d = repo_with("dotdot-link", &[("src/app.c", "int app;\n")]);
+    std::os::unix::fs::symlink(&out, d.join("util.c")).unwrap();
+    g(&d, &["add", "-A"]);
+    g(&d, &["commit", "-q", "-m", "link"]);
+    let r = run_recorded(&d, &[d.join("src/app.c")], &[(PathBuf::from("src/../util.c"), md5_of(u))]);
+    assert_eq!(r.state, SourceState::Clean, "{r:#?}");
+    assert!(!r.notes.iter().any(|n| n.contains("more than one file")), "{:?}", r.notes);
+}
+
+/// Where the file system ignores case, the file a `..` placed a name at is
+/// the placement's own in whichever case it is spelled on disk (review of
+/// the fix for 4d39dca).
+#[test]
+fn a_placed_file_in_another_case_is_its_own_where_case_is_ignored() {
+    let u = "#define U 1\n";
+    let d = repo_with("dotdot-case", &[("src/app.c", "int app;\n"), ("util.h", u)]);
+    fs::rename(d.join("util.h"), d.join("Util.h")).unwrap();
+    if !d.join("util.h").exists() {
+        // case is told apart here
+        return;
+    }
+    let r = run_recorded(&d, &[d.join("src/app.c")], &[(PathBuf::from("src/../util.h"), md5_of(u))]);
+    assert!(!matches!(&r.state, SourceState::Unknown(why) if why.contains("more than one file")), "{r:#?}");
+    assert!(!r.notes.iter().any(|n| n.contains("more than one file")), "{:?}", r.notes);
+}

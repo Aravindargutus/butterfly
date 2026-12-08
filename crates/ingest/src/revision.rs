@@ -436,7 +436,7 @@ impl<'a> Prepared<'a> {
         let fold = |q: &Path| if self.fold { q.to_string_lossy().to_lowercase() } else { q.to_string_lossy().into_owned() };
         // the file it was placed at is its own name only where no link was
         // on the way: past one, the file's own name is another
-        fold(&m.by) == fold(p) || (!m.linked && m.at == p)
+        fold(&m.by) == fold(p) || (!m.linked && fold(&m.at) == fold(p))
     }
 
     /// How a placement is shown among the files it could be: by the file
@@ -768,7 +768,7 @@ fn prepare<'a>(req: &Request<'a>, fold: bool) -> Prepared<'a> {
                         // judged only if the placement stands
                         let through: BTreeSet<PathBuf> = walk_on(&start.join(&f.path), &at).map(|w| w.through.into_iter().collect()).unwrap_or_default();
                         let linked = through.iter().any(|t| t.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()));
-                        by_md5.push(Md5Placement { shown, tail: end, want, at, by: start.join(&f.path).components().collect(), through, linked });
+                        by_md5.push(Md5Placement { shown, tail: end, want, at, by: named_by(&start.join(&f.path)), through, linked });
                         continue;
                     }
                 }
@@ -895,6 +895,27 @@ fn resolve(p: &Path) -> Walked {
         }
     }
     Walked { at: cur, through, lost }
+}
+
+/// The path a name names before its last component is followed: each `..`
+/// taken as the kernel takes it -- the parent of a directory, or of where a
+/// link to one leads -- and every other component as written, so a link
+/// the name ends with is itself, not where it leads.
+fn named_by(name: &Path) -> PathBuf {
+    let mut cur = PathBuf::new();
+    for c in name.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if cur.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+                    cur = cur.canonicalize().unwrap_or_else(|_| cur.clone());
+                }
+                cur.pop();
+            }
+            c => cur.push(c),
+        }
+    }
+    cur
 }
 
 /// Whether a link leads to no file: to a directory or other non-file, or
