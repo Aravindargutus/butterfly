@@ -1331,9 +1331,9 @@ fn a_replaced_file_is_judged_by_the_recorded_md5_first() {
     assert_eq!((r.state.clone(), changes(&r)), (SourceState::Modified, vec![("util.c".to_string(), Change::NotInRevision)]), "{r:#?}");
 }
 
-/// A versioned link that cannot be followed for want of permission may lead
-/// to the placed file's content: it is judged unread, not passed over
-/// (review of the fix for 4d39dca).
+/// A link that cannot be followed for want of permission, versioned or
+/// not, may lead to the placed file's content: it is judged unread, not
+/// passed over (review of the fix for 4d39dca).
 #[test]
 fn a_link_that_cannot_be_followed_leaves_the_name_ambiguous() {
     use std::os::unix::fs::PermissionsExt;
@@ -1341,14 +1341,21 @@ fn a_link_that_cannot_be_followed_leaves_the_name_ambiguous() {
     let out = scratch("svn-link-eacces-target");
     fs::create_dir_all(out.join("locked")).unwrap();
     fs::write(out.join("locked/util.c"), util).unwrap();
-    let Some(fx) = with_link("link-eacces", &out.join("locked/util.c").to_string_lossy()) else { return };
-    let d = &fx.wc;
-    fs::set_permissions(out.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
-    // run as root, permission does not stop it
-    let stopped = fs::metadata(d.join("lib/util.c")).is_err();
-    let r = run_recorded(d, &[d.join("src/app.c")], &[(PathBuf::from("util.c"), md5_of(util))]);
-    fs::set_permissions(out.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
-    if stopped {
-        assert!(matches!(&r.state, SourceState::Unknown(why) if why.contains("lib/util.c (unread)")), "{r:#?}");
+    let target = out.join("locked/util.c");
+    let versioned = with_link("link-eacces", &target.to_string_lossy());
+    let unversioned = repo_with("link-eacces-unversioned", &[("src/app.c", "int app(void) { return 0; }\n"), ("util.c", util), ("lib/keep", "k\n")]);
+    for fx in [versioned, unversioned].into_iter().flatten() {
+        let d = &fx.wc;
+        if d.join("lib/util.c").symlink_metadata().is_err() {
+            std::os::unix::fs::symlink(&target, d.join("lib/util.c")).unwrap();
+        }
+        fs::set_permissions(out.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        // run as root, permission does not stop it
+        let stopped = fs::metadata(d.join("lib/util.c")).is_err();
+        let r = run_recorded(d, &[d.join("src/app.c")], &[(PathBuf::from("util.c"), md5_of(util))]);
+        fs::set_permissions(out.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        if stopped {
+            assert!(matches!(&r.state, SourceState::Unknown(why) if why.contains("lib/util.c (unread)")), "{}: {r:#?}", d.display());
+        }
     }
 }

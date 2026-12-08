@@ -581,8 +581,9 @@ fn ambiguous(wc: &Wc, prepared: &super::Prepared, req: &Request) -> super::Ambig
         while let Some(p) = stack.pop() {
             let Ok(m) = p.symlink_metadata() else { continue };
             // a link to a file is a file the build could have read through
-            // it; a link to a directory is not followed, as git does not
-            if m.is_file() || (m.file_type().is_symlink() && p.metadata().is_ok_and(|t| t.is_file())) {
+            // it, and one that cannot be followed may be; a link to a
+            // directory is not followed, as git does not
+            if m.is_file() || (m.file_type().is_symlink() && !super::names_no_file(&p)) {
                 if let Ok(r) = p.strip_prefix(&wc.root) {
                     let r = r.as_os_str().as_bytes();
                     if named(r) {

@@ -1663,3 +1663,16 @@ fn a_link_that_cannot_be_followed_leaves_the_name_ambiguous() {
         assert!(util_ambiguous(&r) && matches!(&r.state, SourceState::Unknown(why) if why.contains("lib/util.c (unread)")), "{r:#?}");
     }
 }
+
+/// A `..` in a name leaves a directory on the way, which is no link: the
+/// file it lands on is the placement's own, not another file that ends
+/// with the name (review of the fix for 4d39dca).
+#[test]
+fn a_dotdot_in_a_placed_name_is_no_link_to_another_name() {
+    let d = repo_with("placed-dotdot", &[("src/app.c", "int app;\n"), ("util.h", "#define U 0\n")]);
+    let u = "#define U 1\n";
+    write(&d, "util.h", u);
+    let r = run_recorded(&d, &[d.join("src/app.c")], &[(PathBuf::from("src/../util.h"), md5_of(u))]);
+    assert_eq!((r.state.clone(), changes(&r)), (SourceState::Modified, vec![("util.h".to_string(), Change::Content)]), "{r:#?}");
+    assert!(!r.notes.iter().any(|n| n.contains("more than one file") || n.contains("through a link")), "{:?}", r.notes);
+}

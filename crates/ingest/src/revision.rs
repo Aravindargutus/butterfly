@@ -262,6 +262,9 @@ struct Md5Placement {
     /// ([`Walked::through`]): judged with the file only where the placement
     /// stands, not where it is withdrawn ([`Prepared::placed_through`]).
     through: BTreeSet<PathBuf>,
+    /// Whether a link is among them: the directories a `..` left are on the
+    /// way too, and are no link.
+    linked: bool,
 }
 
 /// An absolute name with a `..` after a name that no directory is at now
@@ -433,7 +436,7 @@ impl<'a> Prepared<'a> {
         let fold = |q: &Path| if self.fold { q.to_string_lossy().to_lowercase() } else { q.to_string_lossy().into_owned() };
         // the file it was placed at is its own name only where no link was
         // on the way: past one, the file's own name is another
-        fold(&m.by) == fold(p) || (m.through.is_empty() && m.at == p)
+        fold(&m.by) == fold(p) || (!m.linked && m.at == p)
     }
 
     /// How a placement is shown among the files it could be: by the file
@@ -442,7 +445,7 @@ impl<'a> Prepared<'a> {
     fn shown_as(&self, i: usize, top: &Path, at: &str) -> String {
         let m = &self.by_md5[i];
         match m.by.strip_prefix(top) {
-            Ok(by) if !m.through.is_empty() => format!("{} (through a link, at {at})", by.display()),
+            Ok(by) if m.linked => format!("{} (through a link, at {at})", by.display()),
             _ => at.to_string(),
         }
     }
@@ -763,14 +766,15 @@ fn prepare<'a>(req: &Request<'a>, fold: bool) -> Prepared<'a> {
                         // placed at that path from the source root: the
                         // names on it are the ones the build went through,
                         // judged only if the placement stands
-                        let through = walk_on(&start.join(&f.path), &at).map(|w| w.through.into_iter().collect()).unwrap_or_default();
-                        by_md5.push(Md5Placement { shown, tail: end, want, at, by: start.join(&f.path).components().collect(), through });
+                        let through: BTreeSet<PathBuf> = walk_on(&start.join(&f.path), &at).map(|w| w.through.into_iter().collect()).unwrap_or_default();
+                        let linked = through.iter().any(|t| t.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()));
+                        by_md5.push(Md5Placement { shown, tail: end, want, at, by: start.join(&f.path).components().collect(), through, linked });
                         continue;
                     }
                 }
                 // a file ingest read is placed already
                 if let Some(&i) = ending.iter().find(|&&i| *read_md5[i].get_or_insert_with(|| md5(read[i].1)) == want) {
-                    by_md5.push(Md5Placement { shown, tail: end, want, at: read[i].0.clone(), by: read[i].0.clone(), through: BTreeSet::new() });
+                    by_md5.push(Md5Placement { shown, tail: end, want, at: read[i].0.clone(), by: read[i].0.clone(), through: BTreeSet::new(), linked: false });
                     continue;
                 }
                 match here {
