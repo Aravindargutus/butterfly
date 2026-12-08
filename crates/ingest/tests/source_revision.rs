@@ -1727,3 +1727,27 @@ fn a_dotdot_after_a_link_leaves_the_file_it_lands_on_another_name() {
     let r = run_recorded(&d, &[d.join("src/app.c")], &[(PathBuf::from("inc/../util.c"), md5_of(u))]);
     assert!(matches!(&r.state, SourceState::Unknown(why) if why.starts_with("inc/../util.c (inc/../util.c (through a link, at lib/util.c), lib/util.c)")), "{r:#?}");
 }
+
+/// A name placed through a link out of the working copy is shown by the
+/// link's full path, not by the file it leads to twice (review of the fix
+/// for 4d39dca).
+#[test]
+fn a_placement_through_a_link_out_of_the_working_copy_is_shown_by_it() {
+    let u = "int util(void) { return 1; }\n";
+    let outer = scratch("shown-out");
+    let d = outer.join("repo");
+    fs::create_dir_all(&d).unwrap();
+    for (rel, text) in [("src/app.c", "int app;\n"), ("lib/util.c", u), ("old/util.c", "int old;\n")] {
+        write(&d, rel, text);
+    }
+    g(&d, &["init", "-q"]);
+    std::os::unix::fs::symlink("old", d.join("inc")).unwrap();
+    g(&d, &["add", "-A"]);
+    g(&d, &["commit", "-q", "-m", "init"]);
+    fs::remove_file(d.join("inc")).unwrap();
+    std::os::unix::fs::symlink("lib", d.join("inc")).unwrap();
+    std::os::unix::fs::symlink(d.join("inc/util.c"), outer.join("util.c")).unwrap();
+    let r = run_recorded(&d, &[d.join("src/app.c")], &[(PathBuf::from("../util.c"), md5_of(u))]);
+    let by = format!("{} (through a link, at lib/util.c)", outer.join("util.c").display());
+    assert!(matches!(&r.state, SourceState::Unknown(why) if why.contains(&by)), "{r:#?}");
+}

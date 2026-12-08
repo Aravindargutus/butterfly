@@ -444,10 +444,13 @@ impl<'a> Prepared<'a> {
     /// placed by first, as the file's own name may be another of them.
     fn shown_as(&self, i: usize, top: &Path, at: &str) -> String {
         let m = &self.by_md5[i];
-        match m.by.strip_prefix(top) {
-            Ok(by) if m.linked => format!("{} (through a link, at {at})", by.display()),
-            _ => at.to_string(),
+        if !m.linked {
+            return at.to_string();
         }
+        // from the working copy's top where it is in it, and in full where
+        // it is not
+        let by = m.by.strip_prefix(top).unwrap_or(&m.by);
+        format!("{} (through a link, at {at})", by.display())
     }
 
     /// A file name as names are matched: in lower case where case is not
