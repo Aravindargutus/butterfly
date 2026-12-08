@@ -1417,3 +1417,94 @@ fn ingest_judges_the_file_the_build_read_and_names_images_whose_tables_it_did_no
         "{caveats:?}"
     );
 }
+
+/// Whether the record is the ambiguity doubt for `util.c`.
+fn util_ambiguous(r: &SourceRevision) -> bool {
+    matches!(&r.state, SourceState::Unknown(why) if why.starts_with("util.c (util.c, ") && why.contains("more than one file that ends with it could be the one the build read"))
+}
+
+/// Another name a placed file could have been read by is judged as the
+/// build would have read it (review of 4d39dca): a file added to the index
+/// and not committed, a tracked link whose target was edited, and a tracked
+/// link retargeted at the placed file each give another record than the
+/// placed file, so the placement is ambiguous, not clean.
+#[test]
+fn another_name_a_placed_file_could_be_read_by_is_judged_by_what_it_leads_to() {
+    let util = "int util(void) { return 1; }\n";
+    let app = "int app(void) { return 0; }\n";
+    let named = [(PathBuf::from("util.c"), md5_of(util))];
+    // added to the index, not committed
+    let d = repo_with("other-name-staged", &[("src/app.c", app), ("util.c", util)]);
+    write(&d, "vendor/util.c", util);
+    g(&d, &["add", "vendor/util.c"]);
+    let r = run_recorded(&d, &[d.join("src/app.c")], &named);
+    assert!(util_ambiguous(&r), "{r:#?}");
+    // and counted outside the build where the build did not use it
+    assert_eq!(run(&d, &[d.join("src/app.c"), d.join("util.c")], &[]).outside_build, Some(1));
+    // a tracked link to another file
+    let d = repo_with("other-name-link", &[("src/app.c", app), ("util.c", util), ("other.c", "int other;\n")]);
+    fs::create_dir_all(d.join("lib")).unwrap();
+    std::os::unix::fs::symlink("../other.c", d.join("lib/util.c")).unwrap();
+    g(&d, &["add", "-A"]);
+    g(&d, &["commit", "-q", "-m", "link"]);
+    let r = run_recorded(&d, &[d.join("src/app.c")], &named);
+    assert_eq!(r.state, SourceState::Clean, "the link leads to another content: {r:#?}");
+    // its target edited to the placed file's content
+    write(&d, "other.c", util);
+    let r = run_recorded(&d, &[d.join("src/app.c")], &named);
+    assert!(util_ambiguous(&r), "{r:#?}");
+    // retargeted at the placed file
+    write(&d, "other.c", "int other;\n");
+    fs::remove_file(d.join("lib/util.c")).unwrap();
+    std::os::unix::fs::symlink("../util.c", d.join("lib/util.c")).unwrap();
+    let r = run_recorded(&d, &[d.join("src/app.c")], &named);
+    assert!(util_ambiguous(&r), "{r:#?}");
+}
+
+/// A link the build named in another case than the working copy lists it
+/// is judged as the link it is, where the file system ignores case (review
+/// of 4d39dca).
+#[test]
+fn a_link_named_in_another_case_is_judged_where_the_file_system_ignores_case() {
+    let b = "int b(int x) {\n  return x * 5;\n}\n";
+    let d = repo_with("link-case", &[("src/a.c", "int a(void) {\n  return 1;\n}\n"), ("a2.c", "int a2;\n"), ("b.c", b)]);
+    if !d.join("SRC").exists() {
+        return;
+    }
+    std::os::unix::fs::symlink("a2.c", d.join("link.c")).unwrap();
+    g(&d, &["add", "-A"]);
+    g(&d, &["commit", "-q", "-m", "link"]);
+    fs::remove_file(d.join("link.c")).unwrap();
+    std::os::unix::fs::symlink("b.c", d.join("link.c")).unwrap();
+    let app = [d.join("src/a.c")];
+    let want = (SourceState::Modified, vec![("link.c".to_string(), Change::Content)]);
+    for name in ["link.c", "LINK.c"] {
+        let r = run(&d, &app, &[d.join(name)]);
+        assert_eq!((r.state.clone(), changes(&r)), want, "{name}: {r:#?}");
+        let r = run_recorded(&d, &app, &[(PathBuf::from(name), md5_of(b))]);
+        assert_eq!((r.state.clone(), changes(&r)), want, "relative {name}: {r:#?}");
+    }
+}
+
+/// The links on the path an MD5 placement was made by are judged only where
+/// it stands: where it is not checked, they are not, even with the file
+/// judged by another name (review of 4d39dca). Where it stands, and another
+/// copy is untracked, both are judged.
+#[test]
+fn a_placements_links_are_judged_only_where_it_stands() {
+    let u = "#define U 1\n";
+    let d = repo_with("placement-links", &[("src/a.c", "int a;\n"), ("vendor/util.h", u), ("old/util.h", "#define U 0\n")]);
+    std::os::unix::fs::symlink("old", d.join("inc")).unwrap();
+    g(&d, &["add", "-A"]);
+    g(&d, &["commit", "-q", "-m", "link"]);
+    fs::remove_file(d.join("inc")).unwrap();
+    std::os::unix::fs::symlink("vendor", d.join("inc")).unwrap();
+    write(&d, "x/inc/util.h", u);
+    let read = [d.join("src/a.c"), d.join("vendor/util.h")];
+    let named = [(PathBuf::from("inc/util.h"), md5_of(u))];
+    let r = run_recorded_with(&d, &read, &named, |q| q.max_walk_entries = 0);
+    assert!(matches!(r.state, SourceState::Unknown(_)) && changes(&r).is_empty(), "{r:#?}");
+    let r = run_recorded(&d, &read, &named);
+    assert_eq!((r.state.clone(), changes(&r)), (SourceState::Modified, vec![("inc".to_string(), Change::Content), ("x/inc/util.h".to_string(), Change::NotInRevision)]), "{r:#?}");
+    assert_eq!(run_recorded(&d, &read, &[]).state, SourceState::Clean);
+}

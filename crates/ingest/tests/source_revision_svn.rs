@@ -1267,3 +1267,66 @@ fn images_whose_line_tables_were_not_read_leave_the_record_unknown() {
     let r = inspect_req(d, &app, &[], |q| q.unread_lines = vec![("/out/img".into(), "there are none".into())]);
     assert_eq!((r.state.clone(), changes(&r)), (SourceState::Modified, vec![("src/a.c".to_string(), Change::Content)]), "{r:#?}");
 }
+
+/// A working copy with a versioned link `lib/util.c -> target`.
+fn with_link(tag: &str, target: &str) -> Option<Fx> {
+    let fx = repo_with(tag, &[("src/app.c", "int app(void) { return 0; }\n"), ("util.c", "int util(void) { return 1; }\n"), ("other.c", "int other;\n"), ("lib/keep", "k\n")])?;
+    std::os::unix::fs::symlink(target, fx.wc.join("lib/util.c")).unwrap();
+    fx.svn(&["add", "-q", "lib/util.c"]);
+    fx.svn(&["commit", "-q", "-m", "link"]);
+    fx.svn(&["update", "-q"]);
+    Some(fx)
+}
+
+/// A versioned link is another name a placed file could have been read by,
+/// judged by where it leads: its target edited to the placed file's content,
+/// or the link retargeted at the placed file, gives another record, so the
+/// placement is ambiguous, not clean (review of 4d39dca).
+#[test]
+fn a_versioned_link_a_placed_file_could_be_read_by_is_judged_by_what_it_leads_to() {
+    let util = "int util(void) { return 1; }\n";
+    let ambiguous = |r: &SourceRevision| matches!(&r.state, SourceState::Unknown(why) if why.starts_with("util.c (util.c, lib/util.c)"));
+    let Some(fx) = with_link("link-target", "../other.c") else { return };
+    let d = &fx.wc;
+    let app = [d.join("src/app.c")];
+    let named = [(PathBuf::from("util.c"), md5_of(util))];
+    assert_eq!(run_recorded(d, &app, &named).state, SourceState::Clean, "the link leads to another content");
+    write(d, "other.c", util);
+    let r = run_recorded(d, &app, &named);
+    assert!(ambiguous(&r), "{r:#?}");
+    write(d, "other.c", "int other;\n");
+    fs::remove_file(d.join("lib/util.c")).unwrap();
+    std::os::unix::fs::symlink("../util.c", d.join("lib/util.c")).unwrap();
+    let r = run_recorded(d, &app, &named);
+    assert!(ambiguous(&r), "{r:#?}");
+}
+
+/// A link scheduled for deletion and kept is not taken as svn holds it:
+/// svn status says nothing of where it points (review of 4d39dca).
+#[test]
+fn a_link_scheduled_for_deletion_is_a_doubt() {
+    let Some(fx) = with_link("link-deleted", "../other.c") else { return };
+    let d = &fx.wc;
+    fx.svn(&["rm", "-q", "--keep-local", "lib/util.c"]);
+    fs::remove_file(d.join("lib/util.c")).unwrap();
+    std::os::unix::fs::symlink("../util.c", d.join("lib/util.c")).unwrap();
+    let r = run(d, &[d.join("src/app.c")], &[d.join("lib/util.c")]);
+    assert!(unknown_reason(&r).contains("lib/util.c is a link scheduled for deletion"), "{r:#?}");
+}
+
+/// A file replaced since the build is judged by the MD5 the line tables
+/// record first, as an edited one is: the build read the revision's.
+#[test]
+fn a_replaced_file_is_judged_by_the_recorded_md5_first() {
+    let util = "int util(void) { return 1; }\n";
+    let Some(fx) = repo_with("replaced-md5", &[("src/app.c", "int app(void) { return 0; }\n"), ("util.c", util)]) else { return };
+    let d = &fx.wc;
+    fx.svn(&["rm", "-q", "util.c"]);
+    write(d, "util.c", "int util(void) { return 42; }\n");
+    fx.svn(&["add", "-q", "util.c"]);
+    let r = run_recorded(d, &[d.join("src/app.c")], &[(d.join("util.c"), md5_of(util))]);
+    assert!(unknown_reason(&r).starts_with("util.c: the line tables record an MD5 for it that the file there has not"), "{r:#?}");
+    // and with the bytes the build read, not in the revision
+    let r = run_recorded(d, &[d.join("src/app.c")], &[(d.join("util.c"), md5_of("int util(void) { return 42; }\n"))]);
+    assert_eq!((r.state.clone(), changes(&r)), (SourceState::Modified, vec![("util.c".to_string(), Change::NotInRevision)]), "{r:#?}");
+}

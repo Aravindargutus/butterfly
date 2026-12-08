@@ -2201,8 +2201,9 @@ justifications. The defences that follow from that:
   directory for a link after the check cannot redirect the removal into the
   link's target. A symlink at `build`'s `out_dir`, or at the directory `run`
   clears and writes (`--out-dir`), is refused, also when the path ends in
-  `/` or `/.`, or when `..` follows a symlink in it: `..` there names the
-  parent of where the link points, not of the directory the link is in. A
+  `/` or `/.`, or when a `..` in it leaves a symlink or comes back to one
+  from a directory inside it (`link/sub/..`): `..` there names the parent
+  of where the link points, or the link's target as the link itself would. A
   link above that directory is followed when it was there before the build
   began, as your choice; one the build puts there, or at the directory
   itself, is refused, naming it. `build` runs a `clang`, `gcc` or `rustc`

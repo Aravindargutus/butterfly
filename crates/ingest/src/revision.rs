@@ -255,6 +255,10 @@ struct Md5Placement {
     want: [u8; 16],
     /// The real path it was placed at.
     at: PathBuf,
+    /// The names on the path from the source root it was placed by
+    /// ([`Walked::through`]): judged with the file only where the placement
+    /// stands, not where it is withdrawn ([`Prepared::placed_through`]).
+    through: BTreeSet<PathBuf>,
 }
 
 /// An absolute name with a `..` after a name that no directory is at now
@@ -376,6 +380,16 @@ impl<'a> Prepared<'a> {
             *every.entry(p.at.as_path()).or_insert(true) &= unsure;
         }
         every.into_iter().filter(|(at, all)| *all && !self.named.contains(*at)).map(|(at, _)| at.to_path_buf()).collect()
+    }
+
+    /// The names on the paths of the MD5 placements that stand -- not those
+    /// ambiguous, nor any where what the other files say could not be
+    /// established -- judged with the files they placed. A withdrawn
+    /// placement's are not, even where its file is judged by another name
+    /// (review of 4d39dca).
+    fn placed_through(&self, ambiguity: &Ambiguity) -> Vec<&BTreeSet<PathBuf>> {
+        let Ok(found) = ambiguity else { return Vec::new() };
+        self.by_md5.iter().enumerate().filter(|(i, _)| !found.ambiguous.contains_key(i)).map(|(_, p)| &p.through).collect()
     }
 
     /// The files judged with the build's: the others an MD5 placement could
@@ -703,15 +717,16 @@ fn prepare<'a>(req: &Request<'a>, fold: bool) -> Prepared<'a> {
                             e.0 = Some(Cow::Owned(std::mem::take(b)));
                         }
                         // placed at that path from the source root: the
-                        // names on it are the ones the build went through
-                        e.2.extend(walk_on(&start.join(&f.path), &at).map(|w| w.through).unwrap_or_default());
-                        by_md5.push(Md5Placement { shown, tail: end, want, at });
+                        // names on it are the ones the build went through,
+                        // judged only if the placement stands
+                        let through = walk_on(&start.join(&f.path), &at).map(|w| w.through.into_iter().collect()).unwrap_or_default();
+                        by_md5.push(Md5Placement { shown, tail: end, want, at, through });
                         continue;
                     }
                 }
                 // a file ingest read is placed already
                 if let Some(&i) = ending.iter().find(|&&i| *read_md5[i].get_or_insert_with(|| md5(read[i].1)) == want) {
-                    by_md5.push(Md5Placement { shown, tail: end, want, at: read[i].0.clone() });
+                    by_md5.push(Md5Placement { shown, tail: end, want, at: read[i].0.clone(), through: BTreeSet::new() });
                     continue;
                 }
                 match here {
@@ -811,11 +826,15 @@ fn resolve(p: &Path) -> Walked {
         };
         // `cur` holds no symlink: canonical, it is only its case that can
         // change, to the one the working copy's listing uses
-        let here = cur.canonicalize().unwrap_or_else(|_| cur.clone()).join(&c);
+        let dir = cur.canonicalize().unwrap_or_else(|_| cur.clone());
+        let here = dir.join(&c);
         match target {
             Some(t) => {
                 hops += 1;
-                through.push(here);
+                // the link itself in the case its directory lists it, which
+                // the revision's listing uses too: not the build's spelling
+                // (review of 4d39dca)
+                through.push(dir.join(listed_case(&dir, &c)));
                 if t.is_absolute() {
                     cur = PathBuf::from("/");
                 }
@@ -828,6 +847,25 @@ fn resolve(p: &Path) -> Walked {
         }
     }
     Walked { at: cur, through, lost }
+}
+
+/// `name` in `dir` as `dir` lists it. Where the file system finds a name in
+/// any case, the build may have spelled it in another case than the entry's.
+fn listed_case(dir: &Path, name: &OsStr) -> OsString {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(want), Ok(entries)) = (dir.join(name).symlink_metadata(), std::fs::read_dir(dir)) else { return name.to_os_string() };
+    let fold = |n: &OsStr| n.to_string_lossy().to_lowercase();
+    let mut found = None;
+    for e in entries.flatten() {
+        let n = e.file_name();
+        if n == name {
+            return n;
+        }
+        if found.is_none() && fold(&n) == fold(name) && e.path().symlink_metadata().is_ok_and(|m| (m.dev(), m.ino()) == (want.dev(), want.ino())) {
+            found = Some(n);
+        }
+    }
+    found.unwrap_or_else(|| name.to_os_string())
 }
 
 /// The walk of `spelled`, the absolute path the build named a file by, which
@@ -1026,7 +1064,7 @@ fn git_inspect(req: &Request, prepared: &Prepared) -> SourceRevision {
     // the names on the paths the build named its files by, inside the
     // working copy, that say whether it went through the revision's tree:
     // judged with them (reviews of 5b3d964 and 96981a4)
-    let named = files.iter().chain(&also).filter(|f| !withdrawn.contains(&f.path)).map(|f| &f.through);
+    let named = files.iter().chain(&also).filter(|f| !withdrawn.contains(&f.path)).map(|f| &f.through).chain(prepared.placed_through(&ambiguity));
     let through: Vec<&Path> = through_in(named.chain(prepared.unresolved.iter().map(|u| &u.through)), &top).into_iter().collect();
     let mut judged = Judged::default();
     judge(&git, &top, &repo, &inside, &through, "", req, 0, &mut judged);
@@ -1579,10 +1617,12 @@ fn count_outside(git: &Git, top: &Path, repo: &Repo, build: &BTreeSet<Vec<u8>>, 
             _ => n += 1,
         }
     }
-    let others = git.ok(top, &["ls-files", "-z", "--others", "--exclude-standard"])?;
+    // untracked files git does not ignore, and files added to the index
+    // that HEAD does not hold (review of 4d39dca)
+    let others = git.ok(top, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?;
     for rel in others.split(|b| *b == 0).filter(|r| !r.is_empty()) {
         let rel = rel.strip_suffix(b"/").unwrap_or(rel);
-        if !build.contains(rel) && !gitlinks.contains(rel) {
+        if !build.contains(rel) && !gitlinks.contains(rel) && !repo.tree.contains_key(rel) {
             n += 1;
         }
     }
@@ -1612,8 +1652,55 @@ fn git_ambiguous(git: &Git, top: &Path, repo: &Repo, prepared: &Prepared, req: &
     let show = |rel: &[u8]| String::from_utf8_lossy(rel).into_owned();
     // as HEAD holds it: a regular file of HEAD's tree, byte for byte
     let as_head = |rel: &[u8], bytes: &[u8]| repo.tree.get(rel).is_some_and(|e| regular(e) && matches!(compare(bytes, &e.oid), Verdict::Same));
+    let dirs = tree_dirs(&repo.tree);
+    // a name on the way to a file as `judge` finds it: as HEAD holds it, or
+    // one it says nothing of. A name in a submodule is judged there, not
+    // here, so it is not taken to be as HEAD holds it.
+    let name_as_head = |l: &Path| -> bool {
+        let Ok(rel) = l.strip_prefix(top) else { return true };
+        let rel = rel.as_os_str().as_bytes();
+        if rel.is_empty() {
+            return true;
+        }
+        if in_sub(rel) {
+            return false;
+        }
+        let held = repo.tree.get(rel);
+        let leaf = held.is_some_and(|e| e.mode != GITLINK);
+        match l.symlink_metadata() {
+            Ok(m) if m.file_type().is_symlink() => match held {
+                Some(e) if e.mode == b"120000" => std::fs::read_link(l).is_ok_and(|t| matches!(blob_id(t.as_os_str().as_bytes(), e.oid.len() == 64), (id, false) if id == e.oid)),
+                Some(_) => false,
+                None => !dirs.contains(rel),
+            },
+            Ok(m) if m.is_dir() => !leaf,
+            Ok(m) if m.is_file() => match held {
+                Some(e) => e.mode != b"120000",
+                None => !dirs.contains(rel),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => !leaf,
+            _ => true,
+        }
+    };
+    // the file the build reads by `p` as HEAD holds it, and every link on
+    // the way there: what the record would say had the build read it by
+    // that name (review of 4d39dca)
+    let reads_as_head = |p: &Path, rel: &[u8], bytes: &[u8]| -> bool {
+        let real = real_path(p);
+        if real == p {
+            return as_head(rel, bytes);
+        }
+        let Ok(r) = real.strip_prefix(top) else { return false };
+        let r = r.as_os_str().as_bytes();
+        !in_sub(r) && as_head(r, bytes) && resolve(p).through.iter().all(|l| name_as_head(l))
+    };
     let named = |rel: &[u8]| Path::new(OsStr::from_bytes(rel)).file_name().is_some_and(|n| names.contains_key(&prepared.key(n)));
-    let mut candidates: Vec<Vec<u8>> = repo.tree.iter().filter(|(rel, e)| regular(e) && named(rel)).map(|(rel, _)| rel.clone()).collect();
+    // HEAD's files and links, the index's -- a file added and not committed
+    // is one the build could have read -- and the untracked files git does
+    // not ignore (review of 4d39dca)
+    let mut candidates: Vec<Vec<u8>> = repo.tree.iter().filter(|(rel, e)| (regular(e) || e.mode == b"120000") && named(rel)).map(|(rel, _)| rel.clone()).collect();
+    let cached = git.ok(top, &["ls-files", "-z", "--cached"])?;
+    candidates.extend(cached.split(|b| *b == 0).filter(|r| !r.is_empty() && !repo.tree.contains_key(*r) && named(r)).map(<[u8]>::to_vec));
     let others = git.ok(top, &["ls-files", "-z", "--others", "--exclude-standard"])?;
     let others: Vec<&[u8]> = others.split(|b| *b == 0).filter(|r| !r.is_empty()).collect();
     if others.len() > req.max_walk_entries {
@@ -1629,11 +1716,17 @@ fn git_ambiguous(git: &Git, top: &Path, repo: &Repo, prepared: &Prepared, req: &
     for rel in candidates {
         let rel_path = Path::new(OsStr::from_bytes(&rel));
         let p = top.join(rel_path);
-        let real = real_path(&p);
-        let ids: Vec<usize> = prepared.could_name(&names, rel_path).into_iter().filter(|&i| prepared.by_md5[i].at != real).collect();
+        // a link to the placed file is another name the build could have
+        // read it by: only the placed file's own name is not another
+        let ids: Vec<usize> = prepared.could_name(&names, rel_path).into_iter().filter(|&i| prepared.by_md5[i].at != p).collect();
         if ids.is_empty() || in_sub(&rel) {
             continue;
         }
+        // a link to a directory, or to nothing, names no file
+        if p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) && !p.metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let real = real_path(&p);
         let bytes = match read_file(&p, req.max_file_bytes) {
             Ok(Some(b)) => Some(b),
             Ok(None) => continue,
@@ -1644,7 +1737,7 @@ fn git_ambiguous(git: &Git, top: &Path, repo: &Repo, prepared: &Prepared, req: &
             return Err(format!("the files that end with their names hold more than {}", butterfly_model::limits::human(req.max_outside_bytes)));
         }
         let digest = bytes.as_deref().map(md5);
-        let here = bytes.as_deref().is_some_and(|b| as_head(&rel, b));
+        let here = bytes.as_deref().is_some_and(|b| reads_as_head(&p, &rel, b));
         for i in ids {
             let m = &prepared.by_md5[i];
             if digest.is_some_and(|d| d != m.want) {
@@ -1656,7 +1749,9 @@ fn git_ambiguous(git: &Git, top: &Path, repo: &Repo, prepared: &Prepared, req: &
                 if in_sub(rel) {
                     return (format!("{} (in a submodule)", show(rel)), Standing::Elsewhere);
                 }
-                let same = read_file(&m.at, req.max_file_bytes).ok().flatten().is_some_and(|b| as_head(rel, &b));
+                // as HEAD holds it, and so is every link the build went
+                // through to it
+                let same = read_file(&m.at, req.max_file_bytes).ok().flatten().is_some_and(|b| as_head(rel, &b)) && m.through.iter().all(|l| name_as_head(l));
                 (show(rel), if same { Standing::Same } else { Standing::Changed })
             });
             let other = if digest.is_some() { show(&rel) } else { format!("{} (unread)", show(&rel)) };

@@ -92,7 +92,10 @@ this one.
   another file of the working copy that ends with the name has the same MD5,
   and one of the two is as the revision holds it and the other is not (an
   untracked or changed copy of a tracked file), the name is not placed
-  either, and the doubt names both. Where both differ from the revision,
+  either, and the doubt names both. Each is judged as the build would have
+  read it by that name, with the file a link leads to and every link on the
+  way, and a file added to git's index and not committed is among them.
+  Where both differ from the revision,
   the record is `modified` whichever the build read: both are judged, and a
   note names them. A name is matched without regard to case where the file
   system finds one in any case. In an SVN working copy an unversioned link to

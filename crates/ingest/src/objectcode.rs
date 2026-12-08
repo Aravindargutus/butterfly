@@ -284,12 +284,7 @@ fn load_from_bytes(bytes: Vec<u8>, path: &Path, llvm_bin: Option<&Path>, lim: &b
             dwarf_bytes = Some(dbytes);
         }
     }
-    let no_lines = match (line_rows.is_empty(), line_error) {
-        (false, _) => None,
-        (true, None) => Some(NoLines::Absent),
-        (true, Some(_)) if compressed_debug(&file) => Some(NoLines::Compressed),
-        (true, Some(e)) => Some(NoLines::Unreadable(format!("{e:#}"))),
-    };
+    let no_lines = no_lines(&file, line_rows.is_empty(), line_error);
     // Sort by address, but put a sequence terminator *before* a real row at
     // the same address. A DWARF `end_sequence` row marks the end of the
     // previous sequence and covers nothing; when the next sequence starts at
@@ -338,6 +333,18 @@ fn load_from_bytes(bytes: Vec<u8>, path: &Path, llvm_bin: Option<&Path>, lim: &b
         dwarf_bytes,
         objdump_path,
     })
+}
+
+/// Why an image has no line rows, if it has none.
+fn no_lines(file: &object::File, empty: bool, error: Option<anyhow::Error>) -> Option<NoLines> {
+    match (empty, error) {
+        (false, _) => None,
+        // before Absent: GNU's `.zdebug_` sections are not found by the
+        // `.debug_` names, so a table there reads as none at all
+        (true, _) if compressed_debug(file) => Some(NoLines::Compressed),
+        (true, None) => Some(NoLines::Absent),
+        (true, Some(e)) => Some(NoLines::Unreadable(format!("{e:#}"))),
+    }
 }
 
 /// Whether the file's debug sections are compressed: ELF's SHF_COMPRESSED
@@ -2367,6 +2374,62 @@ mod tests {
         let file = object::File::parse(&*elf).expect("synthetic ELF64");
         assert!(dwarf_sections_of(&file, false).is_err(), "SHF_COMPRESSED debug section must fail cleanly");
         assert!(dwarf_sections_of(&file, true).is_err(), "SHF_COMPRESSED debug section must fail cleanly");
+    }
+
+    /// GNU's compressed `.zdebug_line` is reported as compressed, not as no
+    /// line table at all: it is not found by the `.debug_` names it is read by.
+    #[test]
+    fn a_gnu_zdebug_line_table_is_compressed_not_absent() {
+        use object::elf::*;
+        let image = |name: &[u8]| {
+            let mut elf = vec![0u8; 64];
+            elf[0..4].copy_from_slice(b"\x7fELF");
+            elf[4] = 2; // ELFCLASS64
+            elf[5] = 1; // ELFDATA2LSB
+            elf[6] = 1;
+            elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+            elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+            elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+            elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+            elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+            elf[60..62].copy_from_slice(&3u16.to_le_bytes());
+            elf[62..64].copy_from_slice(&1u16.to_le_bytes());
+            let shstr_off = elf.len() as u64;
+            let mut shstr = b"\0.shstrtab\0".to_vec();
+            shstr.extend_from_slice(name);
+            shstr.push(0);
+            elf.extend_from_slice(&shstr);
+            let dbg_off = elf.len() as u64;
+            // GNU's header: "ZLIB", then the size big-endian, then the stream
+            elf.extend_from_slice(b"ZLIB");
+            elf.extend_from_slice(&64u64.to_be_bytes());
+            elf.extend_from_slice(&[0x78, 0x9c, 0x03, 0x00]);
+            let dbg_size = elf.len() as u64 - dbg_off;
+            let shoff = elf.len() as u64;
+            elf[40..48].copy_from_slice(&shoff.to_le_bytes());
+            for (n, ty, off, sz) in [(0u32, SHT_NULL, 0, 0), (1, SHT_STRTAB, shstr_off, shstr.len() as u64), (11, SHT_PROGBITS, dbg_off, dbg_size)] {
+                elf.extend_from_slice(&n.to_le_bytes());
+                elf.extend_from_slice(&ty.to_le_bytes());
+                elf.extend_from_slice(&0u64.to_le_bytes());
+                elf.extend_from_slice(&0u64.to_le_bytes());
+                elf.extend_from_slice(&off.to_le_bytes());
+                elf.extend_from_slice(&sz.to_le_bytes());
+                elf.extend_from_slice(&0u32.to_le_bytes());
+                elf.extend_from_slice(&0u32.to_le_bytes());
+                elf.extend_from_slice(&1u64.to_le_bytes());
+                elf.extend_from_slice(&0u64.to_le_bytes());
+            }
+            elf
+        };
+        let read = |name: &[u8]| {
+            let bytes = image(name);
+            let file = object::File::parse(&*bytes).unwrap();
+            let (rows, _) = load_line_rows(&file).unwrap();
+            no_lines(&file, rows.is_empty(), None)
+        };
+        assert!(matches!(read(b".zdebug_line"), Some(NoLines::Compressed)), "{:?}", read(b".zdebug_line"));
+        // and an image with no table at all is still Absent
+        assert!(matches!(read(b".comment"), Some(NoLines::Absent)), "{:?}", read(b".comment"));
     }
 
     /// `load_line_rows_from_dwarf` interns file paths as `Arc<str>` so repeated

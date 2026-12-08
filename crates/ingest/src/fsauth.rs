@@ -239,12 +239,34 @@ impl std::fmt::Display for DotDotAfterLink {
 
 impl std::error::Error for DotDotAfterLink {}
 
-/// The first symlink in `path` that a `..` follows, if any.
+/// The first symlink in `path` that a `..` follows, if any: a `..` that
+/// leaves a link, which names the parent of the link's target, or one that
+/// comes back to it from a directory inside it, which names the target as
+/// the link itself would. A `..` from a directory inside a link's target to
+/// another below the link is the same directory whichever way it is read.
 pub fn link_before_dotdot(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
     let mut at = PathBuf::new();
+    // the names `..` may go back over: each as written, and whether a link
+    let mut names: Vec<(PathBuf, bool)> = Vec::new();
     for c in path.components() {
-        if c == std::path::Component::ParentDir && !at.as_os_str().is_empty() && std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Some(at);
+        match c {
+            Component::ParentDir if !names.is_empty() => {
+                let (left, link) = names.pop().unwrap_or_default();
+                if link {
+                    return Some(left);
+                }
+                if let Some((back, true)) = names.last() {
+                    return Some(back.clone());
+                }
+            }
+            Component::Normal(_) => {
+                at.push(c);
+                let link = std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink());
+                names.push((at.clone(), link));
+                continue;
+            }
+            _ => {}
         }
         at.push(c);
     }
@@ -561,7 +583,9 @@ impl Anchor {
             return Err(std::io::Error::other(DotDotAfterLink(link)));
         }
         let mut held = Vec::new();
-        for k in usize::from(path.has_root())..path.components().count() {
+        // the directories above it, and a root of its own: `/` has none above
+        let first = usize::from(path.has_root());
+        for k in first..path.components().count().max(first + 1) {
             match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC).open(leading(&path, k)) {
                 Ok(f) => held.push((k, f)),
                 Err(_) => break,
@@ -997,6 +1021,8 @@ mod tests {
         // relative to the working directory too
         let rel = Anchor::new(Path::new("no-such-dir-anchored/x")).unwrap();
         assert_eq!(rel.open().unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        // the root, which has no directory above it to hold
+        assert!(Anchor::new(Path::new("/")).unwrap().open().is_ok());
     }
 
     /// `..` after a symlink names the parent of the link's target: refused
@@ -1009,7 +1035,16 @@ mod tests {
         fs::create_dir_all(d.join("victim/inner")).unwrap();
         fs::create_dir_all(d.join("proj/sub")).unwrap();
         symlink(d.join("victim/inner"), d.join("proj/link")).unwrap();
-        for (name, link) in [("proj/link/..", "proj/link"), ("proj/link/../x", "proj/link"), ("proj/sub/../link/../x", "proj/sub/../link")] {
+        fs::create_dir_all(d.join("victim/inner/sub")).unwrap();
+        for (name, link) in [
+            ("proj/link/..", "proj/link"),
+            ("proj/link/../x", "proj/link"),
+            ("proj/sub/../link/../x", "proj/sub/../link"),
+            // a directory inside the link's target between the link and the
+            // `..`: still the target's, and its parent the target's parent
+            ("proj/link/sub/..", "proj/link"),
+            ("proj/link/sub/../..", "proj/link"),
+        ] {
             let name = d.join(name);
             assert_eq!(link_before_dotdot(&name), Some(d.join(link)), "{}", name.display());
             for e in [Anchor::new(&name).unwrap_err(), HeldDir::open(&name).unwrap_err()] {

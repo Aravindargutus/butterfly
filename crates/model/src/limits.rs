@@ -195,8 +195,15 @@ impl Limits {
 /// file's: every limit's names the variable that raises it. What to change
 /// is then the limit, whichever it is (review of 30e4bed: only the
 /// per-file cap of the results was told so).
+/// Read by the advice each gives, `raise <variable>`, not by the variable's
+/// name alone, which a path in the message may hold.
 pub fn is_limit(e: &str) -> bool {
-    e.contains("BUTTERFLY_MAX_")
+    let e = e.to_ascii_lowercase();
+    [Kind::Coverage, Kind::Evidence, Kind::Source, Kind::Object, Kind::Trace, Kind::Auxiliary]
+        .iter()
+        .map(|k| k.env_var())
+        .chain(["BUTTERFLY_MAX_TOTAL_MB"])
+        .any(|v| e.contains(&format!("raise {}", v.to_ascii_lowercase())))
 }
 
 /// Bytes, the way a person would say them.
@@ -344,6 +351,21 @@ mod tests {
     fn tiny_limits() -> Limits {
         // 1 KiB per kind, 4 KiB for the run
         Limits::new(1024, 1024, 1024, 1024, 1024, 1024, 4096)
+    }
+
+    /// A limit's refusal is told from the file's by the advice it gives, not
+    /// by a variable's name a path may hold.
+    #[test]
+    fn a_limit_is_told_by_its_advice_not_by_a_path() {
+        let d = scratch("is-limit").join("BUTTERFLY_MAX_COVERAGE_MB");
+        let lim = tiny_limits();
+        let cap = lim.admit(2048, Kind::Coverage, &d.join("big.json")).unwrap_err();
+        let total = Limits::new(1024, 1024, 1024, 1024, 1024, 1024, 512).admit(1000, Kind::Source, &d.join("a.c")).unwrap_err();
+        for e in [&cap, &total] {
+            assert!(is_limit(e), "{e}");
+        }
+        let missing = read_bounded(&d.join("missing.jsonl"), Kind::Auxiliary, &lim).unwrap_err();
+        assert!(missing.contains("BUTTERFLY_MAX_") && !is_limit(&missing), "{missing}");
     }
 
     /// The check is before the allocation, and the message says what to do.

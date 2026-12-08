@@ -441,6 +441,40 @@ fn req_f_a_command_writing_through_a_link_it_put_at_an_output_directory_is_stopp
     }
 }
 
+/// A compile that puts a link where `obj` was stops the build before the
+/// next compile writes through it, not after the link (review of 4d39dca).
+#[test]
+fn req_f_a_compile_that_links_obj_elsewhere_stops_the_build_before_the_next() {
+    if !clang_ready() {
+        return;
+    }
+    let d = scratch("obj-between-compiles");
+    let victim = d.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    let cfg = sources_project(&d, &[("a.c", "int a(void) { return 1; }\n"), ("b.c", "int a(void);\nint main(void) { return a() - 1; }\n")], "\"-g\"");
+    // the variant O0's first compile swaps its `obj` for a link to `victim`
+    let cc = d.join("cc.sh");
+    std::fs::write(
+        &cc,
+        format!(
+            "#!/bin/sh\nclang \"$@\" || exit $?\ncase \"$PWD:$*\" in */O0:*a.c*) if [ -d obj ] && [ ! -L obj ]; then mv obj obj.real && ln -s '{}' obj; fi;; esac\n",
+            victim.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&cc, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let text = std::fs::read_to_string(&cfg).unwrap().replace("cc = \"clang\"", &format!("cc = \"{}\"", cc.display()));
+    std::fs::write(&cfg, text).unwrap();
+    let o = build(&cfg, &[], &[]);
+    let e = stderr(&o);
+    assert!(!o.status.success(), "{e}");
+    assert!(e.contains("is no longer the directory the build made for the objects"), "{e}");
+    let left: Vec<_> = std::fs::read_dir(&victim).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(left.is_empty(), "the next compile wrote through the link: {left:?}");
+    assert!(!d.join("variants/O0/reqf").exists(), "and nothing was linked");
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// REQ-F-BUILD-VARIANTS: "one instrumented build + run for coverage, then
 /// every `[[variant]]` in the TOML ... compiled, ingested" (README.md:1431-
 /// 1433), each to `<out_dir>/evidence-<name>.json` beside the config

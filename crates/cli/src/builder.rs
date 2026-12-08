@@ -451,6 +451,8 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
     // in the coverage directory held, by the names there: the profile read
     // and the one written are that directory's whatever its name leads to
     run("llvm-profdata", Cwd::Held(&cov_held), &[llvm_profdata.display().to_string(), "merge".into(), "-sparse".into(), raw_name.into(), "-o".into(), data_name.into()], &[])?;
+    // llvm-cov reads the profile and the executable by name, next
+    still(&[&cov_held])?;
     let cov_json = out.join("coverage.json");
     // A helper like any other (#246), and its output is the coverage export
     // `ingest` reads next, so it is held to the same cap here as there.
@@ -518,7 +520,7 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
                     argv.push(exe.clone());
                     run("variant build", Cwd::Held(&vheld), &argv, &[])?;
                 } else {
-                    unit_su = compile_and_link(&cc, &flags, &sources, &vheld, &exe)?;
+                    unit_su = compile_and_link(&cc, &flags, &sources, &vheld, &exe, &|| still(&[&vheld]))?;
                 }
             }
             _ => {
@@ -690,9 +692,18 @@ const OBJ_DIR: &str = "obj";
 /// relative to it, so a link put where the directory was cannot move an
 /// object, the executable or its dSYM bundle into the link's target
 /// (review of 30e4bed).
-fn compile_and_link(cc: &str, flags: &[String], sources: &[String], vheld: &butterfly_ingest::fsauth::HeldDir, exe: &str) -> Result<Vec<PathBuf>> {
+fn compile_and_link(cc: &str, flags: &[String], sources: &[String], vheld: &butterfly_ingest::fsauth::HeldDir, exe: &str, still: &dyn Fn() -> Result<()>) -> Result<Vec<PathBuf>> {
     let vdir = vheld.path();
     let obj = fresh_obj_dir(vheld)?;
+    // after each command, before the next: the variant directory and its
+    // `obj` still the ones made, or the next would write through a link
+    let checked = || -> Result<()> {
+        still()?;
+        if !vheld.holds(std::ffi::OsStr::new(OBJ_DIR), &obj) {
+            bail!("{} is no longer the directory the build made for the objects: a command it ran replaced it.", obj.path().display());
+        }
+        Ok(())
+    };
     let (compile, link) = phase_flags(flags);
     let mut objects = Vec::with_capacity(sources.len());
     let mut su = Vec::new();
@@ -703,6 +714,7 @@ fn compile_and_link(cc: &str, flags: &[String], sources: &[String], vheld: &butt
         argv.extend(compile.iter().cloned());
         argv.extend(["-c".into(), src.clone(), "-o".into(), rel.display().to_string()]);
         run("variant build", Cwd::Held(vheld), &argv, &[])?;
+        checked()?;
         let unit = Path::new(&name).with_extension("su");
         if obj.has_file(unit.as_os_str()) {
             su.push(obj.path().join(unit));
@@ -715,14 +727,17 @@ fn compile_and_link(cc: &str, flags: &[String], sources: &[String], vheld: &butt
     argv.push("-o".into());
     argv.push(exe.into());
     run("variant link", Cwd::Held(vheld), &argv, &[])?;
-    if is_mach_o(&vdir.join(exe)) && flags.iter().any(|f| f.starts_with("-g") && f != "-g0") {
+    checked()?;
+    // read through the directory held, not by its name
+    let mach_o = vheld.open_file(std::ffi::OsStr::new(exe)).is_ok_and(|mut f| {
+        let mut magic = [0u8; 4];
+        std::io::Read::read_exact(&mut f, &mut magic).is_ok() && is_mach_o_magic(magic)
+    });
+    if mach_o && flags.iter().any(|f| f.starts_with("-g") && f != "-g0") {
         let (prog, args) = split_cmd(cc).split_first().map(|(p, a)| (p.clone(), a.to_vec())).unwrap_or_default();
         let dsymutil = probe(&prog, &args, &["-print-prog-name=dsymutil"], vdir).filter(|p| Path::new(p).is_absolute()).unwrap_or_else(|| "dsymutil".into());
         run("dsymutil", Cwd::Held(vheld), &[dsymutil, exe.into()], &[])?;
-    }
-    // the objects went by the name `obj` in it: still the one made
-    if !vheld.holds(std::ffi::OsStr::new(OBJ_DIR), &obj) {
-        bail!("{} is no longer the directory the build made for the objects: a command it ran replaced it.", obj.path().display());
+        checked()?;
     }
     Ok(su)
 }
@@ -842,10 +857,8 @@ fn phase_flags(flags: &[String]) -> (Vec<String>, Vec<String>) {
 }
 
 /// A Mach-O image, thin or universal, by its magic number.
-fn is_mach_o(path: &Path) -> bool {
-    let mut magic = [0u8; 4];
-    let read = std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic));
-    read.is_ok() && matches!(magic, [0xcf, 0xfa, 0xed, 0xfe] | [0xce, 0xfa, 0xed, 0xfe] | [0xfe, 0xed, 0xfa, 0xcf] | [0xfe, 0xed, 0xfa, 0xce] | [0xca, 0xfe, 0xba, 0xbe])
+fn is_mach_o_magic(magic: [u8; 4]) -> bool {
+    matches!(magic, [0xcf, 0xfa, 0xed, 0xfe] | [0xce, 0xfa, 0xed, 0xfe] | [0xfe, 0xed, 0xfa, 0xcf] | [0xfe, 0xed, 0xfa, 0xce] | [0xca, 0xfe, 0xba, 0xbe])
 }
 
 /// Variant names become a directory under the output directory and part of
