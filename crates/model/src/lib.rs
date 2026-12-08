@@ -641,7 +641,10 @@ pub struct Image {
     /// Human-readable observations (overlaps, unverified code, ...).
     pub findings: Vec<String>,
     pub text_symbols: usize,
-    /// Symbol ids of text symbols with no coverage function behind them.
+    /// Symbol ids of text symbols with no coverage function behind them:
+    /// every name, with a size, at an address no attributed symbol holds.
+    /// Largest address first, an address's names together. An address with
+    /// several names is one body, so their sizes are not to be added.
     pub text_symbols_uncovered: Vec<usize>,
     pub text_bytes: u64,
     pub text_bytes_covered: u64,

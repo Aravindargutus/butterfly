@@ -61,6 +61,179 @@ this one.
 ### Changed
 
 - The evidence schema is `butterfly-evidence/2`; `/1` files are still read.
+- serde_json is 1.0.157: `cargo audit` fails on 1.0.151 since
+  RUSTSEC-2026-0649 and RUSTSEC-2026-0650 were published (2026-12-06).
+
+### Fixed
+
+- **The image's code without source-coverage evidence is counted once per
+  address.** An address with several names, such as an ELF C1 that is its
+  C2, or functions the compiler or the linker folded into one body (an
+  optimizing rustc merges identical functions, and the std it links ships
+  optimized), was counted once per name. So the report and the
+  viewer could say more of the image was uncovered than the image holds:
+  "39992 of 39528 bytes, 101.2%", and `examples/rust` read 100.3%. The
+  finding now counts each address once, as `textBytes` always did, says how
+  many addresses the names are at, and lists an address's names together.
+  `textSymbolsUncovered` no longer lists an alias of code a coverage record
+  stands behind.
+- **A relative line-table name is placed by its MD5, not by where it
+  lands.** A name the DWARF gives relative to a directory it does not record
+  (no absolute `DW_AT_comp_dir`: a hand-written assembly unit, or
+  `-fdebug-prefix-map=<dir>=.`) was taken against the source root and judged
+  there. Where another file of that name sat, a build that compiled a
+  modified file read `clean`; where nothing did, a clean checkout read
+  `modified`, with the name as `notInRevision`. It is now placed only where a
+  file has the MD5 the line tables record for it (DWARF 5, as clang writes
+  it): at that path from the source root, or a file ingest read whose path
+  ends with it. Without one, or where no file has it, the source revision is
+  `unknown` with the reason, for git and SVN alike, one doubt per reason
+  however many names share it. An MD5 identifies content, not a path: where
+  another file of the working copy that ends with the name has the same MD5,
+  and one of the two is as the revision holds it and the other is not (an
+  untracked or changed copy of a tracked file), the name is not placed
+  either, and the doubt names both. Each is judged as the build would have
+  read it by that name, with the file a link leads to and every link on the
+  way, and a file added to git's index and not committed is among them, as
+  is the file itself where a link on the way placed the name at it, and a
+  link that cannot be followed for want of permission (judged not read).
+  Where both differ from the revision,
+  the record is `modified` whichever the build read: both are judged, and a
+  note names them. A name is matched without regard to case where the file
+  system finds one in any case. In an SVN working copy an unversioned link to
+  a file is among the files looked at, and a versioned file is as the
+  revision holds it only when its bytes also have its base checksum, where
+  its properties allow the comparison: `svn status` alone missed an edit that
+  kept the file's size and time. Past 100,000 untracked or unversioned
+  entries, or with an unversioned directory that cannot be read, no name an
+  MD5 placed is judged.
+- **The file an absolute line-table name gives is judged by what the build
+  read.** Where the line tables record an MD5 for it (DWARF 5), a file whose
+  bytes do not have it is not the one the build read: a header edited for the
+  build and put back before ingest read `clean`, and one edited after the
+  build read `modified` by an edit the build never read. It is now a doubt,
+  and so is a name the units record different MD5s for; the source revision
+  is `unknown` unless a file is modified. The files that could not be read
+  are one doubt however many, naming the first five with why: forty headers
+  made forty doubts.
+- **The DWARF of an unlinked x86_64 or AArch64 ELF object is read with its
+  relocations applied.** In such an object (`.o`) every string offset in the
+  debug sections is a RELA relocation the file holds as zero, so the line
+  tables named the wrong files -- the compilation directory, or the
+  producer's -- and the source revision read `modified` or `unknown`, while
+  no instruction took its coverage from a source line. The relocations are
+  now applied as a linker applies them. ARM (REL) and Mach-O objects were
+  read correctly, and still are. A line-table name that is a directory is a
+  doubt, not a file the revision lacks.
+- **An unlinked ELF object the analyses would read wrong is refused.** Until
+  an object is linked each of its sections starts at address 0, so with its
+  code in more than one section (`-ffunction-sections`, or a C++ inline
+  function or template emitted out of line, which takes a section of its
+  own) the functions shared addresses, and an
+  instruction never run took a covered line of another function. A 64-bit
+  PowerPC ELFv1 function symbol names a descriptor in `.opd`, whose address
+  was read as code. A line-table relocation that is not applied moved every
+  later row onto other instructions (RISC-V and LoongArch linker
+  relaxation), or, for a target whose relocations are not known here (Lanai,
+  VE), left the line tables naming the compiler or the build directory for a
+  file. Such an object is now not analysed: ingest names it and says
+  why, and where there is a way around it, says that too: link the object
+  and pass that binary, or compile it with its code in one section, or with
+  `-mno-relax`.
+- **A `..` after a symlink, and a tracked symlink, are judged as the build met
+  them.** The source revision folded the `..` of an absolute line-table name
+  by its text: with `link -> a/b`, `<repo>/link/../util.c`, which the compiler
+  opened as `a/util.c`, was judged as the top-level `util.c`, and an edit to
+  `a/util.c` read `clean` where the tables record no MD5 (DWARF 4). It is now
+  resolved as the kernel resolves it. A tracked symlink on the path the build
+  named a file by was not judged at all: retargeted since the commit, it led
+  the build to another file, and the record read `clean`. It is now judged
+  against the revision, for git and SVN: retargeted, or standing where the
+  revision holds a file, a directory or a submodule, it is `modified`; a link
+  the revision does not hold is followed. With only the link removed since the
+  build, the same name was still taken by its text to the top-level `util.c`
+  and read `clean`. A `..` after a name that no directory is at now is no
+  longer resolved: where the revision holds a link or a file at that name, the
+  record is `modified` (`missing`, or `content` for a file put in the link's
+  place), and otherwise `unknown`, naming the line-table name: a build
+  directory removed since the build, in `<repo>/build/../src/a.c`, makes the
+  record `unknown` too. A directory a `..` leaves where the revision holds a
+  link or a file, such as a directory put in the link's place, is `modified`.
+  This holds where the name is outside the working copy as well: with
+  `/work/alias -> <repo>/a/b` removed, `/work/alias/../util.c` was listed as
+  outside it by its text, and the record read `clean` over the edited
+  `<repo>/a/util.c` the build read.
+- **An image whose line tables were not read leaves the source revision
+  `unknown`.** An image with compressed debug sections (`-gz`), or with no
+  line tables (no `-g`, or a linked Mach-O image without its dSYM), names
+  none of the files its code was compiled from, so a modified header only
+  those tables name read `clean`. `ingest` now says why in a caveat -- for
+  compressed sections, that they are compressed and how to undo that, where
+  it said "build with -g" -- and the record is `unknown`, naming the images,
+  unless a file is modified. A declared debug build whose tables are
+  compressed is refused with that reason.
+- **An object discovery leaves out is named in the evidence.** An object in
+  the build directory past the object limit was passed over without a word,
+  so the evidence had none of its code and did not say so. The limit stays;
+  `ingest` names the object and why in a caveat.
+- **`doctor` checks the route the coverage takes.** It takes `ingest`'s
+  `--coverage`, `--monarch-results` with `--monarch-profiles`, and
+  `--object-mcdc`. With a Monarch run's profiles the build directory holds no
+  export by design: `doctor` reported "WRONG no coverage export", and making
+  one makes `ingest` refuse the run. It now reports an export there as the
+  fault, and a run `ingest` would refuse (of another binary, without
+  profiles, with a profiles directory it does not open, or with none of the
+  run's profiles usable there) with the reason `ingest` gives and the fix for
+  that reason: where no profile is usable, the tests by reason, five of each
+  and the rest counted, and a fix for each reason; a results file past the
+  size limit, the limit. It decides the profiles with `ingest`'s own code,
+  reading each and checking it against the size and digest the run recorded. Told nothing
+  of the route, its missing-export finding names these options among the
+  fixes; `butterfly run`, which takes none of them, does not. Its fixes fit
+  what is wrong, not only the reason's name: a limit is raised whichever it
+  is, the total budget as much as the results file's own cap; a run whose
+  binary is not in the directory is told of the object limit, past which
+  discovery leaves one out; the run's own coverage directory, as its results
+  name it, is not to be given again, but restored; a profile, a test's
+  directory or the coverage directory that cannot be read is said so, with
+  why, where it was counted as changed or misplaced; a profile the results
+  record outside its test's directory makes the results file the fault, not
+  the directory; and with `--coverage` naming another export than the
+  directory's, both are named, as `ingest` now names both when it refuses
+  them.
+  `ingest <dir> --coverage <export>` and `ingest <dir> --object-mcdc
+  <campaign>` no longer fail when the directory holds no export of its own.
+- **A directory butterfly writes is not reached through a symlink.**
+  Butterfly holds some directories open as its own and refuses a link there:
+  the coverage directory of a Monarch run, the build directory `run` clears
+  and writes, and the directory `build` keeps its outputs in. Named `link/`
+  or `link/.`, the kernel resolved the link before `O_NOFOLLOW` applied, so
+  `run --out-dir build/` removed the evidence and report from where a linked
+  `build` pointed, and wrote them there when the build script made the link.
+  Such a path is now taken as its components spell it, and refused as a
+  symlink; `run` checks again after the build, and writes its outputs
+  through the directory it checked. `butterfly build` followed a link at
+  `out_dir`, removing an earlier run's outputs from its target and writing
+  its own there; it now refuses one before anything runs. `..` after a
+  symlink in such a path names the parent of where the link points, and is
+  refused too. A link above the directory is followed when it was there
+  before the build, and refused when the build put it there. `butterfly
+  build` checked its directories only before its commands ran: a command
+  that swapped the output directory, or a variant's, for a link sent the
+  next command's outputs, and butterfly's own writes, into the link's
+  target. It now runs a `clang`, `gcc` or `rustc` variant's compiler and
+  linker, `dsymutil` and `llvm-profdata` in the directory it opened, with
+  their outputs named relative to it, and checks its directories after every
+  command: a command that leaves one replaced stops the build when it
+  returns, before its next command. The coverage build's output, the
+  coverage run's profile (`LLVM_PROFILE_FILE`) and a custom variant's
+  `{out}` are absolute paths, so that command's own output still goes
+  through the link: this is detected, not prevented. An `out_dir` that names
+  a file is refused, naming it.
+  `butterfly run` read the build directory by name after its check, so a
+  directory swapped while `ingest` read it went into the evidence; it now
+  checks again before it writes the evidence or the report, and before it
+  serves them.
 
 ## [0.2.0] — unreleased
 

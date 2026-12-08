@@ -506,6 +506,8 @@ mod tests {
             stack_sizes: vec![],
             stack_sizes_malformed: false,
             line_rows: vec![],
+            line_md5: Default::default(),
+            no_lines: None,
             dwarf_source: None,
             instrs: vec![],
             inlines: vec![],

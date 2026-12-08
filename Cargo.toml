@@ -26,6 +26,10 @@ sha2 = "0.10"
 # Blob ids for SHA-1 repositories (#300), with the collision detection git
 # itself uses: a file crafted to collide must not read as the committed one.
 sha1-checked = "0.10"
+# The MD5 a DWARF 5 line table records of each file (DW_LNCT_MD5), which is
+# what places a name the tables give relative to a directory they do not
+# record. Not a security hash here: it tells files apart by accident.
+md-5 = "0.10"
 rustc-demangle = "0.1"
 cpp_demangle = "0.4"
 axum = "0.7"

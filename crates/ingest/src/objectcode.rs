@@ -8,9 +8,47 @@
 use anyhow::{anyhow, bail, Context, Result};
 use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// What the line tables record of one file name's content: the MD5 that
+/// DWARF 5 can carry in each file entry (`DW_LNCT_MD5`). Clang writes it;
+/// GCC, rustc's DWARF 4 and an assembler `.file` without one do not.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NameMd5 {
+    /// Every MD5 an entry giving the name carries.
+    pub md5: BTreeSet<[u8; 16]>,
+    /// Some entry giving the name carries none.
+    pub without: bool,
+}
+
+impl NameMd5 {
+    pub fn merge(&mut self, other: &NameMd5) {
+        self.md5.extend(other.md5.iter().copied());
+        self.without |= other.without;
+    }
+}
+
+/// The line rows, and what the tables record of each file a row names.
+type LineTables = (Vec<LineRow>, HashMap<Arc<str>, NameMd5>);
+
+/// Why an image has no line rows (review of 5b3d964). The files its code
+/// was compiled from are then not named, so the source revision cannot be
+/// clean over them: a header only the line tables name, modified, read
+/// clean.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoLines {
+    /// It has no DWARF line table: built without -g, stripped, or a Mach-O
+    /// image whose dSYM is not beside it.
+    Absent,
+    /// Its debug sections are compressed (`-gz`, a linker's
+    /// `--compress-debug-sections`, or GNU's `.zdebug_` sections), which this
+    /// does not read: `object` is built without its decompressors.
+    Compressed,
+    /// Its line tables are there but could not be read, and why.
+    Unreadable(String),
+}
 
 #[derive(Debug, Clone)]
 pub struct TextSymbol {
@@ -92,6 +130,13 @@ pub struct Binary {
     pub stack_sizes_malformed: bool,
     /// Sorted by address.
     pub line_rows: Vec<LineRow>,
+    /// For every file name a line row gives, what the tables record of its
+    /// content. Keyed by the name the source revision judges: the row's own,
+    /// except for an absolute name with `..` after a directory, kept as the
+    /// tables spell it ([`revision_name`]).
+    pub line_md5: HashMap<Arc<str>, NameMd5>,
+    /// Why `line_rows` is empty, when it is.
+    pub no_lines: Option<NoLines>,
     pub dwarf_source: Option<PathBuf>,
     /// Sorted by address.
     pub instrs: Vec<RawInstr>,
@@ -174,6 +219,9 @@ fn load_from_bytes(bytes: Vec<u8>, path: &Path, llvm_bin: Option<&Path>, lim: &b
         );
     }
     let file = object::File::parse(&*bytes).with_context(|| format!("{} is not a recognised object file", path.display()))?;
+    if let Some(why) = unlinked_elf_refusal(&file) {
+        bail!("{} is {why}.", path.display());
+    }
     let relocatable = matches!(file.kind(), object::ObjectKind::Relocatable);
     let format = format!("{:?}", file.format());
     let arch = format!("{:?}", file.architecture()).to_lowercase();
@@ -195,7 +243,14 @@ fn load_from_bytes(bytes: Vec<u8>, path: &Path, llvm_bin: Option<&Path>, lim: &b
     // time and, once there was a budget, several charges for one file.
     let mut dwarf_source = None;
     let mut dwarf_bytes: Option<Vec<u8>> = None;
-    let mut line_rows = load_line_rows(&file).unwrap_or_default();
+    // Why the tables were not read is kept, not dropped: an image with
+    // compressed debug sections read as one with none, and the source
+    // revision read clean over the headers only its tables name (review of
+    // 5b3d964).
+    let (mut line_rows, mut line_md5, mut line_error) = match load_line_rows(&file) {
+        Ok((rows, md5)) => (rows, md5, None),
+        Err(e) => (Vec::new(), HashMap::new(), Some(e)),
+    };
     let (mut inlines, mut subprogram_tus, mut noreturn_subprograms) = load_inlines(&file).unwrap_or_default();
     if is_macho && (line_rows.is_empty() || subprogram_tus.is_empty()) {
         if let Some(dsym) = find_dsym(path) {
@@ -222,12 +277,14 @@ fn load_from_bytes(bytes: Vec<u8>, path: &Path, llvm_bin: Option<&Path>, lim: &b
                     show(img)
                 );
             }
-            line_rows = load_line_rows(&dfile)?;
+            (line_rows, line_md5) = load_line_rows(&dfile)?;
+            line_error = None;
             (inlines, subprogram_tus, noreturn_subprograms) = load_inlines(&dfile).unwrap_or_default();
             dwarf_source = Some(dsym);
             dwarf_bytes = Some(dbytes);
         }
     }
+    let no_lines = no_lines(&file, line_rows.is_empty(), line_error);
     // Sort by address, but put a sequence terminator *before* a real row at
     // the same address. A DWARF `end_sequence` row marks the end of the
     // previous sequence and covers nothing; when the next sequence starts at
@@ -265,6 +322,8 @@ fn load_from_bytes(bytes: Vec<u8>, path: &Path, llvm_bin: Option<&Path>, lim: &b
         stack_sizes,
         stack_sizes_malformed,
         line_rows,
+        line_md5,
+        no_lines,
         dwarf_source,
         instrs,
         inlines,
@@ -273,6 +332,29 @@ fn load_from_bytes(bytes: Vec<u8>, path: &Path, llvm_bin: Option<&Path>, lim: &b
         bytes,
         dwarf_bytes,
         objdump_path,
+    })
+}
+
+/// Why an image has no line rows, if it has none.
+fn no_lines(file: &object::File, empty: bool, error: Option<anyhow::Error>) -> Option<NoLines> {
+    match (empty, error) {
+        (false, _) => None,
+        // before Absent: GNU's `.zdebug_` sections are not found by the
+        // `.debug_` names, so a table there reads as none at all
+        (true, _) if compressed_debug(file) => Some(NoLines::Compressed),
+        (true, None) => Some(NoLines::Absent),
+        (true, Some(e)) => Some(NoLines::Unreadable(format!("{e:#}"))),
+    }
+}
+
+/// Whether the file's debug sections are compressed: ELF's SHF_COMPRESSED
+/// (`-gz`, a linker's `--compress-debug-sections`) or GNU's older `.zdebug_`
+/// sections ([`NoLines::Compressed`]).
+fn compressed_debug(file: &object::File) -> bool {
+    file.sections().any(|s| {
+        let name = s.name().unwrap_or("");
+        name.starts_with(".zdebug")
+            || (name.starts_with(".debug") && matches!(s.flags(), object::SectionFlags::Elf { sh_flags } if sh_flags & u64::from(object::elf::SHF_COMPRESSED) != 0))
     })
 }
 
@@ -789,14 +871,32 @@ pub(crate) type LoadedDwarf<'a> = (gimli::DwarfSections<Cow<'a, [u8]>>, gimli::R
 /// Load all DWARF sections using `uncompressed_data()`, so compressed
 /// (`SHF_COMPRESSED`) ELF sections fail cleanly rather than feeding raw
 /// compressed bytes to `gimli` (#9.11).
-pub(crate) fn dwarf_sections_of<'a>(file: &'a object::File<'a>) -> Result<LoadedDwarf<'a>> {
+///
+/// With `relocate`, the sections of a relocatable ELF object (`.o`) are read
+/// as a linker would leave them. For a target whose relocations carry their
+/// addend (RELA: x86-64, AArch64), every reference from one DWARF section
+/// into another -- a line table's file name, a unit's directory -- and every
+/// code address is 0 in the section until its relocation is applied, so
+/// every name read as the section's first string and every row sat at
+/// address 0 (review of 23e46aa). They are applied to a copy. An object
+/// whose line tables, or the tables their addresses come from, hold a
+/// relocation that is not applied never gets here: [`unlinked_elf_refusal`]
+/// refused it at load, as it did one whose code lies in more than one
+/// section. A relocation elsewhere that is not applied -- a thread-local
+/// variable's location -- is left as it is, since nothing read here uses
+/// it. Linked images, and Mach-O objects, hold the values themselves. The
+/// data-coupling reader does not ask for this: in an object, a global's
+/// address is a relocation (#169).
+pub(crate) fn dwarf_sections_of<'a>(file: &'a object::File<'a>, relocate: bool) -> Result<LoadedDwarf<'a>> {
     let endian = if file.is_little_endian() { gimli::RunTimeEndian::Little } else { gimli::RunTimeEndian::Big };
+    let relocatable = relocate && file.format() == object::BinaryFormat::Elf && file.kind() == object::ObjectKind::Relocatable;
     let mut sizes = DwarfSizes { debug_line: 0, debug_info: 0, debug_ranges: 0 };
     let load_section = |id: gimli::SectionId| -> Result<Cow<'a, [u8]>> {
         // Mach-O DWARF sections are named "__debug_info" inside "__DWARF".
         let name = id.name();
         let sect = file.section_by_name(name).or_else(|| file.section_by_name(&format!("__{}", name.trim_start_matches('.'))));
         let bytes = match sect {
+            Some(s) if relocatable => relocated(file, &s, s.uncompressed_data()?),
             Some(s) => s.uncompressed_data()?,
             None => Cow::Borrowed(&[][..]),
         };
@@ -812,19 +912,150 @@ pub(crate) fn dwarf_sections_of<'a>(file: &'a object::File<'a>) -> Result<Loaded
     Ok((sections, endian, sizes))
 }
 
-fn load_line_rows(file: &object::File) -> Result<Vec<LineRow>> {
-    let (sections, endian, sizes) = dwarf_sections_of(file)?;
+/// Whether [`relocated`] applies `r`, adding it to `map`: a relocation of the
+/// kind DWARF uses -- 32 or 64 bits, absolute, to a symbol or a section --
+/// as `object`'s map for DWARF computes it. Any other kind -- RISC-V's and
+/// LoongArch's ADD/SUB pairs, or every relocation of a target `object` does
+/// not know -- comes back with size 0, and is not.
+fn applied<'a>(file: &'a object::File<'a>, map: &mut object::read::RelocationMap, offset: u64, r: object::Relocation) -> bool {
+    matches!(r.size() / 8, 4 | 8) && map.add(file, offset, r).is_ok()
+}
+
+/// Why an unlinked ELF object (`.o`) is not analysed, or `None` for any
+/// other file (review of 30e4bed). Until it is linked, each of its sections
+/// starts at address 0, so:
+///
+/// - with code in more than one section -- `-ffunction-sections`, or the
+///   section of its own a C++ inline function or template emitted out of
+///   line takes -- the instructions and the line rows of different
+///   functions share addresses, and an instruction of a function never run
+///   took a covered line of another;
+/// - on 64-bit PowerPC's ELFv1 a function symbol names the function's
+///   descriptor in `.opd`, not its code, and the descriptor's address was
+///   read as the code's: another function's instructions;
+/// - where its line tables, or the tables their addresses come from, hold a
+///   relocation [`relocated`] does not apply, their rows are not where the
+///   linker puts them (RISC-V's and LoongArch's relaxation: a pair per row),
+///   nor, for a target `object` does not know, their file names.
+///
+/// A relocation in the units' own records is not looked at: an unknown
+/// target has unapplied ones in its line tables too, and a known one's that
+/// are not applied there are thread-local variables' locations, which
+/// nothing here reads.
+fn unlinked_elf_refusal(file: &object::File) -> Option<String> {
+    use object::read::elf::FileHeader;
+    if file.format() != object::BinaryFormat::Elf || file.kind() != object::ObjectKind::Relocatable {
+        return None;
+    }
+    let listed = |names: Vec<String>| {
+        let (first, rest) = names.split_at(names.len().min(5));
+        if rest.is_empty() {
+            first.join(", ")
+        } else {
+            format!("{}, and {} more", first.join(", "), rest.len())
+        }
+    };
+    let code: Vec<String> = file.sections().filter(|s| s.kind() == object::SectionKind::Text && s.size() > 0).map(|s| s.name().unwrap_or("?").to_string()).collect();
+    if code.len() > 1 {
+        return Some(format!(
+            "an unlinked object with {} code sections ({}). Until it is linked, each section's code starts at address 0, so the instructions and source lines of different functions share addresses and cannot be told apart. Link it, with its test harness or into the image, and pass that binary; or compile it with all its code in one section (no -ffunction-sections; a C++ inline function or template emitted out of line takes a section of its own)",
+            code.len(),
+            listed(code)
+        ));
+    }
+    let descriptors: Vec<String> = file
+        .symbols()
+        .filter(|s| s.kind() == object::SymbolKind::Text && s.is_definition())
+        .filter(|s| s.section_index().and_then(|i| file.section_by_index(i).ok()).is_some_and(|sec| sec.name() == Ok(".opd")))
+        .map(|s| s.name().unwrap_or("?").to_string())
+        .collect();
+    if !descriptors.is_empty() {
+        return Some(format!(
+            "an unlinked 64-bit PowerPC ELFv1 object. Its function symbols ({}) name each function's descriptor in .opd, not its code, and the analysis takes a function symbol for the start of its code, so it would read other code for each; ELFv1 descriptors are not followed",
+            listed(descriptors)
+        ));
+    }
+    let mut kinds: BTreeSet<(&str, u32)> = BTreeSet::new();
+    let mut count = 0usize;
+    for name in [".debug_line", ".debug_str_offsets", ".debug_addr", ".debug_rnglists", ".debug_ranges", ".debug_aranges"] {
+        let Some(s) = file.section_by_name(name) else { continue };
+        let mut map = object::read::RelocationMap::default();
+        for (offset, r) in s.relocations() {
+            let r_type = match r.flags() {
+                object::RelocationFlags::Elf { r_type } => r_type,
+                _ => u32::MAX,
+            };
+            if !applied(file, &mut map, offset, r) {
+                count += 1;
+                kinds.insert((name, r_type));
+            }
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let machine = match file {
+        object::File::Elf32(f) => f.elf_header().e_machine(f.endian()),
+        object::File::Elf64(f) => f.elf_header().e_machine(f.endian()),
+        _ => 0,
+    };
+    let relax = matches!(machine, object::elf::EM_RISCV | object::elf::EM_LOONGARCH);
+    Some(format!(
+        "an unlinked object whose line tables hold {count} relocation(s) of a kind not applied here ({}), so the addresses of their rows, and for a target not known here their file names, are not as a linker leaves them. Link it and pass that binary{}",
+        listed(kinds.into_iter().map(|(name, t)| format!("ELF type {t} in {name}")).collect()),
+        if relax { "; or compile it with -mno-relax, which leaves its line tables no relocation of that kind" } else { "" }
+    ))
+}
+
+/// `bytes`, the data of the relocatable object's section `s`, with each of
+/// its relocations [`applied`] -- of the kind DWARF uses -- applied, as
+/// `object`'s map for DWARF computes it.
+fn relocated<'a>(file: &'a object::File<'a>, s: &object::Section<'a, 'a>, bytes: Cow<'a, [u8]>) -> Cow<'a, [u8]> {
+    let mut map = object::read::RelocationMap::default();
+    let mut at: Vec<(u64, usize)> = Vec::new();
+    for (offset, r) in s.relocations() {
+        let size = usize::from(r.size() / 8);
+        if applied(file, &mut map, offset, r) {
+            at.push((offset, size));
+        }
+    }
+    if at.is_empty() {
+        return bytes;
+    }
+    let little = file.is_little_endian();
+    let mut out = bytes.into_owned();
+    for (offset, size) in at {
+        let Some(slot) = usize::try_from(offset).ok().and_then(|o| out.get_mut(o..o.checked_add(size)?)) else { continue };
+        let mut raw = [0u8; 8];
+        if little {
+            raw[..size].copy_from_slice(slot);
+        } else {
+            raw[8 - size..].copy_from_slice(slot);
+        }
+        let value = map.relocate(offset, if little { u64::from_le_bytes(raw) } else { u64::from_be_bytes(raw) });
+        if little {
+            slot.copy_from_slice(&value.to_le_bytes()[..size]);
+        } else {
+            slot.copy_from_slice(&value.to_be_bytes()[8 - size..]);
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn load_line_rows(file: &object::File) -> Result<LineTables> {
+    let (sections, endian, sizes) = dwarf_sections_of(file, true)?;
     let dwarf = sections.borrow(|section| gimli::EndianSlice::new(section, endian));
     load_line_rows_from_dwarf(&dwarf, sizes.debug_line)
 }
 
-fn load_line_rows_from_dwarf(dwarf: &gimli::Dwarf<gimli::EndianSlice<'_, gimli::RunTimeEndian>>, debug_line_len: usize) -> Result<Vec<LineRow>> {
+fn load_line_rows_from_dwarf(dwarf: &gimli::Dwarf<gimli::EndianSlice<'_, gimli::RunTimeEndian>>, debug_line_len: usize) -> Result<LineTables> {
     // At most 1 opcode per byte in `.debug_line` can emit a row; capping at
     // 2x section bytes (with a generous floor for tiny tables) guards against
     // pathological line-program amplification (#9.3).
     let max_rows = debug_line_len.saturating_mul(2).clamp(65_536, 16_000_000);
     let mut rows = Vec::new();
     let mut intern: HashMap<String, Arc<str>> = HashMap::new();
+    let mut md5s: HashMap<Arc<str>, NameMd5> = HashMap::new();
     let mut units = dwarf.units();
     while let Some(header) = units.next()? {
         let unit = dwarf.unit(header)?;
@@ -840,7 +1071,7 @@ fn load_line_rows_from_dwarf(dwarf: &gimli::Dwarf<gimli::EndianSlice<'_, gimli::
             let file = match file_cache.get(&row.file_index()) {
                 Some(f) => f.clone(),
                 None => {
-                    let s = row
+                    let (s, spelled) = row
                         .file(&header)
                         .map(|fe| {
                             let mut p = PathBuf::new();
@@ -851,10 +1082,10 @@ fn load_line_rows_from_dwarf(dwarf: &gimli::Dwarf<gimli::EndianSlice<'_, gimli::
                             }
                             p.push(dir);
                             p.push(name);
-                            normalize(&p)
+                            (normalize(&p), revision_name(&p))
                         })
                         .unwrap_or_default();
-                    let arc = match intern.get(&s) {
+                    let mut interned = |s: String| match intern.get(&s) {
                         Some(hit) => hit.clone(),
                         None => {
                             let arc: Arc<str> = Arc::from(s.as_str());
@@ -862,6 +1093,22 @@ fn load_line_rows_from_dwarf(dwarf: &gimli::Dwarf<gimli::EndianSlice<'_, gimli::
                             arc
                         }
                     };
+                    let arc = interned(s);
+                    // what the tables record of it is kept under the name the
+                    // source revision judges it by
+                    let judged = match spelled {
+                        Some(raw) => interned(raw),
+                        None => arc.clone(),
+                    };
+                    // a table's entries all carry an MD5, or none does
+                    let md5 = row.file(&header).filter(|_| header.file_has_md5()).map(|fe| *fe.md5());
+                    let seen = md5s.entry(judged).or_default();
+                    match md5 {
+                        Some(m) => {
+                            seen.md5.insert(m);
+                        }
+                        None => seen.without = true,
+                    }
                     file_cache.insert(row.file_index(), arc.clone());
                     arc
                 }
@@ -869,12 +1116,12 @@ fn load_line_rows_from_dwarf(dwarf: &gimli::Dwarf<gimli::EndianSlice<'_, gimli::
             rows.push(LineRow { address: row.address(), file, line: row.line().map(|l| l.get() as u32).unwrap_or(0), is_stmt: row.is_stmt(), end_sequence: row.end_sequence() });
         }
     }
-    Ok(rows)
+    Ok((rows, md5s))
 }
 
 /// Walk every compilation unit for `DW_TAG_inlined_subroutine` entries.
 fn load_inlines(file: &object::File) -> Result<DebugInfo> {
-    let (sections, endian, sizes) = dwarf_sections_of(file)?;
+    let (sections, endian, sizes) = dwarf_sections_of(file, true)?;
     let budget_bytes = sizes.debug_info.saturating_add(sizes.debug_ranges);
     let dwarf = sections.borrow(|section| gimli::EndianSlice::new(section, endian));
     load_inlines_from_dwarf(&dwarf, budget_bytes)
@@ -1029,14 +1276,21 @@ fn truthy<R: gimli::Reader>(v: &gimli::AttributeValue<R>) -> bool {
     }
 }
 
-/// Lexically normalise `a/./b/../c` without touching the filesystem.
+/// Lexically normalise `a/./b/../c` without touching the filesystem. A `..`
+/// with nothing before it to remove is dropped: a relative name's leading
+/// `..` climbs out of a directory the name does not record, so `../src/a.c`
+/// is `src/a.c`, which the source root or the end of a file ingest read then
+/// places by its MD5 (BF-REVISION-001); and above the root is the root.
 pub fn normalize(p: &Path) -> String {
     let mut parts: Vec<String> = Vec::new();
     for c in p.components() {
         match c {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                parts.pop();
+                // never the root's own (empty) part
+                if parts.last().is_some_and(|p| !p.is_empty()) {
+                    parts.pop();
+                }
             }
             std::path::Component::RootDir => parts.push(String::new()),
             other => parts.push(other.as_os_str().to_string_lossy().into_owned()),
@@ -1048,6 +1302,30 @@ pub fn normalize(p: &Path) -> String {
     } else {
         s
     }
+}
+
+/// The name the source revision judges a line-table file by, where it is not
+/// the row's [`normalize`]d one: an absolute name with `..` after a
+/// directory, as the tables spell it (review of 5b3d964). The kernel resolves
+/// a symlink before the `..` that follows it, so with `link -> a/b`,
+/// `link/../util.c` is `a/util.c`, the file the build compiled; folded by its
+/// text it was the top-level `util.c`, and an edit the build read was judged
+/// clean. The rows keep the normalised name, as llvm-cov's coverage mapping
+/// folds `..` by its text too. A relative name keeps it as well: it is placed
+/// by its MD5, from a directory the tables do not record.
+pub fn revision_name(p: &Path) -> Option<String> {
+    if !p.is_absolute() {
+        return None;
+    }
+    let mut named = false;
+    for c in p.components() {
+        match c {
+            std::path::Component::Normal(_) => named = true,
+            std::path::Component::ParentDir if named => return Some(p.to_string_lossy().into_owned()),
+            _ => {}
+        }
+    }
+    None
 }
 
 impl Binary {
@@ -1764,6 +2042,8 @@ mod tests {
             stack_sizes: vec![],
             stack_sizes_malformed: false,
             line_rows: vec![],
+            line_md5: Default::default(),
+            no_lines: None,
             dwarf_source: None,
             instrs: vec![],
             inlines: vec![],
@@ -1824,6 +2104,8 @@ mod tests {
             stack_sizes: vec![],
             stack_sizes_malformed: false,
             line_rows: vec![],
+            line_md5: Default::default(),
+            no_lines: None,
             dwarf_source: None,
             instrs: vec![],
             inlines: vec![],
@@ -2017,6 +2299,30 @@ mod tests {
         assert!(load_discovered(&hard, None, &lim).is_err(), "hardlink (nlink > 1) must be refused");
     }
 
+    #[test]
+    fn normalize_drops_a_leading_parent_and_never_climbs_above_the_root() {
+        for (p, want) in [("a/./b/../c", "a/c"), ("../src/a.c", "src/a.c"), ("../../a.c", "a.c"), ("/../x", "/x"), ("/a/../../x", "/x"), ("/", "/"), ("/..", "/")] {
+            assert_eq!(normalize(Path::new(p)), want, "{p}");
+        }
+    }
+
+    /// The source revision takes an absolute name with `..` after a
+    /// directory as the tables spell it, to resolve as the kernel does
+    /// (review of 5b3d964); every other name by its normalised form.
+    #[test]
+    fn only_an_absolute_name_with_dotdot_after_a_directory_keeps_its_spelling() {
+        for (p, want) in [
+            ("/r/link/../util.c", Some("/r/link/../util.c")),
+            ("/r/a/./b/../c.h", Some("/r/a/./b/../c.h")),
+            ("/r/a/util.c", None),
+            ("/../x", None),
+            ("link/../util.c", None),
+            ("../src/a.c", None),
+        ] {
+            assert_eq!(revision_name(Path::new(p)).as_deref(), want, "{p}");
+        }
+    }
+
     /// Compressed (`SHF_COMPRESSED`) ELF `.debug_info` must fail cleanly via
     /// `uncompressed_data()`, never feeding raw compressed bytes to gimli (#9.11).
     #[test]
@@ -2066,7 +2372,64 @@ mod tests {
         push_shdr(&mut elf, 11, SHT_PROGBITS, u64::from(SHF_COMPRESSED), dbg_off, dbg_size);
 
         let file = object::File::parse(&*elf).expect("synthetic ELF64");
-        assert!(dwarf_sections_of(&file).is_err(), "SHF_COMPRESSED debug section must fail cleanly");
+        assert!(dwarf_sections_of(&file, false).is_err(), "SHF_COMPRESSED debug section must fail cleanly");
+        assert!(dwarf_sections_of(&file, true).is_err(), "SHF_COMPRESSED debug section must fail cleanly");
+    }
+
+    /// GNU's compressed `.zdebug_line` is reported as compressed, not as no
+    /// line table at all: it is not found by the `.debug_` names it is read by.
+    #[test]
+    fn a_gnu_zdebug_line_table_is_compressed_not_absent() {
+        use object::elf::*;
+        let image = |name: &[u8]| {
+            let mut elf = vec![0u8; 64];
+            elf[0..4].copy_from_slice(b"\x7fELF");
+            elf[4] = 2; // ELFCLASS64
+            elf[5] = 1; // ELFDATA2LSB
+            elf[6] = 1;
+            elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+            elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+            elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+            elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+            elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+            elf[60..62].copy_from_slice(&3u16.to_le_bytes());
+            elf[62..64].copy_from_slice(&1u16.to_le_bytes());
+            let shstr_off = elf.len() as u64;
+            let mut shstr = b"\0.shstrtab\0".to_vec();
+            shstr.extend_from_slice(name);
+            shstr.push(0);
+            elf.extend_from_slice(&shstr);
+            let dbg_off = elf.len() as u64;
+            // GNU's header: "ZLIB", then the size big-endian, then the stream
+            elf.extend_from_slice(b"ZLIB");
+            elf.extend_from_slice(&64u64.to_be_bytes());
+            elf.extend_from_slice(&[0x78, 0x9c, 0x03, 0x00]);
+            let dbg_size = elf.len() as u64 - dbg_off;
+            let shoff = elf.len() as u64;
+            elf[40..48].copy_from_slice(&shoff.to_le_bytes());
+            for (n, ty, off, sz) in [(0u32, SHT_NULL, 0, 0), (1, SHT_STRTAB, shstr_off, shstr.len() as u64), (11, SHT_PROGBITS, dbg_off, dbg_size)] {
+                elf.extend_from_slice(&n.to_le_bytes());
+                elf.extend_from_slice(&ty.to_le_bytes());
+                elf.extend_from_slice(&0u64.to_le_bytes());
+                elf.extend_from_slice(&0u64.to_le_bytes());
+                elf.extend_from_slice(&off.to_le_bytes());
+                elf.extend_from_slice(&sz.to_le_bytes());
+                elf.extend_from_slice(&0u32.to_le_bytes());
+                elf.extend_from_slice(&0u32.to_le_bytes());
+                elf.extend_from_slice(&1u64.to_le_bytes());
+                elf.extend_from_slice(&0u64.to_le_bytes());
+            }
+            elf
+        };
+        let read = |name: &[u8]| {
+            let bytes = image(name);
+            let file = object::File::parse(&*bytes).unwrap();
+            let (rows, _) = load_line_rows(&file).unwrap();
+            no_lines(&file, rows.is_empty(), None)
+        };
+        assert!(matches!(read(b".zdebug_line"), Some(NoLines::Compressed)), "{:?}", read(b".zdebug_line"));
+        // and an image with no table at all is still Absent
+        assert!(matches!(read(b".comment"), Some(NoLines::Absent)), "{:?}", read(b".comment"));
     }
 
     /// `load_line_rows_from_dwarf` interns file paths as `Arc<str>` so repeated
@@ -2123,9 +2486,11 @@ mod tests {
         })
         .unwrap();
         let dwarf = sections.borrow(|s| gimli::EndianSlice::new(s.as_slice(), gimli::RunTimeEndian::Little));
-        let rows = load_line_rows_from_dwarf(&dwarf, line.len()).unwrap();
+        let (rows, md5s) = load_line_rows_from_dwarf(&dwarf, line.len()).unwrap();
         assert!(rows.len() >= 2);
         assert!(Arc::ptr_eq(&rows[0].file, &rows[1].file), "rows for the same file must share one Arc<str>");
+        // DWARF 4 records no MD5
+        assert_eq!(md5s.get(&rows[0].file), Some(&NameMd5 { md5: BTreeSet::new(), without: true }));
     }
 
     /// `load_inlines_from_dwarf` enforces a total range-entry budget so many

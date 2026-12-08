@@ -175,7 +175,7 @@ example = "c-lib"
 evidence = "examples/c-lib/build-lib.sh:30"
 pattern = 'rcs build-lib/libflight\.a'
 proof = "crates/ingest/tests/unlinked_objects.rs::unlinked_objects_under_report_coupling_stack_and_the_entry_point"
-caveat = "Shown on the library's five objects from `build-lib.sh`, against the same library linked with its harness. Every object is named UNLINKED in the evidence; only the first object's symbols, stack and data coupling are analysed, global-data references stay relocations so coupling is not reported, stack chains stop at the unit boundary, and with no entry point no dead code is claimed. Linking the library with its harness is the supported route."
+caveat = "Shown on the library's five objects from `build-lib.sh`, against the same library linked with its harness. Every object is named UNLINKED in the evidence; only the first object's symbols, stack and data coupling are analysed, global-data references stay relocations so coupling is not reported, stack chains stop at the unit boundary, and with no entry point no dead code is claimed. Linking the library with its harness is the supported route. An ELF object the analyses would read wrong is refused instead, saying why, and what to pass where there is a way around it: code in more than one section (`-ffunction-sections`, or a C++ inline function or template emitted out of line, which takes a section of its own), 64-bit PowerPC ELFv1 function descriptors, or a line-table relocation that is not applied (RISC-V and LoongArch linker relaxation, which `-mno-relax` avoids, or any relocation of a target not known here, such as Lanai). That is shown on committed objects, in `crates/ingest/tests/unlinked_elf_refused.rs`."
 
 [[row]]
 id = "c.dynamic-frame"

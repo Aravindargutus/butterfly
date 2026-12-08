@@ -111,7 +111,41 @@ fn discovery_does_not_read_an_unrelated_file_whole() {
 
     let found = with_env("BUTTERFLY_MAX_OBJECT_MB", "1", || butterfly_ingest::discover(&d).expect("discovery still succeeds"));
     assert!(found.objects.is_empty(), "the blob is not an object: {:?}", found.objects);
+    assert!(found.objects_left_out.is_empty(), "nor an object left out: {:?}", found.objects_left_out);
     assert_eq!(found.coverage_json, d.join("coverage.json"), "and the export is still found");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// An object discovery finds by its header but leaves out -- here larger
+/// than the object limit -- is said in the evidence. It was dropped without
+/// a word, and the evidence had none of its code and did not say why
+/// (review of 5b3d964). The limit stays.
+#[test]
+fn an_object_discovery_leaves_out_is_named_in_the_evidence() {
+    let d = scratch("left-out");
+    let src = d.join("a.c");
+    std::fs::write(&src, "int f(void) {\n  return 0;\n}\n").unwrap();
+    std::fs::write(d.join("coverage.json"), export(&src)).unwrap();
+    // an ELF header, and 2 MiB against a 1 MiB cap
+    let mut big = b"\x7fELF\x02\x01\x01".to_vec();
+    big.resize(2 * 1024 * 1024, 0);
+    std::fs::write(d.join("big.o"), big).unwrap();
+
+    let ev = with_env("BUTTERFLY_MAX_OBJECT_MB", "1", || {
+        let mut o = butterfly_ingest::discover(&d).expect("discovery still succeeds");
+        assert!(o.objects.is_empty(), "{:?}", o.objects);
+        assert_eq!(o.objects_left_out.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(), vec![d.join("big.o")]);
+        o.source_root = Some(d.clone());
+        butterfly_ingest::ingest(&o).expect("the coverage is still ingested")
+    });
+    let said: Vec<&String> = ev.provenance.caveats.iter().filter(|c| c.contains("big.o")).collect();
+    assert_eq!(said.len(), 1, "{:?}", ev.provenance.caveats);
+    assert!(
+        said[0].starts_with(&format!("{}: discovery left this object out of the analysis, so none of its code is in this evidence: this ", d.join("big.o").display())),
+        "{}",
+        said[0]
+    );
+    assert!(said[0].contains("BUTTERFLY_MAX_OBJECT_MB"), "and the limit to raise: {}", said[0]);
     let _ = std::fs::remove_dir_all(d);
 }
 
