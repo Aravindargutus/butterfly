@@ -376,6 +376,9 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
         },
         llvm_bin,
     );
+    // the probe ran the compiler: the output directory still the one held
+    // before anything is made in it
+    still(&[])?;
     if let Some(d) = &llvm {
         eprintln!("llvm     : {}", d.display());
     }
@@ -417,6 +420,8 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
         "custom" => ("not identified (custom coverage build command)".to_string(), None),
         _ => identify_compiler(if cov_cc.is_empty() { default_cc(kind) } else { cov_cc.clone() }.as_str(), kind, &src_root),
     };
+    // asking its version ran the compiler, before the build writes by name
+    still(&[&cov_held])?;
     match kind {
         "clang" | "gcc" | "rustc" => {
             let cc = if cov_cc.is_empty() { default_cc(kind) } else { cov_cc.clone() };
@@ -474,6 +479,8 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
     crate::publish_output(&held_out, "coverage.json", &export)?;
     eprintln!("  wrote {}", cov_json.display());
     let coverage_toolchain = coverage_toolchain_info(&compiler_instr, &llvm_profdata, &llvm_cov, &cov_dir);
+    // the tools asked their versions ran there
+    still(&[&cov_held])?;
 
     // ---- 2. variants ----------------------------------------------------
     let mut results = Vec::new();
@@ -502,6 +509,14 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
         // the directory the objects and their `.su` files are in, held: the
         // `.su` files are read by name, by ingest, after more commands run
         let mut obj_held: Option<butterfly_ingest::fsauth::HeldDir> = None;
+        let obj_still = |obj: &Option<butterfly_ingest::fsauth::HeldDir>| -> Result<()> {
+            match obj {
+                Some(obj) if !vheld.holds(std::ffi::OsStr::new(OBJ_DIR), obj) => {
+                    bail!("{} is no longer the directory the build made for the objects: a command it ran replaced it.", obj.path().display())
+                }
+                _ => Ok(()),
+            }
+        };
         match kind {
             "clang" | "gcc" | "rustc" => {
                 let cc = if cfg.compiler.cc.is_empty() { default_cc(kind) } else { cfg.compiler.cc.clone() };
@@ -555,6 +570,10 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
         } else {
             identify_compiler(&if cfg.compiler.cc.is_empty() { default_cc(kind) } else { cfg.compiler.cc.clone() }, kind, &vdir)
         };
+        // asking its version ran the compiler, before the variant's files
+        // are read by name
+        still(&[&vheld])?;
+        obj_still(&obj_held)?;
         let compiler_path = compiler_path.map(|p| format!("compiler_path={}\n", p.display())).unwrap_or_default();
         crate::publish_output(
             &vheld,
@@ -601,11 +620,7 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
         // read by name: still the directories checked, or the evidence is
         // of another build's files
         still(&[&vheld])?;
-        if let Some(obj) = &obj_held {
-            if !vheld.holds(std::ffi::OsStr::new(OBJ_DIR), obj) {
-                bail!("{} is no longer the directory the build made for the objects: a command it ran replaced it.", obj.path().display());
-            }
-        }
+        obj_still(&obj_held)?;
         ev.provenance.caveats.insert(0, format!("EXPLORATORY BUILD: variant `{}` was compiled by `butterfly build`, not by the configuration-controlled build. Use it to understand the optimiser; it is not certification evidence.", v.name));
         let ev_path = crate::publish_output(&held_out, &format!("evidence-{}.json", v.name), serde_json::to_string(&ev)?.as_bytes())?;
         eprintln!("  wrote {}  ({} instr, {} gaps)", ev_path.display(), ev.summary.instructions_total, ev.summary.gaps_total);

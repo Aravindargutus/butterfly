@@ -431,7 +431,20 @@ impl<'a> Prepared<'a> {
     fn placed_by(&self, i: usize, p: &Path) -> bool {
         let m = &self.by_md5[i];
         let fold = |q: &Path| if self.fold { q.to_string_lossy().to_lowercase() } else { q.to_string_lossy().into_owned() };
-        m.at == p || fold(&m.by) == fold(p)
+        // the file it was placed at is its own name only where no link was
+        // on the way: past one, the file's own name is another
+        fold(&m.by) == fold(p) || (m.through.is_empty() && m.at == p)
+    }
+
+    /// How a placement is shown among the files it could be: by the file
+    /// it stands at, and, where a link was on the way, by the name it was
+    /// placed by first, as the file's own name may be another of them.
+    fn shown_as(&self, i: usize, top: &Path, at: &str) -> String {
+        let m = &self.by_md5[i];
+        match m.by.strip_prefix(top) {
+            Ok(by) if !m.through.is_empty() => format!("{} (through a link, at {at})", by.display()),
+            _ => at.to_string(),
+        }
     }
 
     /// A file name as names are matched: in lower case where case is not
@@ -751,7 +764,7 @@ fn prepare<'a>(req: &Request<'a>, fold: bool) -> Prepared<'a> {
                         // names on it are the ones the build went through,
                         // judged only if the placement stands
                         let through = walk_on(&start.join(&f.path), &at).map(|w| w.through.into_iter().collect()).unwrap_or_default();
-                        by_md5.push(Md5Placement { shown, tail: end, want, at, by: start.join(&f.path), through });
+                        by_md5.push(Md5Placement { shown, tail: end, want, at, by: start.join(&f.path).components().collect(), through });
                         continue;
                     }
                 }
@@ -878,6 +891,16 @@ fn resolve(p: &Path) -> Walked {
         }
     }
     Walked { at: cur, through, lost }
+}
+
+/// Whether a link leads to no file: to a directory or other non-file, or
+/// to nothing, or round a loop. One that cannot be followed for want of
+/// permission may lead to a file, and does not say it does not.
+fn names_no_file(link: &Path) -> bool {
+    match link.metadata() {
+        Ok(m) => !m.is_file(),
+        Err(e) => e.kind() != std::io::ErrorKind::PermissionDenied,
+    }
 }
 
 /// `name` in `dir` as `dir` lists it. Where the file system finds a name in
@@ -1768,8 +1791,9 @@ fn git_ambiguous(git: &Git, top: &Path, repo: &Repo, prepared: &Prepared, req: &
         if ids.is_empty() || in_sub(&rel) {
             continue;
         }
-        // a link to a directory, or to nothing, names no file
-        if p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) && !p.metadata().is_ok_and(|m| m.is_file()) {
+        // a link to a directory, or to nothing, names no file; one that
+        // cannot be followed may, and is judged unread
+        if p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) && names_no_file(&p) {
             continue;
         }
         let real = real_path(&p);
@@ -1790,17 +1814,21 @@ fn git_ambiguous(git: &Git, top: &Path, repo: &Repo, prepared: &Prepared, req: &
             if digest.is_some_and(|d| d != m.want) {
                 continue;
             }
-            let (shown, placed) = standing.entry(i).or_insert_with(|| {
-                let Ok(rel) = m.at.strip_prefix(top) else { return (format!("{} (outside the working copy)", m.at.display()), Standing::Elsewhere) };
+            let (at_shown, placed) = standing.entry(i).or_insert_with(|| {
+                // the links on the way are judged wherever the file stands
+                let Ok(rel) = m.at.strip_prefix(top) else {
+                    return (format!("{} (outside the working copy)", m.at.display()), Standing::Elsewhere.and(links(&mut m.through.iter())));
+                };
                 let rel = rel.as_os_str().as_bytes();
                 if in_sub(rel) {
-                    return (format!("{} (in a submodule)", show(rel)), Standing::Elsewhere);
+                    return (format!("{} (in a submodule)", show(rel)), Standing::Elsewhere.and(links(&mut m.through.iter())));
                 }
                 // with every link the build went through to it
                 let file = if read_file(&m.at, req.max_file_bytes).ok().flatten().is_some_and(|b| as_head(rel, &b)) { Standing::Same } else { Standing::Changed };
                 (show(rel), file.and(links(&mut m.through.iter())))
             });
             let other = if digest.is_some() { show(&rel) } else { format!("{} (unread)", show(&rel)) };
+            let shown = prepared.shown_as(i, top, at_shown);
             match placed.against(here) {
                 Between::Alike => {}
                 Between::Differs => found.ambiguous.entry(i).or_insert_with(|| vec![shown.clone()]).push(other),

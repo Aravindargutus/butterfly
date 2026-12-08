@@ -94,7 +94,9 @@ this one.
   untracked or changed copy of a tracked file), the name is not placed
   either, and the doubt names both. Each is judged as the build would have
   read it by that name, with the file a link leads to and every link on the
-  way, and a file added to git's index and not committed is among them.
+  way, and a file added to git's index and not committed is among them, as
+  is the file itself where a link on the way placed the name at it, and a
+  link that cannot be followed for want of permission (judged not read).
   Where both differ from the revision,
   the record is `modified` whichever the build read: both are judged, and a
   note names them. A name is matched without regard to case where the file

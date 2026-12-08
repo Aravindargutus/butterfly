@@ -1553,16 +1553,14 @@ fn each_placement_and_each_copy_stands_on_its_own_links() {
 /// HEAD does not hold -- is one change outside the build.
 #[test]
 fn an_unmerged_path_is_counted_outside_once() {
-    let d = repo_with("unmerged", &[("src/a.c", "int a;\n")]);
+    let d = repo_with("unmerged", &[("src/a.c", "int a;\n"), ("new.c", "int x = 0;\n")]);
     let base = g(&d, &["rev-parse", "--abbrev-ref", "HEAD"]).trim().to_string();
     g(&d, &["checkout", "-q", "-b", "other"]);
     write(&d, "new.c", "int x = 1;\n");
-    g(&d, &["add", "new.c"]);
-    g(&d, &["commit", "-q", "-m", "one"]);
+    g(&d, &["commit", "-q", "-am", "edit"]);
     g(&d, &["checkout", "-q", &base]);
-    write(&d, "new.c", "int x = 2;\n");
-    g(&d, &["add", "new.c"]);
-    g(&d, &["commit", "-q", "-m", "two"]);
+    g(&d, &["rm", "-q", "new.c"]);
+    g(&d, &["commit", "-q", "-m", "delete"]);
     // fails, with the conflict: run as `g` runs git, without its check
     let _ = Command::new(git_exe())
         .current_dir(&d)
@@ -1577,7 +1575,8 @@ fn an_unmerged_path_is_counted_outside_once() {
         .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
         .args(["merge", "-q", "other"])
         .output();
-    assert!(g(&d, &["ls-files", "-u"]).lines().count() >= 2, "an add/add conflict");
+    assert!(g(&d, &["ls-files", "-u"]).lines().count() >= 2, "a modify/delete conflict");
+    assert!(g(&d, &["ls-tree", "HEAD", "new.c"]).is_empty(), "HEAD does not hold it");
     let r = run(&d, &[d.join("src/a.c")], &[]);
     assert_eq!(r.outside_build, Some(1), "{r:#?}");
 }
@@ -1603,4 +1602,64 @@ fn a_placements_links_are_judged_only_where_it_stands() {
     let r = run_recorded(&d, &read, &named);
     assert_eq!((r.state.clone(), changes(&r)), (SourceState::Modified, vec![("inc".to_string(), Change::Content), ("x/inc/util.h".to_string(), Change::NotInRevision)]), "{r:#?}");
     assert_eq!(run_recorded(&d, &read, &[]).state, SourceState::Clean);
+}
+
+/// The file a name was placed at through a link has a name of its own,
+/// which is another the build could have read: with the link retargeted
+/// and the file clean, the name is ambiguous, not taken as the link's
+/// (review of the fix for 4d39dca).
+#[test]
+fn the_file_a_link_placed_a_name_at_is_another_name_for_it() {
+    let util = "int util(void) { return 1; }\n";
+    let d = repo_with("placed-through", &[("src/app.c", "int app;\n"), ("lib/util.c", util), ("other.c", "int other;\n")]);
+    std::os::unix::fs::symlink("other.c", d.join("util.c")).unwrap();
+    g(&d, &["add", "-A"]);
+    g(&d, &["commit", "-q", "-m", "link"]);
+    fs::remove_file(d.join("util.c")).unwrap();
+    std::os::unix::fs::symlink("lib/util.c", d.join("util.c")).unwrap();
+    let r = run_recorded(&d, &[d.join("src/app.c")], &[(PathBuf::from("util.c"), md5_of(util))]);
+    assert!(matches!(&r.state, SourceState::Unknown(why) if why.starts_with("util.c (util.c (through a link, at lib/util.c), lib/util.c)")), "{r:#?}");
+}
+
+/// A name placed through a link at a file out of the working copy stands on
+/// that link: with the link retargeted, and another copy changed, both are
+/// changed, not a doubt (review of the fix for 4d39dca).
+#[test]
+fn a_placement_out_of_the_working_copy_stands_on_its_links() {
+    let b = "int b(int x) {\n  return x * 5;\n}\n";
+    let out = scratch("out-links-target").join("link.c");
+    fs::write(&out, b).unwrap();
+    let d = repo_with("out-links", &[("src/a.c", "int a;\n"), ("a2.c", "int a2;\n")]);
+    std::os::unix::fs::symlink("a2.c", d.join("link.c")).unwrap();
+    g(&d, &["add", "-A"]);
+    g(&d, &["commit", "-q", "-m", "link"]);
+    fs::remove_file(d.join("link.c")).unwrap();
+    std::os::unix::fs::symlink(&out, d.join("link.c")).unwrap();
+    write(&d, "vendor/link.c", b);
+    let r = run_recorded(&d, &[d.join("src/a.c")], &[(PathBuf::from("link.c"), md5_of(b))]);
+    assert_eq!(r.state, SourceState::Modified, "{r:#?}");
+    assert!(changes(&r).iter().any(|(p, _)| p == "link.c"), "{r:#?}");
+}
+
+/// A link that cannot be followed for want of permission may lead to the
+/// placed file's content: it is judged unread, not passed over (review of
+/// the fix for 4d39dca).
+#[test]
+fn a_link_that_cannot_be_followed_leaves_the_name_ambiguous() {
+    use std::os::unix::fs::PermissionsExt;
+    let util = "int util(void) { return 1; }\n";
+    let out = scratch("link-eacces-target");
+    fs::create_dir_all(out.join("locked")).unwrap();
+    fs::write(out.join("locked/util.c"), util).unwrap();
+    let d = repo_with("link-eacces", &[("src/app.c", "int app;\n"), ("util.c", util)]);
+    fs::create_dir_all(d.join("lib")).unwrap();
+    std::os::unix::fs::symlink(out.join("locked/util.c"), d.join("lib/util.c")).unwrap();
+    fs::set_permissions(out.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+    // run as root, permission does not stop it
+    let stopped = fs::metadata(d.join("lib/util.c")).is_err();
+    let r = run_recorded(&d, &[d.join("src/app.c")], &[(PathBuf::from("util.c"), md5_of(util))]);
+    fs::set_permissions(out.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    if stopped {
+        assert!(util_ambiguous(&r) && matches!(&r.state, SourceState::Unknown(why) if why.contains("lib/util.c (unread)")), "{r:#?}");
+    }
 }

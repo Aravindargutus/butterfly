@@ -616,8 +616,9 @@ fn ambiguous(wc: &Wc, prepared: &super::Prepared, req: &Request) -> super::Ambig
         if ids.is_empty() {
             continue;
         }
-        // a link to a directory, or to nothing, names no file
-        if p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) && !p.metadata().is_ok_and(|m| m.is_file()) {
+        // a link to a directory, or to nothing, names no file; one that
+        // cannot be followed may, and is judged unread
+        if p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) && super::names_no_file(&p) {
             continue;
         }
         let bytes = match read_file(&p, req.max_file_bytes) {
@@ -637,8 +638,11 @@ fn ambiguous(wc: &Wc, prepared: &super::Prepared, req: &Request) -> super::Ambig
             if digest.is_some_and(|d| d != m.want) {
                 continue;
             }
-            let (shown, placed) = standing.entry(i).or_insert_with(|| {
-                let Ok(rel) = m.at.strip_prefix(&wc.root) else { return (format!("{} (outside the working copy)", m.at.display()), Standing::Elsewhere) };
+            let (at_shown, placed) = standing.entry(i).or_insert_with(|| {
+                // the links on the way are judged wherever the file stands
+                let Ok(rel) = m.at.strip_prefix(&wc.root) else {
+                    return (format!("{} (outside the working copy)", m.at.display()), Standing::Elsewhere.and(links(&mut m.through.iter())));
+                };
                 let rel = rel.as_os_str().as_bytes();
                 let versioned = wc.nodes.get(rel).is_some_and(|n| n.file);
                 // with every link the build went through to it
@@ -649,10 +653,11 @@ fn ambiguous(wc: &Wc, prepared: &super::Prepared, req: &Request) -> super::Ambig
                 } else {
                     // ignored, or inside an external or a working copy of
                     // its own
-                    (format!("{} (ignored, or in an external)", show_rel(rel)), Standing::Elsewhere)
+                    (format!("{} (ignored, or in an external)", show_rel(rel)), Standing::Elsewhere.and(links(&mut m.through.iter())))
                 }
             });
             let other = if digest.is_some() { show_rel(&rel) } else { format!("{} (unread)", show_rel(&rel)) };
+            let shown = prepared.shown_as(i, &wc.root, at_shown);
             match placed.against(here) {
                 Between::Alike => {}
                 Between::Differs => found.ambiguous.entry(i).or_insert_with(|| vec![shown.clone()]).push(other),

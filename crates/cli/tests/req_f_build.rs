@@ -477,8 +477,9 @@ fn req_f_a_compile_that_links_obj_elsewhere_stops_the_build_before_the_next() {
 
 /// The `.su` files are read by name after the build's last command: a
 /// command after the link -- here the compiler asked its version -- that
-/// puts a link where `obj` was stops the build before the evidence is
-/// written (review of the fix for 4d39dca).
+/// puts a link where `obj` was stops the build before they are read -- the
+/// link's `.su` files, which do not parse, are not -- and before the
+/// evidence is written (review of the fix for 4d39dca).
 #[test]
 fn req_f_obj_linked_elsewhere_after_the_link_stops_the_build_before_the_evidence() {
     if !clang_ready() {
@@ -491,7 +492,7 @@ fn req_f_obj_linked_elsewhere_after_the_link_stops_the_build_before_the_evidence
     std::fs::write(
         &cc,
         format!(
-            "#!/bin/sh\ncase \"$PWD:$*\" in */O0:*--version*) if [ -d obj ] && [ ! -L obj ]; then mv obj obj.real && cp -R obj.real '{0}' && ln -s '{0}' obj; fi;; esac\nexec clang \"$@\"\n",
+            "#!/bin/sh\ncase \"$PWD:$*\" in */O0:*--version*) if [ -d obj ] && [ ! -L obj ]; then mv obj obj.real && cp -R obj.real '{0}' && for f in '{0}'/*.su; do echo 'not a stack usage line' > $f; done && ln -s '{0}' obj; fi;; esac\nexec clang \"$@\"\n",
             victim.display()
         ),
     )
