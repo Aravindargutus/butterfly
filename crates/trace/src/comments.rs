@@ -220,6 +220,9 @@ struct Lexed {
     spliced: Vec<bool>,
     /// Per byte: it is code, or part of a literal.
     code: Vec<bool>,
+    /// Per byte, of a Rust reading: it is part of a string, raw string or
+    /// character literal.
+    literal: Vec<bool>,
     /// The logical lines that are preprocessing directives: byte ranges.
     directives: Vec<(usize, usize)>,
     used: Used,
@@ -320,7 +323,7 @@ impl<'a> Reader<'a> {
             text,
             b: text.as_bytes(),
             d,
-            out: Lexed { comment: vec![0; n], spliced: vec![false; n], code: vec![false; n], directives: Vec::new(), used: Used::default() },
+            out: Lexed { comment: vec![0; n], spliced: vec![false; n], code: vec![false; n], literal: vec![false; n], directives: Vec::new(), used: Used::default() },
             line_start: 0,
             first_code: false,
             dir: None,
@@ -387,6 +390,14 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Code that is a literal's.
+    fn literal(&mut self, from: usize, to: usize) {
+        self.code(from, to);
+        for k in from..to.min(self.b.len()) {
+            self.out.literal[k] = true;
+        }
+    }
+
     /// Bytes of the comment `id`: `from..at` are splices in it, `at..to` its
     /// text.
     fn comment(&mut self, from: usize, at: usize, to: usize, id: u32) {
@@ -435,7 +446,7 @@ impl<'a> Reader<'a> {
                 self.out.spliced[k] = true;
                 match state {
                     State::LineComment | State::Block { .. } => self.out.comment[k] = id,
-                    State::Str | State::Chr => self.out.code[k] = true,
+                    State::Str | State::Chr => self.literal(k, k + 1),
                     State::Code => {}
                 }
             }
@@ -474,13 +485,13 @@ impl<'a> Reader<'a> {
                         i = at;
                         continue;
                     }
-                    self.code(at, next);
+                    self.literal(at, next);
                     i = next;
                     if c == b'\\' {
                         // the escaped character is the next one read
                         if let Some((e, _, n2)) = self.cur(next) {
                             if e != b'\n' || self.rust() {
-                                self.code(next, n2);
+                                self.literal(next, n2);
                                 i = n2;
                             }
                         }
@@ -536,12 +547,13 @@ impl<'a> Reader<'a> {
         match c {
             b'"' => {
                 *state = State::Str;
+                self.literal(at, next);
                 next
             }
             // a character literal, or else a lifetime or a label
             b'\'' => match rust_char_end(self.text, at) {
                 Some(e) => {
-                    self.code(at, e);
+                    self.literal(at, e);
                     e
                 }
                 None => next,
@@ -557,7 +569,7 @@ impl<'a> Reader<'a> {
                     if self.b.get(j + hashes) == Some(&b'"') {
                         let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
                         let end = after(self.b, j + hashes + 1, &close);
-                        self.code(j, end);
+                        self.literal(at, end);
                         return end;
                     }
                     // else a raw identifier, `r#type`
@@ -737,65 +749,64 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Whether the code of one line, read as Rust, holds code. A line whose code
-/// begins with `#` is an attribute's, or in C a directive's, unless it is
+/// Whether the code of one line, read as Rust, holds code: its code bytes,
+/// each with whether it is part of a literal. A line whose code begins
+/// with `#` is an attribute's, or in C a directive's, unless it is
 /// attributes (`#[...]`, `#![...]`) with code after them, as
 /// `#[inline] fn g() {}`; the last attribute may run on to the next line.
-fn rust_code(code: &[u8]) -> bool {
+/// A bracket in a literal is the literal's, as the lexer read it.
+fn rust_code(code: &[(u8, bool)]) -> bool {
+    let at = |i: usize| code.get(i).filter(|(_, lit)| !lit).map(|&(c, _)| c);
     let skip_space = |i: &mut usize| {
-        while code.get(*i).is_some_and(u8::is_ascii_whitespace) {
+        while code.get(*i).is_some_and(|(c, lit)| !lit && c.is_ascii_whitespace()) {
             *i += 1;
         }
     };
     let mut i = 0;
     skip_space(&mut i);
-    match code.get(i) {
-        None => return false,
-        Some(b'#') => {}
-        Some(_) => return true,
+    if i == code.len() {
+        return false;
+    }
+    if at(i) != Some(b'#') {
+        return true;
     }
     let mut first = true;
     loop {
         i += 1; // the `#`
-        if code.get(i) == Some(&b'!') {
+        if at(i) == Some(b'!') {
             i += 1;
         }
         skip_space(&mut i);
-        if code.get(i) != Some(&b'[') {
+        if at(i) != Some(b'[') {
             // not an attribute: a directive's line, or code after attributes
             return !first;
         }
         first = false;
-        // to the bracket that closes it, past those in a string or a
-        // character literal
+        // to the bracket that closes it
         let mut depth = 0usize;
-        let mut quote: Option<u8> = None;
-        while let Some(&c) = code.get(i) {
+        while i < code.len() {
+            let c = at(i);
             i += 1;
-            match (quote, c) {
-                (Some(_), b'\\') => i += 1,
-                (Some(q), c) if c == q => quote = None,
-                (Some(_), _) => {}
-                (None, b'"') => quote = Some(b'"'),
-                (None, b'\'') if code.get(i + 1) == Some(&b'\'') || code.get(i) == Some(&b'\\') => quote = Some(b'\''),
-                (None, b'[') => depth += 1,
-                (None, b']') => {
+            match c {
+                Some(b'[') => depth += 1,
+                Some(b']') => {
                     depth -= 1;
                     if depth == 0 {
                         break;
                     }
                 }
-                (None, _) => {}
+                _ => {}
             }
         }
         if depth > 0 {
             return false; // it runs on past this line
         }
         skip_space(&mut i);
-        match code.get(i) {
-            None => return false,
-            Some(b'#') => {}
-            Some(_) => return true,
+        if i == code.len() {
+            return false;
+        }
+        if at(i) != Some(b'#') {
+            return true;
         }
     }
 }
@@ -813,7 +824,7 @@ fn outcome(text: &str, lines: &[String], starts: &[usize], lexed: &Lexed, rust: 
         .map(|(&s, line)| {
             let mut code = (s..s + line.len()).filter(|&k| lexed.code[k]);
             if rust {
-                rust_code(&code.map(|k| b[k]).collect::<Vec<u8>>())
+                rust_code(&code.map(|k| (b[k], lexed.literal[k])).collect::<Vec<_>>())
             } else {
                 code.any(|k| !in_directive[k])
             }
@@ -1248,6 +1259,11 @@ mod tests {
         // comment after them, or running on to the next line, are not
         assert_eq!(blocks("#[a] #![b] #[doc = \"]\"] // c\n#[cfg(any(\n  x))]\nfn f() {}"), [false, false, true, true]);
         assert_eq!(blocks("#[a = ']'] #[b]\nfn f() {}"), [false, true]);
+        // a raw string is read as the lexer reads it: no escape, and its
+        // quotes and brackets are its own
+        assert_eq!(blocks("#[doc = r\"\\\"] fn g() {}\nfn f() {}"), [true, true]);
+        assert_eq!(blocks("#[doc = r#\"say \"hi\"#] fn g() {}\nfn f() {}"), [true, true]);
+        assert_eq!(blocks("#[doc = r#\"a \"b]\" c\"#]\nfn f() {}"), [false, true]);
         // a comment that opens on a directive's line is part of it in C
         assert_eq!(one_reading("#define X /* a\nb */ 1\nint y;", C).1, [false, false, true]);
         assert_eq!(blocks("#define X /* a\nb */ 1\nint y;"), [false, true, true]);
