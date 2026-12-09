@@ -1441,6 +1441,15 @@ fn what_monarch_reports_of_a_test_decides_its_execution() {
     assert_eq!(said(&r, "TR-R-02").len(), 1);
     assert_eq!(r.exit, 0);
 
+    // the instrumented binary a coverage run exports its coverage from is
+    // the executable, as ingest and the evidence's own check take it
+    let mut instrumented = evidence(&d);
+    instrumented.provenance.inputs.push(InputArtifact { role: "coverage-binary".into(), path: "app-cov".into(), sha256: OTHER.into(), bytes: 1 });
+    monarch(&mut instrumented, OTHER, monarch_passing(), &[], json!([]));
+    let r = checked(&d, Profile::Development, &instrumented);
+    assert_eq!(r.runs[0].unbound, None, "{}", check::render(&r));
+    assert!(said(&r, "TR-R-02").is_empty());
+
     // and what the evidence says of its own binding is not taken for it
     let mut claimed = evidence(&d);
     monarch(&mut claimed, OTHER, monarch_passing(), &[], json!([]));
@@ -1519,7 +1528,7 @@ fn a_waiver_declares_a_failed_execution_only_where_the_profile_accepts_waivers()
     assert_eq!(outcome(&r, "O-TC-RUN", "TC-1N"), (Outcome::Gap, format!("TP-1 generic:t::tc-1n {why}").as_str()));
     assert_eq!(outcome(&r, "O-TP-RUN", "TP-1"), (Outcome::Gap, format!("generic:t::tc-1n {why}").as_str()));
     assert!(execution(&r, "t::tc-1n").waived.is_empty());
-    assert_eq!(execution(&r, "t::tc-1n").waivers_not_accepted, ["W-1"]);
+    assert_eq!(execution(&r, "t::tc-1n").waivers_not_accepted, BTreeMap::from([("TC-1N".to_string(), "W-1".to_string())]));
     assert_eq!(r.exit, 3);
 
     // another entry of the procedure fails, unwaived: the procedure is a gap
@@ -1570,6 +1579,15 @@ fn a_waiver_covers_the_cases_it_lists_and_must_list_cases_its_execution_does() {
     assert_eq!(outcome(&r, "O-TC-RUN", "TC-1R"), (Outcome::Declared, "waived: W-2"));
     assert_eq!(outcome(&r, "O-TP-RUN", "TP-1"), (Outcome::Declared, "waived: W-1, W-2"));
     assert_eq!(r.exit, 0, "{}", check::render(&r));
+    // where the profile accepts no waiver, one is said to have no effect only
+    // on the cases it names
+    let d = files(&waiver("W-1", "r1", "generic", "t::h", &["TC-1N"]));
+    put(&d, "out/results.jsonl", &jsonl(&[header(&d, "r1", "all"), rec("t::h", 1, "fail"), rec("t::l", 1, "pass")]));
+    let r = checked(&d, Profile::Development, &evidence(&d));
+    let why = "failed; waiver W-1 has no effect: this profile does not set accept_waivers";
+    assert_eq!(outcome(&r, "O-TC-RUN", "TC-1N"), (Outcome::Gap, format!("TP-1 generic:t::h {why}").as_str()));
+    assert_eq!(outcome(&r, "O-TC-RUN", "TC-1R"), (Outcome::Gap, "TP-1 generic:t::h failed"));
+    assert_eq!(outcome(&r, "O-TP-RUN", "TP-1"), (Outcome::Gap, format!("generic:t::h {why}").as_str()));
 
     // TR-L-08: a case its execution does not list
     let r = run(&files(&waiver("W-1", "r1", "generic", "t::h", &["TC-1N", "TC-2N"])));
@@ -1788,6 +1806,9 @@ fn a_monarch_run_can_show_an_implicit_procedures_script_changed_and_not_that_the
     // and it stays stale beside another file of today's content
     let r = with(json!([{ "role": "artifact", "path": "copy/verify.sh", "sha256": script }, { "role": "artifact", "path": "tools/verify.sh", "sha256": "e".repeat(64) }]));
     assert_eq!(outcome(&r, "O-TP-RUN", "TP-VERIFY").0, Outcome::Gap);
+    // an absolute path is not the script, however it ends
+    let r = with(json!([{ "role": "artifact", "path": "/tools/verify.sh", "sha256": "e".repeat(64) }]));
+    assert_eq!(outcome(&r, "O-TP-RUN", "TP-VERIFY"), (Outcome::NotChecked, unrecorded));
     // no input of that name: nothing is recorded of it
     let r = with(json!([{ "role": "requirements", "path": "reqs.toml", "sha256": "e".repeat(64) }]));
     assert_eq!(outcome(&r, "O-TP-RUN", "TP-VERIFY"), (Outcome::NotChecked, unrecorded));

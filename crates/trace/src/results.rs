@@ -621,7 +621,10 @@ fn junit_run(input: &str, xml: &str, manifest: Option<(&str, Result<String, Unre
 /// The Monarch results the evidence holds, as one run.
 fn monarch_run(ev: &Evidence) -> Option<Run> {
     let tr = ev.test_results.as_ref()?;
-    let objects: Vec<&butterfly_model::InputArtifact> = ev.provenance.inputs.iter().filter(|i| i.role == "object").collect();
+    // the roles ingest and the evidence's own check bind Monarch's executable
+    // to: an analysed object, or the instrumented binary a coverage run's
+    // coverage is exported from
+    let objects: Vec<&butterfly_model::InputArtifact> = ev.provenance.inputs.iter().filter(|i| monarch::BINDS_EXECUTABLE.contains(&i.role.as_str())).collect();
     // decided here from the evidence, not taken from what it says of itself
     let binding = monarch::Binding::of(tr, &objects, ev.provenance.source_revision.as_ref());
     let say = |what: &str, b: &monarch::Bound| match b {
@@ -849,10 +852,11 @@ pub struct Execution {
     /// The cases a waiver covers, each with the waiver's ID (§8.3).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub waived: BTreeMap<String, String>,
-    /// The waivers that name this failed execution, and have no effect
-    /// because the profile does not accept waivers.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub waivers_not_accepted: Vec<String>,
+    /// The cases of this failed execution a waiver names, each with the
+    /// waiver's ID, where it has no effect because the profile does not
+    /// accept waivers.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub waivers_not_accepted: BTreeMap<String, String>,
     /// What stands between this execution and credit even where its test
     /// passed: a version the run did not record, or records another of.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1140,7 +1144,7 @@ pub fn decide(cfg: &Config, profile: Profile, set: &Set, ev: Option<&Evidence>) 
                 attempts: Vec::new(),
                 disposition: None,
                 waived: BTreeMap::new(),
-                waivers_not_accepted: Vec::new(),
+                waivers_not_accepted: BTreeMap::new(),
                 currency: Vec::new(),
                 credit: Credit::NotChecked,
                 no_credit: None,
@@ -1242,15 +1246,12 @@ pub fn decide(cfg: &Config, profile: Profile, set: &Set, ev: Option<&Evidence>) 
         }
         for i in failed {
             let x = &mut out.executions[i];
-            if !accept_waivers {
-                if !x.waivers_not_accepted.contains(&w.id) {
-                    x.waivers_not_accepted.push(w.id.clone());
-                }
-                continue;
-            }
+            // a waiver the profile does not accept is said, on the cases it
+            // names, to have no effect
+            let into = if accept_waivers { &mut x.waived } else { &mut x.waivers_not_accepted };
             for c in w.cases.iter().filter(|c| x.cases.contains(&c.id)) {
                 // two waivers of one case are both named, each once
-                let ids = x.waived.entry(c.id.clone()).or_default();
+                let ids = into.entry(c.id.clone()).or_default();
                 if !ids.split(", ").any(|id| id == w.id) {
                     if !ids.is_empty() {
                         ids.push_str(", ");
@@ -1280,10 +1281,21 @@ pub fn decide(cfg: &Config, profile: Profile, set: &Set, ev: Option<&Evidence>) 
                     };
                     if !covering.is_empty() {
                         State::Waived(covering.into_iter().collect::<Vec<_>>().join(", "))
-                    } else if x.waivers_not_accepted.is_empty() {
-                        State::Gap(x.reason.clone())
                     } else {
-                        State::Gap(format!("{}; waiver {} has no effect: this profile does not set accept_waivers", x.reason, x.waivers_not_accepted.join(", ")))
+                        // those that name this case, or for the procedure any
+                        let ignored: BTreeSet<&str> = match case {
+                            Some(c) => x.waivers_not_accepted.get(c).into_iter().flat_map(|ids| ids.split(", ")).collect(),
+                            None => x.waivers_not_accepted.values().flat_map(|ids| ids.split(", ")).collect(),
+                        };
+                        if ignored.is_empty() {
+                            State::Gap(x.reason.clone())
+                        } else {
+                            State::Gap(format!(
+                                "{}; waiver {} has no effect: this profile does not set accept_waivers",
+                                x.reason,
+                                ignored.into_iter().collect::<Vec<_>>().join(", ")
+                            ))
+                        }
                     }
                 }
             }
@@ -1402,9 +1414,12 @@ pub fn decide(cfg: &Config, profile: Profile, set: &Set, ev: Option<&Evidence>) 
 }
 
 /// Do two paths name one file, as far as their spelling says? Both written
-/// with `/`, compared whole once `./` is dropped.
+/// with `/`, compared whole once `./` is dropped. An absolute path is never
+/// the same as a relative one.
 fn same_path(a: &str, b: &str) -> bool {
-    let norm = |p: &str| p.split('/').filter(|c| !c.is_empty() && *c != ".").collect::<Vec<_>>().join("/");
+    fn norm(p: &str) -> (bool, Vec<&str>) {
+        (p.starts_with('/'), p.split('/').filter(|c| !c.is_empty() && *c != ".").collect())
+    }
     norm(a) == norm(b)
 }
 

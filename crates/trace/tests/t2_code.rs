@@ -193,6 +193,36 @@ fn a_claim_and_a_tag_that_disagree_dispute_the_link_under_either_setting() {
 }
 
 #[test]
+fn functions_of_one_name_on_one_line_are_each_an_item_of_their_own() {
+    let d = project("[trace]\nlevel = \"C\"\n[trace.files]\nrecords = [\"*.yaml\"]\n", &[("r.yaml", &reqs(&[llr_claiming("LLR-1", &[])]))]);
+    let line = "int f(void){return 0;} int f(void){return 1;} int f(void){/* @satisfies LLR-1 */ return 2;}";
+    let mut ev = evidence(&d, &[("src/a.c", &[line])], &[]);
+    // three, each at its own column; only the last holds the tag
+    let starts: Vec<u32> = line.match_indices("int f").map(|(i, _)| i as u32 + 1).collect();
+    for (j, &c) in starts.iter().enumerate() {
+        let end = line[c as usize - 1..].find('}').unwrap() as u32 + c;
+        ev.functions.push(Function { id: j, name: "f".into(), file_id: 0, line_start: 1, line_end: 1, col_start: Some(c), col_end: Some(end), ..Default::default() });
+    }
+    let r = run_ev(&d, Profile::Development, &ev);
+    let rows: Vec<(&str, &Outcome)> = r.obligations.iter().filter(|o| o.obligation.id() == "O-CODE-REQ").map(|o| (o.item.as_str(), &o.outcome)).collect();
+    let third = format!("src/a.c::f@1:{}", starts[2]);
+    assert_eq!(rows, [("src/a.c::f", &Outcome::Gap), ("src/a.c::f@1", &Outcome::Gap), (third.as_str(), &Outcome::Satisfied)], "{}", check::render(&r));
+}
+
+#[test]
+fn a_dispute_on_a_high_level_requirement_is_said_too() {
+    // a claim on an HLR resolves like an LLR's, and disagrees the same way
+    let hlr_claiming = hlr("HLR-1", "SYS-1", "approved") + "    traceability:\n      code: [src/a.c::f]\n";
+    let d = project("[trace]\nlevel = \"C\"\n[trace.files]\nrecords = [\"*.yaml\"]\n", &[("r.yaml", &reqs(&[sys("SYS-1"), hlr_claiming]))]);
+    let text = ["int f(void) { return 0; }", "/* @satisfies HLR-1 */", "int g(void) { return 1; }"];
+    let ev = evidence(&d, &[("src/a.c", &text)], &[("src/a.c", "f", 1, 1), ("src/a.c", "g", 3, 3)]);
+    let r = run_ev(&d, Profile::Development, &ev);
+    let said: Vec<&str> = r.findings.iter().filter(|f| f.code == "TR-K-03").map(|f| f.message.as_str()).collect();
+    assert_eq!(said, ["HLR-1: its claim names src/a.c::f, but its implements tags are only at src/a.c::g"], "{}", check::render(&r));
+    assert!(r.exit != 0);
+}
+
+#[test]
 fn a_claim_with_no_tag_anywhere_and_a_tag_with_no_claim_are_not_contradictions() {
     let (d, ev) = tag_project(&[llr_claiming("LLR-1", &["src/a.c::f"]), llr_claiming("LLR-2", &[])], "@satisfies LLR-2", "");
     let r = run_ev(&d, Profile::Development, &ev);
@@ -377,6 +407,15 @@ fn a_tag_on_a_closure_inside_the_claimed_function_is_on_that_function() {
     let r = run_ev(&d, Profile::Development, &ev);
     assert!(!r.findings.iter().any(|f| f.code == "TR-K-03"), "{}", check::render(&r));
     assert_eq!(row_of(&r, "O-LLR-CODE", "LLR-1").0, &Outcome::Satisfied);
+}
+
+#[test]
+fn a_tag_placed_on_a_closure_and_its_function_is_reported_once() {
+    let d = project(&toml("C"), &[("r.yaml", &reqs(&[llr_claiming("LLR-1", &["src/a.rs::outer"])]))]);
+    let text = ["fn outer() {", "    let c = || {", "        // @satisfies LLR-9", "    1 }; }"];
+    let r = run_ev(&d, Profile::Development, &evidence(&d, &[("src/a.rs", &text)], &[("src/a.rs", "outer", 1, 4), ("src/a.rs", "outer::{closure#0}", 2, 4)]));
+    let said: Vec<&str> = r.findings.iter().filter(|f| f.code == "TR-K-05").map(|f| f.message.as_str()).collect();
+    assert_eq!(said, ["an implements tag names LLR-9, which no record defines"], "{}", check::render(&r));
 }
 
 // ---- the review of dbb43f9: tags only in comments; what is one function ----

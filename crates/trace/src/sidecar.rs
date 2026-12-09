@@ -233,13 +233,15 @@ pub fn currency(side: &Sidecar, cfg: &Config, profile: Profile, evidence_path: &
     // the evidence, and what it was evidence of
     if now.sha256 != then.evidence.sha256 {
         reasons.push(format!("the evidence is not the file the trace was built from (built from {}, given {})", short(&then.evidence.sha256), short(&now.sha256)));
-        if now.objects != then.evidence.objects {
-            reasons.push(format!("the analysed object differs (built for {}, given {})", then.evidence.objects.join(", "), now.objects.join(", ")));
-        }
-        if now.revision != then.evidence.revision {
-            let show = |r: &Option<String>| r.clone().unwrap_or_else(|| "no revision".into());
-            reasons.push(format!("the source revision differs (built for {}, given {})", show(&then.evidence.revision), show(&now.revision)));
-        }
+    }
+    // compared whatever the digest says: each is a field of the sidecar
+    // anyone can edit
+    if now.objects != then.evidence.objects {
+        reasons.push(format!("the analysed object differs (built for {}, given {})", then.evidence.objects.join(", "), now.objects.join(", ")));
+    }
+    if now.revision != then.evidence.revision {
+        let show = |r: &Option<String>| r.clone().unwrap_or_else(|| "no revision".into());
+        reasons.push(format!("the source revision differs (built for {}, given {})", show(&then.evidence.revision), show(&now.revision)));
     }
     if now.variant != then.evidence.variant {
         let show = |v: &Option<String>| v.as_deref().map_or("no variant".to_string(), |v| format!("variant {v}"));

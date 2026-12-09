@@ -131,8 +131,10 @@ fn check_as(pattern: &str, trailing_double_star: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn component_re(c: &str) -> Regex {
-    let mut r = String::from("^");
+/// One component as a regex, unanchored: a `$` or `^` in it is escaped,
+/// and stays part of the name.
+fn component_body(c: &str) -> String {
+    let mut r = String::new();
     for ch in c.chars() {
         match ch {
             '*' => r.push_str("[^/]*"),
@@ -140,8 +142,11 @@ fn component_re(c: &str) -> Regex {
             other => r.push_str(&regex::escape(&other.to_string())),
         }
     }
-    r.push('$');
-    Regex::new(&r).expect("an escaped component is a valid regex")
+    r
+}
+
+fn component_re(c: &str) -> Regex {
+    Regex::new(&format!("^{}$", component_body(c))).expect("an escaped component is a valid regex")
 }
 
 /// Does `path` (relative, written with `/`) match `pattern`?
@@ -159,8 +164,7 @@ pub fn matches(pattern: &str, path: &str) -> bool {
             r.push_str(if i + 1 == parts.len() { ".+" } else { "(?:[^/]+/)*" });
             continue;
         }
-        let body = component_re(c).as_str().trim_start_matches('^').trim_end_matches('$').to_string();
-        r.push_str(&body);
+        r.push_str(&component_body(c));
         if i + 1 < parts.len() {
             r.push('/');
         }
@@ -579,6 +583,9 @@ mod tests {
         assert!(matches("tests/**", "tests/a/b.c"));
         assert!(!matches("tests/**", "tests"));
         assert!(!matches("tests/**", "src/tests/t.c"));
+        // a `$` or `^` is part of a name, wherever it stands in it
+        assert!(matches("dir$/**", "dir$/a.c") && !matches("dir$/**", "dir/a.c"));
+        assert!(matches("^a/b$.c", "^a/b$.c") && !matches("^a/b$.c", "a/b.c"));
     }
 
     #[test]

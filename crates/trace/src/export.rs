@@ -89,8 +89,10 @@ fn kind_name(k: Option<Kind>) -> String {
 /// The links of a report, in record order and then code.
 pub fn links(r: &Report) -> Vec<Link> {
     let by_id: BTreeMap<&str, &Record> = r.records.iter().map(|x| (x.id.as_str(), x)).collect();
-    let resolve = |x: &Ref, allowed: &[Kind]| -> (String, String) {
-        if x.id.starts_with("TBD-") {
+    // `TBD-` stands for a parent still to be decided, and for nothing else,
+    // as the check reads it
+    let resolve = |x: &Ref, allowed: &[Kind], tbd_ok: bool| -> (String, String) {
+        if tbd_ok && x.id.starts_with("TBD-") {
             return (String::new(), "unresolved: to be decided".into());
         }
         match by_id.get(x.id.as_str()) {
@@ -107,7 +109,7 @@ pub fn links(r: &Report) -> Vec<Link> {
         let from_kind = kind_name(rec.kind);
         let mut push = |role: &'static str, refs: &[Ref], allowed: &[Kind], detail: String| {
             for x in refs {
-                let (to_kind, resolution) = resolve(x, allowed);
+                let (to_kind, resolution) = resolve(x, allowed, role == "decomposes");
                 let source = if rec.implicit.is_some() { "implicit procedure" } else { "yaml" };
                 out.push(Link { role, from: rec.id.clone(), from_kind: from_kind.clone(), to: x.id.clone(), to_kind, source: source.into(), resolution, detail: detail.clone() });
             }
@@ -190,7 +192,7 @@ pub fn links(r: &Report) -> Vec<Link> {
 /// gets a leading `'`, as spreadsheet guidance advises, since a record's ID
 /// or a tag's text is the project's data, not a formula.
 fn csv_field(s: &str) -> String {
-    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{s}") } else { s.to_string() };
+    let s = if s.starts_with(['=', '+', '-', '@']) || s.starts_with(char::is_control) { format!("'{s}") } else { s.to_string() };
     if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
@@ -493,6 +495,10 @@ mod tests {
         assert_eq!(csv_field("=HYPERLINK(1)"), "'=HYPERLINK(1)");
         assert_eq!(csv_field("-1"), "'-1");
         assert_eq!(csv_field("@x,y"), "\"'@x,y\"");
+        // a control character, a line end included, is not a cell's start
+        assert_eq!(csv_field("\nx"), "\"'\nx\"");
+        assert_eq!(csv_field("\u{1}x"), "'\u{1}x");
+        assert_eq!(csv_field("\tx"), "'\tx");
     }
 
     #[test]

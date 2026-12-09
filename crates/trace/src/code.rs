@@ -705,6 +705,9 @@ pub fn analyse(cfg: &Config, set: &Set, ev: &Evidence) -> Result<Code, String> {
     code.edges.retain(|e| seen.insert(format!("{e:?}")));
 
     // ---- what each tag names, and what each edge can credit ----
+    // one tag placed on several functions (a closure and the function it lies
+    // in, instances of one generic) is one tag: what it names is said once
+    let mut named: BTreeSet<(&str, String, String, usize)> = BTreeSet::new();
     for e in code.edges.iter_mut() {
         let role = match e.role {
             Role::Implements => "implements",
@@ -732,6 +735,7 @@ pub fn analyse(cfg: &Config, set: &Set, ev: &Evidence) -> Result<Code, String> {
                 Resolution::OutOfScope { reason } => {
                     code.findings.push(Finding::warning("TR-K-07", format!("an {role} tag naming {} implements nothing: {reason}", e.requirement)).at(&at.0, at.1))
                 }
+                _ if !named.insert((role, e.requirement.clone(), at.0.clone(), at.1)) => {}
                 _ => match set.get(&e.requirement) {
                     None => code.findings.push(Finding::error("TR-K-05", format!("an {role} tag names {}, which no record defines", e.requirement)).at(&at.0, at.1)),
                     Some(t) if !t.kind.is_some_and(Kind::is_requirement) => code
@@ -765,6 +769,16 @@ pub fn analyse(cfg: &Config, set: &Set, ev: &Evidence) -> Result<Code, String> {
         let claims: Vec<Place> = code.edges.iter().filter(|e| live(e, true)).filter_map(|e| e.place().cloned()).collect();
         let tags: Vec<Place> = code.edges.iter().filter(|e| live(e, false)).filter_map(|e| e.place().cloned()).collect();
         let disputed = !claims.is_empty() && !tags.is_empty() && !tags.iter().any(|t| claims.iter().any(|c| idx.agree(t, c)));
+        // said of every requirement disputed, at whatever level: a claim on
+        // a high-level or a system requirement is resolved like any other
+        if let (true, Some(r)) = (disputed, set.get(req)) {
+            let shown = |ps: &[Place]| ps.iter().map(place_name).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ");
+            code.findings.push(
+                Finding::error("TR-K-03", format!("{}: its claim names {}, but its implements tags are only at {}", r.id, shown(&claims), shown(&tags)))
+                    .on(&r.id)
+                    .at(&r.file, r.line),
+            );
+        }
         for e in code.edges.iter_mut() {
             let yaml = matches!(e.source, Source::Yaml { .. });
             if !live(e, yaml) {
@@ -785,7 +799,7 @@ pub fn analyse(cfg: &Config, set: &Set, ev: &Evidence) -> Result<Code, String> {
 
     // ---- O-LLR-CODE ----
     for r in set.records.iter().filter(|r| r.kind == Some(Kind::LowLevel) && r.class != Class::Retired) {
-        let decided = llr_code(cfg, r, &code.edges, &mut code.findings);
+        let decided = llr_code(cfg, r, &code.edges);
         code.llr.insert(r.id.clone(), decided);
     }
 
@@ -813,10 +827,21 @@ pub fn analyse(cfg: &Config, set: &Set, ev: &Evidence) -> Result<Code, String> {
                 (shown, (Outcome::NotApplicable, "outside the source root".to_string()))
             }
         };
-        // two functions of one name in one file: told apart by their line
+        // two functions of one name in one file: told apart by their line,
+        // and on one line by their column, or failing that their order
         let n = names.entry(item.clone()).or_default();
         *n += 1;
-        let item = if *n == 1 { item } else { format!("{item}@{}", f.line_start) };
+        let k = *n;
+        let mut item = if k == 1 { item } else { format!("{item}@{}", f.line_start) };
+        if code.by_item.contains_key(&item) {
+            item = match f.col_start {
+                Some(c) => format!("{item}:{c}"),
+                None => format!("{item}#{k}"),
+            };
+        }
+        if code.by_item.contains_key(&item) {
+            item = format!("{item}#{k}");
+        }
         code.by_item.insert(item.clone(), code.functions.len());
         code.functions.push((item, outcome.0, outcome.1));
     }
@@ -839,8 +864,8 @@ pub fn analyse(cfg: &Config, set: &Set, ev: &Evidence) -> Result<Code, String> {
 }
 
 /// `O-LLR-CODE` for the LLR `r` (§7.3), from its implements edges as
-/// [`analyse`] marked them.
-fn llr_code(cfg: &Config, r: &Record, edges: &[Edge], findings: &mut Vec<Finding>) -> (Outcome, String) {
+/// [`analyse`] marked them. A dispute is said there, of every requirement.
+fn llr_code(cfg: &Config, r: &Record, edges: &[Edge]) -> (Outcome, String) {
     let mine: Vec<&Edge> = edges.iter().filter(|e| e.role == Role::Implements && e.requirement == r.id).collect();
     let shown = |es: &[&&Edge]| es.iter().filter_map(|e| e.place()).map(place_name).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ");
     let yaml = |e: &&&Edge| matches!(e.source, Source::Yaml { .. });
@@ -848,9 +873,6 @@ fn llr_code(cfg: &Config, r: &Record, edges: &[Edge], findings: &mut Vec<Finding
     if mine.iter().any(|e| e.no_credit.as_deref() == Some(DISPUTED)) {
         let claims: Vec<&&Edge> = mine.iter().filter(|e| e.no_credit.as_deref() == Some(DISPUTED)).filter(yaml).collect();
         let tags: Vec<&&Edge> = mine.iter().filter(|e| e.no_credit.as_deref() == Some(DISPUTED)).filter(|e| !yaml(e)).collect();
-        findings.push(
-            Finding::error("TR-K-03", format!("{}: its claim names {}, but its implements tags are only at {}", r.id, shown(&claims), shown(&tags))).on(&r.id).at(&r.file, r.line),
-        );
         return (Outcome::Gap, format!("claim and tag disagree: claim {}, tag {}", shown(&claims), shown(&tags)));
     }
     let credited: Vec<&&Edge> = mine.iter().filter(|e| e.place().is_some() && e.no_credit.is_none()).collect();

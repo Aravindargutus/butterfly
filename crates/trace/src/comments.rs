@@ -737,6 +737,69 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Whether the code of one line, read as Rust, holds code. A line whose code
+/// begins with `#` is an attribute's, or in C a directive's, unless it is
+/// attributes (`#[...]`, `#![...]`) with code after them, as
+/// `#[inline] fn g() {}`; the last attribute may run on to the next line.
+fn rust_code(code: &[u8]) -> bool {
+    let skip_space = |i: &mut usize| {
+        while code.get(*i).is_some_and(u8::is_ascii_whitespace) {
+            *i += 1;
+        }
+    };
+    let mut i = 0;
+    skip_space(&mut i);
+    match code.get(i) {
+        None => return false,
+        Some(b'#') => {}
+        Some(_) => return true,
+    }
+    let mut first = true;
+    loop {
+        i += 1; // the `#`
+        if code.get(i) == Some(&b'!') {
+            i += 1;
+        }
+        skip_space(&mut i);
+        if code.get(i) != Some(&b'[') {
+            // not an attribute: a directive's line, or code after attributes
+            return !first;
+        }
+        first = false;
+        // to the bracket that closes it, past those in a string or a
+        // character literal
+        let mut depth = 0usize;
+        let mut quote: Option<u8> = None;
+        while let Some(&c) = code.get(i) {
+            i += 1;
+            match (quote, c) {
+                (Some(_), b'\\') => i += 1,
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), _) => {}
+                (None, b'"') => quote = Some(b'"'),
+                (None, b'\'') if code.get(i + 1) == Some(&b'\'') || code.get(i) == Some(&b'\\') => quote = Some(b'\''),
+                (None, b'[') => depth += 1,
+                (None, b']') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                (None, _) => {}
+            }
+        }
+        if depth > 0 {
+            return false; // it runs on past this line
+        }
+        skip_space(&mut i);
+        match code.get(i) {
+            None => return false,
+            Some(b'#') => {}
+            Some(_) => return true,
+        }
+    }
+}
+
 /// The tags `lexed` holds in its comments, and the lines that hold code.
 fn outcome(text: &str, lines: &[String], starts: &[usize], lexed: &Lexed, rust: bool, patterns: &[Regex]) -> (HashSet<Tag>, Vec<bool>) {
     let b = text.as_bytes();
@@ -749,9 +812,8 @@ fn outcome(text: &str, lines: &[String], starts: &[usize], lexed: &Lexed, rust: 
         .zip(lines)
         .map(|(&s, line)| {
             let mut code = (s..s + line.len()).filter(|&k| lexed.code[k]);
-            // Rust: a line whose code begins with `#` is an attribute's
             if rust {
-                code.next().is_some_and(|k| b[k] != b'#')
+                rust_code(&code.map(|k| b[k]).collect::<Vec<u8>>())
             } else {
                 code.any(|k| !in_directive[k])
             }
@@ -1179,6 +1241,13 @@ mod tests {
         assert_eq!(blocks(src), [true, false, false, false, false, false, true, true]);
         // an attribute line
         assert_eq!(blocks("#[inline]\nfn f() {}"), [false, true]);
+        // and in Rust one with code after its attributes is code
+        assert_eq!(blocks("#[inline] fn g() {}\nfn f() {}"), [true, true]);
+        assert_eq!(blocks("#[allow(dead_code)] const X: i32 = 1;\nfn f() {}"), [true, true]);
+        // attributes alone, several, inner, with a bracket in a string, a
+        // comment after them, or running on to the next line, are not
+        assert_eq!(blocks("#[a] #![b] #[doc = \"]\"] // c\n#[cfg(any(\n  x))]\nfn f() {}"), [false, false, true, true]);
+        assert_eq!(blocks("#[a = ']'] #[b]\nfn f() {}"), [false, true]);
         // a comment that opens on a directive's line is part of it in C
         assert_eq!(one_reading("#define X /* a\nb */ 1\nint y;", C).1, [false, false, true]);
         assert_eq!(blocks("#define X /* a\nb */ 1\nint y;"), [false, true, true]);

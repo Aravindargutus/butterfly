@@ -149,6 +149,19 @@ fn an_edited_removed_or_unreadable_record_file_is_stale() {
 }
 
 #[test]
+fn an_edited_object_or_revision_in_the_sidecar_is_stale_beside_the_same_evidence() {
+    let (d, ev) = project_with_evidence();
+    let mut side = build(&d, &ev, None);
+    side.binding.evidence.objects = vec!["bb".repeat(32)];
+    let rs = reasons(&side, &d, &ev, None);
+    assert!(has(&rs, "the analysed object differs"), "{rs:?}");
+    assert!(!has(&rs, "the evidence is not the file"), "the evidence is the same file: {rs:?}");
+    let mut side = build(&d, &ev, None);
+    side.binding.evidence.revision = Some("0".repeat(40));
+    assert!(has(&reasons(&side, &d, &ev, None), "the source revision differs"));
+}
+
+#[test]
 fn a_recorded_verdict_that_its_inputs_do_not_give_is_stale() {
     let (d, ev) = project_with_evidence();
     let mut side = build(&d, &ev, None);
@@ -255,6 +268,16 @@ fn the_profile_a_sidecar_records_chooses_nothing() {
     let mut edited = side.clone();
     edited.profile = Profile::Release;
     assert!(has(&reasons(&edited, &d, &ev, None), "built under the release profile, and is used under development"));
+}
+
+#[test]
+fn only_a_parent_is_exported_as_to_be_decided() {
+    let records = reqs(&[sys("SYS-1"), llr("LLR-1", "TBD-1", "approved")]) + &cases(&[tc("TC-1", "TBD-2", "normal", "approved")]);
+    let d = project(&toml("C"), &[("r.yaml", &records)]);
+    let r = run(&d, Profile::Development);
+    let to = |id: &str| export::links(&r).into_iter().find(|l| l.to == id).map(|l| (l.role, l.resolution)).unwrap();
+    assert_eq!(to("TBD-1"), ("decomposes", "unresolved: to be decided".to_string()));
+    assert_eq!(to("TBD-2"), ("verifies", "unresolved: not defined".to_string()), "the check reads it as TR-L-01");
 }
 
 #[test]
