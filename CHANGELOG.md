@@ -390,6 +390,41 @@ nothing below is waiting on the tag.
   a `[trace]` section in `butterfly.toml`, it writes nothing, and no other
   command reads anything it produces. Obligations that need evidence or
   test results are reported as not checked until T2 binds them.
+- Trace data, T2: the obligations that need evidence and test results are
+  decided.
+  - **Code.** `trace check --evidence` resolves each record's
+    `path::symbol` claims exactly against the evidence's functions, reads
+    role-labelled tags (`@satisfies`, `@verifies`) from the comments of the
+    source the evidence embeds, and decides `O-LLR-CODE` and `O-CODE-REQ`
+    under `code_link = either | both`. A tag counts only where every way
+    the file may have been compiled (C, C++ and Rust, in each dialect the
+    text can tell apart) reads it as a comment; one only some readings find
+    is reported (`TR-K-08`) and credits nothing.
+  - **Results.** `O-TC-RUN` and `O-TP-RUN` are decided from runs bound to
+    the analysed build by executable digest and Git commit: Monarch results
+    in the evidence, JUnit XML with a run manifest (`butterfly-run/1`), and
+    `butterfly-results/1` JSON Lines. Every attempt is read under
+    `retries = all | last`: under `all` a pass counts only where every
+    attempt passed and every attempt is reported. A JUnit report whose
+    suite says more of its tests failed or were skipped than its test
+    cases show gives no pass to a test case that states nothing of its
+    outcome. A result for another version of its case or
+    procedure is stale (`TR-C-02`); a failure stays failed whatever
+    explains it, and a waiver declares it only under a profile that sets
+    `accept_waivers`. A test that ran and no procedure names is `TR-U-04`.
+    A result input that is not there yet is evidence not yet supplied: a
+    warning under `development`, an error under `release`.
+    `butterfly trace digests` prints the versions a run records. JUnit XML
+    is read with `roxmltree`, the one dependency this adds, after a check
+    that refuses the shapes that reader is slow on.
+  - **The sidecar.** `trace build` records the check in `trace.json`
+    (`butterfly-trace/1`), bound by digest to the evidence, the effective
+    configuration, every record file, the waiver register, every result
+    input and run manifest, and an implicit procedure's script. Every use
+    re-checks all of them and runs the check again, so a stale or
+    hand-edited sidecar is refused. `trace export` writes the trace data
+    of a current sidecar as CSV, JSON or HTML, and `check --trace` gates
+    on one.
 - Monarch phase 4 (#20): `ingest --monarch-profiles DIR` turns a Monarch
   run's per-test profiles (`--coverage-profiles`, Monarch TOR §28) into the
   coverage. Butterfly merges every collected, exited profile into the

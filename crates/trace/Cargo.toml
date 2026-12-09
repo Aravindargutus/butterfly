@@ -18,8 +18,13 @@ yaml-rust2.workspace = true
 # The glob walk: directories held open and read through their descriptors
 # (openat, fstatat, fdopendir), as ingest's fsauth does for #341/#343.
 libc.workspace = true
+# The sidecar's digests (§9.2): the inputs, the evidence, the configuration.
+sha2.workspace = true
 regex = "1"
+# The `junit` results adapter (§8.4).
+roxmltree.workspace = true
 toml = "0.8"
 
 [dev-dependencies]
 butterfly-testsupport = { path = "../testsupport" }
+sha2.workspace = true

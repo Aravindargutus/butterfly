@@ -4,7 +4,7 @@
 //! The vocabulary every other module shares: kinds, status classes,
 //! obligations, outcomes, settings and levels.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// What a record is, once its container, `type` and `derived` flag have
@@ -245,7 +245,7 @@ impl Level {
 }
 
 /// The two built-in profiles (§6.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Profile {
     Development,

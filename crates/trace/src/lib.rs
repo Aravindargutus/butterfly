@@ -19,15 +19,28 @@
 //! it is meant to support, and the project checks that mapping against its
 //! controlled copy.
 //!
-//! This is T1 of the design: records, links, obligations and profiles, and
-//! `butterfly trace check`. Evidence- and result-based obligations are *not
-//! checked* until T2 supplies an [`obligations::Evidence`].
+//! What decides an obligation, and from what:
+//! - records, links and profiles: the YAML alone ([`records`],
+//!   [`obligations`]);
+//! - `O-LLR-CODE` and `O-CODE-REQ`: the evidence's functions and the source
+//!   it embeds ([`code`]);
+//! - `O-TC-RUN` and `O-TP-RUN`: test results bound to the analysed build
+//!   ([`results`]).
+//!
+//! An obligation whose input was not given is *not checked*, with the
+//! reason, and never shown as a pass.
 
 pub mod check;
+pub mod code;
+mod comments;
 pub mod config;
+pub mod export;
 pub mod finding;
 pub mod glob;
+mod junit;
 pub mod model;
 pub mod obligations;
 pub mod records;
+pub mod results;
+pub mod sidecar;
 pub mod yaml;

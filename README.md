@@ -138,7 +138,9 @@ cargo uninstall butterfly
 | `doctor <dir>` | check a build directory *before* ingesting it: is everything butterfly needs here, and if not, what should the build produce instead — with the fix named beside it, per build system where the build system is the cause and per toolchain where it is not. Exit 3 when something would make the evidence **wrong** rather than merely thinner. Give it the coverage options `ingest` will get (`--coverage`, `--monarch-results` with `--monarch-profiles`, `--object-mcdc`): where the coverage comes from decides what the directory must hold. |
 | `claims <evidence>` | compare the requirements document's own traceability claims with what the build measured. Exit 3 when they disagree, `--json` for machines. |
 | `requirements <input…>` | **optional.** read low-level requirement text from YAML, CSV or Markdown into `requirements.json` beside the evidence, so a `@satisfies` tag can show what it refers to. A directory is walked for `llr.yaml`, `llr.csv` and `llr.md` (and `.yml`/`.markdown`). Kept out of the evidence deliberately: prose is owned by the requirements tool and baselined on its own schedule. |
-| `trace check` | **opt-in.** DO-178C trace data from your own YAML records: system, high-level and low-level requirements, test cases and procedures. Checks every record and link and gives each trace obligation one outcome under a profile and your software level. Exit 3 for CI, `--json` for machines. Active only with a `[trace]` section in `butterfly.toml`; see [Trace data](#trace-data-butterfly-trace-check). |
+| `trace check` | **opt-in.** DO-178C trace data from your own YAML records: system, high-level and low-level requirements, test cases and procedures. Checks every record and link and gives each trace obligation one outcome under a profile and your software level, deciding the code obligations from `--evidence` and the run obligations from the test results bound to its build. Exit 3 for CI, `--json` for machines. Active only with a `[trace]` section in `butterfly.toml`; see [Trace data](#trace-data-butterfly-trace-check). |
+| `trace build`, `trace export` | **opt-in.** Record the trace check in a sidecar bound to every input that can change it, and export a *current* sidecar's trace data as CSV, JSON or HTML. `check --trace` gates on one. |
+| `trace digests` | **opt-in.** Print the version (a SHA-256) of every test case and procedure, for a test run to record, so that a result is credited only to the version it ran. See [Test results](#test-results-runs-bound-to-the-build). |
 
 `ingest <dir>` discovers what it needs: the llvm-cov export, the
 non-instrumented binary, `build-info.txt`, `*.su` stack files, a `*trace*.log`,
@@ -1139,8 +1141,10 @@ butterfly trace check --profile release   # a release baseline
 butterfly trace check --json
 ```
 
-Each finding has a code (`TR-I-*` for records, `TR-L-*` for links, `TR-S-*`
-for the profile), a file and a line. Only a path that does not exist is an
+Each finding has a code (`TR-I-*` for records and inputs, `TR-L-*` for
+links, `TR-S-*` for the profile, `TR-K-*` for code, `TR-R-*` for results,
+`TR-U-*` for what nothing declares, `TR-C-*` for what changed), a file and,
+where it has one, a line. Only a path that does not exist is an
 empty match. A directory a glob cannot read is an error naming it. So is a
 symbolic link a wildcard would have to go through: like ingest (#341),
 trace reads what a wildcard finds only as the file at that name, through
@@ -1177,10 +1181,339 @@ of each outcome, so a passing check states what it did not look at:
   `O-LLR-CODE`, `O-CODE-REQ`, and the LLR test-case obligations). `[trace.profile.<name>.obligations]` overrides
   any of them: `"O-HLR-DOWN" = "required"`.
 
-This is the first part of the trace work. Code links, test results and
-their binding to the analysed build come next. Until then, the
-obligations that need them (`O-LLR-CODE`, `O-TC-RUN`, `O-TP-RUN`,
-`O-CODE-REQ`) are *not checked*, so `release` cannot pass yet.
+### Code: claims and tags against the evidence
+
+Give `trace check` an evidence file and it decides whether each LLR is
+implemented (`O-LLR-CODE`) and whether each analysed function implements a
+requirement (`O-CODE-REQ`). Without one, both are *not checked*.
+
+```sh
+butterfly trace check --evidence evidence.json
+```
+
+Two things link a requirement to code:
+
+- **Claims.** A record's `traceability.code` entry, written `path::symbol`.
+  Trace resolves it exactly. It takes the file at that path relative to
+  `source_root`, or, if no file has exactly that path, the one file whose
+  path ends with it. A claim that matches two functions is *ambiguous*
+  (`TR-K-02`) and credits neither. One that matches none is *unresolved*
+  (`TR-K-01`). `butterfly claims` keeps its own, looser matching.
+- **Tags.** Comments in the source text the evidence embeds: never the
+  working tree, and never a string or code, so `return "@satisfies LLR-1";`
+  names nothing. A tag above a function covers the whole function; a tag
+  inside it covers that line. `@verifies` never implements anything: it is a
+  test citing what it verifies.
+
+What is a comment depends on how the file was compiled, and nothing in the
+evidence says:
+
+- not the file's name: a `.c` file included from C++ is C++;
+- not a function's symbol, which the source sets: a Rust function can export
+  a C++ function's symbol (`#[export_name = "_Z1fv"]`);
+- not the language standard, or the compiler's options.
+
+So trace reads every file as C, as C++ and as Rust. C and C++ are read under
+each choice that can change what is a comment:
+
+- raw string literals (`R"d(...)d"`): C++11 and GNU C have them, ISO C and
+  C++98 do not;
+- trigraphs: `??/` is a backslash in ISO C before C23 and C++ before C++17;
+- digit separators (`1'000`): from C++14 and C23;
+- `//` under strict C90, where `//*` is a division and a block comment.
+
+A tag counts only if every reading finds that tag, in a comment, at that
+place. One that only some readings find is reported (`TR-K-08`, a warning
+that names a reading that does not find it) and is not counted. For example,
+a comment is not counted when, on its own line, it follows a raw string that
+holds a quote, a number with a digit separator, or a single Rust lifetime.
+Put such a tag on a comment line of its own. An ordinary file reads the same
+every way, and is read twice: once as C and C++, and once as Rust.
+
+Each reading follows its compiler. For C and C++ that means line splicing
+first: a backslash that ends a line joins it to the next, even inside a
+string or a tag's ID. An `#include`'s file name holds no comment. Rust's
+`/* */` comments nest, and its lifetimes are not character literals.
+
+```toml
+[trace]
+source_root = "."                 # claim paths are relative to this (default: this file's directory)
+exclude = ["tests/**"]            # not airborne code: owes no requirement
+code_link = "either"              # a claim or a tag is enough; "both" needs a claim with a tag on it
+
+[trace.tags]
+implements = ['@satisfies\s+([A-Za-z0-9_.:/-]+)']
+verifies = ['@verifies\s+([A-Za-z0-9_.:/-]+)']
+```
+
+Code under `exclude` implements nothing. A claim that lands there is an
+error (`TR-K-07`), and a `@satisfies` tag there is a warning; neither gets
+credit. A `@verifies` tag there is what test code should carry.
+
+If an LLR's claim names one function and its tags sit only on another, the
+link is disputed (`TR-K-03`): neither function gets credit. `code_link`
+applies to `O-CODE-REQ` too: under `both`, a function is credited only where
+a claim and a tag agree. A tag naming an
+ID no record defines is `TR-K-05`. If no analysed function in the evidence is
+the project's code, the check fails with `TR-K-06`, because nothing could have
+been checked. That covers functions outside `source_root`, functions all
+excluded, and evidence with no function at all.
+
+Deciding what is one function takes evidence; lines in common are never
+enough.
+- **One function compiled more than once** (an inline function in several
+  units) is one item: the same name at the same file, lines and columns.
+  A template's instances, and the specializations or overloads one macro
+  writes, are items of their own, since nothing in the evidence shows they
+  share a definition. Where their regions coincide to the column they
+  share their source text, so a tag in that text credits each of them. A
+  claim credits only the function it names.
+- **Two functions written on one line** are two. A tag on that line belongs
+  to the one whose code holds it, decided by columns. If the evidence has no
+  columns to decide, the tag is ambiguous (`TR-K-02`) and credits neither.
+- **A closure** counts as within its function when the evidence shows it:
+  by columns, by lines strictly inside the function's, or by a name such as
+  `outer::{closure#0}`.
+
+### The sidecar: build, export and the gate
+
+`trace build` runs the check against an evidence file and records it in a
+sidecar, `trace.json`. The sidecar also records everything that can change
+the result:
+
+- the evidence file's digest, its analysed objects, its source revision and
+  the variant it stands for;
+- the digest of the effective `[trace]` configuration;
+- every file each `[trace.files]` glob matched, by digest (the waiver
+  register included);
+- every result input and run manifest `[trace.results]` names, and an
+  implicit procedure's script, by digest.
+
+```sh
+butterfly trace build --evidence evidence.json            # writes trace.json
+butterfly trace export --trace trace.json --evidence evidence.json --format html -o trace.html
+butterfly check evidence.json --trace trace.json          # the gate
+```
+
+Nothing ever reads a sidecar it was not given. Every use checks first that
+the sidecar is still current. Each glob is expanded again, so a new file
+that matches is noticed, and every digest is compared. When all of them
+hold, the check is run again and must give the recorded result, so a
+hand-edited verdict is never believed. A stale sidecar shows no numbers and
+no verdict, only the reasons:
+
+```text
+trace.json is stale, so it is not exported:
+  - cases.yaml changed since the trace was built
+```
+
+- `trace export` writes the trace data of a current sidecar: every
+  association once, with both ends, as CSV, JSON or a self-contained HTML
+  page. A stale sidecar is refused with exit 3 and nothing is written.
+- `check --trace` checks the sidecar against `./butterfly.toml` (or
+  `--trace-config`) under its default profile (or `--trace-profile`).
+  Nothing the sidecar records chooses either. A stale sidecar is a breach,
+  and so is a current one whose check fails. `trace check` is the tool for
+  a trace you are still writing.
+
+### Test results: runs bound to the build
+
+`O-TC-RUN` (each case was run) and `O-TP-RUN` (each procedure was run) are
+decided from test results. A result counts only when every part of its
+identity holds, and what is missing is shown as *not checked*, never as a
+pass:
+
+- **The build.** A run names its executable by SHA-256 and its sources by
+  Git commit. Both must be the evidence's: the digest one of the objects it
+  analysed, the commit the one ingest found the sources clean at. Two
+  binaries built from one commit differ by digest, so neither earns the
+  other's credit. A result that is not bound is `TR-R-02`.
+- **The run.** Each result input is read by itself. Several may be parts
+  of one run and share its `run_id`; each is still checked against the
+  versions it records itself. A test that two bound inputs report is
+  credited from neither.
+- **The execution.** A procedure's `executes` entry names a test as
+  `{ adapter, id }`, matched exactly. A procedure is run when every entry
+  passed. A case is run when every entry that lists it passed, in every
+  active procedure that implements it. An entry of a procedure that lists
+  a case it does not implement is `TR-L-07`, and counts neither for nor
+  against that case.
+- **The attempts.** Under `retries = "all"`, the default, a pass counts
+  only when the run reports every attempt and every attempt passed. A pass
+  after an attempt that failed, was skipped, or has an outcome the adapter
+  does not read is *flaky*, a gap. `retries = "last"` lets the last attempt
+  decide and still lists the others.
+- **The version.** A case's or a procedure's version is the SHA-256 of what
+  its record says: its fields and links, not its status, comments or
+  layout. A run records the versions it ran. A result for another version
+  is *stale* (`TR-C-02`), a gap; one with no version recorded is *not
+  checked*.
+
+```toml
+[trace.results]              # paths relative to this file
+junit = [{ report = "out/junit.xml", manifest = "out/run.json" }]
+generic = ["out/results.jsonl"]
+```
+
+| adapter | reads | bound by |
+|---|---|---|
+| `monarch` | the Monarch results in the evidence | Butterfly's own comparison of their executable and commit with the evidence's. Monarch records neither its attempts nor these versions, so a Monarch pass stays *not checked*. |
+| `junit` | JUnit XML | a run manifest, `butterfly-run/1`, that CI writes when it runs the tests. JUnit XML does not say which build it ran: without a manifest whose `junit_sha256` is that report's, the report is bound to no build. |
+| `generic` | `butterfly-results/1`, JSON Lines | each record's own `build`. A file holding a record without one is refused whole, and records of one test that name this build and another are a conflict. |
+
+`butterfly trace digests --json` prints the two version maps for the
+manifest:
+
+```sh
+butterfly trace digests --json > versions.json   # before the tests run
+```
+
+```json
+{ "schema": "butterfly-run/1", "run_id": "ci-4812",
+  "junit_sha256": "…", "executable_sha256": "…", "revision": "…",
+  "attempts": "all",
+  "case_versions": { "TC-1": "…" }, "procedure_versions": { "TP-1": "…" } }
+```
+
+`attempts` is `all`, `final-only` or `none-allowed`, and is read as
+`final-only` when left out. A `butterfly-results/1` file starts with a
+header line holding `schema`, `run_id`, `attempts` and the same two maps,
+followed by one record per attempt:
+
+```json
+{"build": {"executable_sha256": "…", "revision": "…"}, "attempt": 1, "test": "limits::set_normal", "outcome": "pass"}
+```
+
+`outcome` is `pass`, `fail`, `error` or `skip`. In JUnit a test is
+`classname::name`, or `name` alone. A `failure` or `error` child fails it,
+`skipped` or `disabled` means it did not run, a `flakyFailure` child is an
+earlier failed attempt and a `rerunFailure` child a later one. A status or
+an element the adapter does not know leaves the outcome unread: never a
+pass, so a gap, and still a test the run holds.
+
+A JUnit report is the output of a test run, so it is read as untrusted
+input. It is refused whole (`TR-I-12`) when it cannot be read:
+
+- a suite's count of `tests`, `failures`, `errors`, `skipped` or
+  `disabled` tests is not a number;
+- a `testsuite` or `testcase` sits where no test suite holds it (in a
+  wrapper element, or inside a test's own output);
+- it has a document type declaration, an element with more than 64
+  attributes, more than 16 namespace declarations, or elements nested more
+  than 64 deep. No test report needs these, and the XML reader is slow on
+  them.
+
+What a suite says of its tests is held against what its test cases show:
+
+- its `failures` and `errors`, against the `failure` and `error` elements
+  of the test cases under it;
+- its `skipped` and `disabled` tests, against their `skipped` and
+  `disabled` elements. A test case whose status alone says it failed or
+  did not run shows one.
+
+What a suite declares beyond that is a test that did not pass and that the
+report does not identify: a test that failed, for a failure or an error,
+and one that did not run, for a skip. It counts against the test cases
+only where it can be one of them:
+
+- **A count that a suite repeats from a suite it holds is the same
+  count.** A test is held against the innermost suite that declares it. A
+  suite's own are the failures it declares beyond those of the suites it
+  holds, and the skips beyond theirs: a skip that a suite inside declares
+  is never a failure of the suite around it, nor the other way about.
+- **A test the suite counts and does not list accounts for one.** Rust's
+  libtest and Mocha count the tests they skipped in `tests` and `skipped`,
+  and write no test case for them. Each test a suite counts in `tests`
+  beyond the test cases under it and what the suites it holds count is one
+  test, in that suite or in a suite under it that writes no `tests`. It
+  may be a test that did not pass of the suite it is in, or of a suite
+  around that one, but not through a suite that counts that kind itself: a
+  suite that writes `failures="0"` says none of its tests failed. It
+  accounts for one test only: a test counted for the skip of a suite
+  inside is not also the failure of the suite around it. As many are
+  accounted for as can be.
+- **A test case that states its outcome is what it states.** A failure, a
+  skip or a pass is the test case's own word, and the suite's count does
+  not overrule it. A status that says only that the test ran (`run`,
+  `completed`) rules out a skip, and not a failure: GoogleTest writes it
+  on a test that failed. GoogleTest counts the tests named `DISABLED_` in
+  `disabled` even when it is told to run them, and each says it ran.
+  Catch2 and doctest count assertions, not tests.
+
+What is left is a test that did not pass among the test cases under its
+suite that do not rule it out, and the report does not say which. So is a
+test that a test counted and not listed accounts for, where that counted
+test may instead account for a test of another suite that would then be
+left. Such a report contradicts itself. So does one whose suite holds, as a child of its own,
+an element other than `properties`, `system-out` and `system-err`: an
+`<error>` for a failed setup, for example.
+
+A report that contradicts itself is `TR-I-12`, an error, and no test case
+of it that states nothing of its outcome is a pass, nor, where a failure
+is not identified, one that says only that it ran. Each is unread, a gap.
+What a test case states of itself still stands.
+
+The names that say an outcome are read whatever their case or prefix:
+`tests`, `failures`, `errors`, `skipped` and `disabled` on a suite, and
+`status` and `result` on a test case. Where one is written twice, the
+reading furthest from a pass stands, and a status that says only that the
+test ran is further from a pass than one that says it passed. A count
+under any other name is not read.
+
+A suite's `tests` count is read for the tests it does not list and where
+those may be, and for nothing else. Generators count different things in it: doctest and Catch2
+count assertions, and Boost.Test counts only the tests that ran.
+
+A test case with no failure, no skip and no status that says otherwise
+passed. That is all a JUnit report says of it, so a generator that writes
+a test it did not run in that way is read as it writes: jest-junit writes
+`test.todo` so, and counts it nowhere.
+
+A result input that is not there yet is evidence not yet supplied
+(`TR-I-09`): a warning under `development`, where its executions are *not
+checked*, and an error under `release`.
+
+What happened stays visible whatever the verdict:
+
+- **A failure** is `TR-R-01`. A disposition recorded with the result (an
+  explanation, a reviewer, a date and a problem report) is shown with it.
+  The execution stays failed.
+- **A waiver** is a record in the waiver register (`[trace.files] waivers`)
+  for one failed execution of one run, and the cases it is waived for. It
+  has an effect only under a profile with `accept_waivers = true`: each
+  case's `O-TC-RUN` becomes *declared (waived: W-012)*, and so does the
+  procedure's `O-TP-RUN` when the waiver covers every case of the failed
+  execution and all its other entries pass. The execution stays failed and
+  listed.
+- **A test that ran and no procedure names** is `TR-U-04`: a warning under
+  `development`, an error under `release`. A declared test that is absent
+  from the run was *not run*, a gap.
+
+```yaml
+- id: W-012
+  execution: { run: ci-4812, adapter: junit, test: limits::set_normal }
+  cases: [TC-LIM-SET-N]
+  problem_report: PR-231
+  approved_by: QA lead
+  date: 2026-12-01
+```
+
+A procedure that is a script and not a record is declared once, with the
+cases it implements and the tests it executes. Its version is the SHA-256
+of the script's digest together with what it declares, so a change to
+either makes earlier results stale:
+
+```toml
+[trace.procedures.implicit]
+id = "TP-VERIFY"
+script = "tools/verify.sh"
+implements = ["TC-1"]
+executes = [{ test = { adapter = "junit", id = "suite::t1" }, cases = ["TC-1"] }]
+```
+
+A run is bound only to sources at a Git commit. Evidence of a Subversion
+working copy binds no result yet: a revision number names no repository,
+and a run records none.
 
 ## GCC coverage (gcov)
 
