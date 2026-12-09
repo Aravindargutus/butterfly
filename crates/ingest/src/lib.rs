@@ -92,6 +92,11 @@ pub struct IngestOptions {
     /// binaries otherwise looks exactly like one holding no objects at all,
     /// and those two need very different advice.
     pub instrumented_skipped: Vec<(PathBuf, preflight::Toolchain)>,
+    /// Objects discovery found by their header but left out, and why: larger
+    /// than the object limit, or not to be read. Ingest names each in a
+    /// caveat, so evidence without an object's code says so (review of
+    /// 5b3d964).
+    pub objects_left_out: Vec<(PathBuf, String)>,
     pub build_info: Option<PathBuf>,
     /// Root used to shorten displayed source paths.
     pub source_root: Option<PathBuf>,
@@ -279,7 +284,17 @@ pub fn discover_artifacts(dir: &Path) -> Result<(IngestOptions, Option<PathBuf>)
         if !limits::looks_like_object(&head) {
             continue;
         }
-        let Ok(bytes) = limits::read_bounded(&p, limits::Kind::Object, lim) else { continue };
+        // An object past the limit was passed over without a word, and the
+        // evidence then had no object code and did not say why (review of
+        // 5b3d964). The limit stays; the object is named, with why.
+        let bytes = match limits::read_bounded(&p, limits::Kind::Object, lim) {
+            Ok(b) => b,
+            Err(e) => {
+                let prefix = format!("{}: ", p.display());
+                opts.objects_left_out.push((p.clone(), e.strip_prefix(&prefix).unwrap_or(&e).to_string()));
+                continue;
+            }
+        };
         if let Ok(f) = object::File::parse(&*bytes) {
             // Both toolchains, not just clang. A GCC `--coverage` binary has
             // no `__llvm_covmap` section at all -- it carries `__gcov0.<fn>`
@@ -294,6 +309,7 @@ pub fn discover_artifacts(dir: &Path) -> Result<(IngestOptions, Option<PathBuf>)
         }
     }
     opts.objects.sort();
+    opts.objects_left_out.sort();
     opts.stack_usage.sort();
     // in a stable order, like the other discovered inputs (#21 review)
     skipped.sort_by(|a, b| a.0.cmp(&b.0));
@@ -771,6 +787,80 @@ fn same_tu(a: &str, b: &str) -> bool {
     n > 0 && ac[ac.len() - n..] == bc[bc.len() - n..]
 }
 
+/// The image's code, counted per address (#266). An alias -- ELF's C1 that
+/// is its C2, or functions the compiler or the linker folded into one body --
+/// is the same bytes under a second name, so an address is counted once, at
+/// its largest symbol.
+#[derive(Debug, PartialEq)]
+struct TextBytes {
+    total: u64,
+    /// The addresses a coverage record's counters stand behind: attributed
+    /// to a function, and not a constructor/destructor variant, which has a
+    /// functionId but no counter of its own.
+    covered: u64,
+    /// The addresses none of whose symbols is attributed to a function: the
+    /// code with no source-coverage evidence behind it, largest first. Each
+    /// is its bytes and every name it has with a size, in id order. An alias
+    /// of attributed code is that code, so it is not here.
+    unattributed: Vec<(u64, Vec<usize>)>,
+}
+
+fn text_bytes(symbols: &[Symbol], variant_addrs: &HashSet<u64>) -> TextBytes {
+    // per address: its largest size, whether any name is attributed, and
+    // the names with a size
+    let mut by_addr: BTreeMap<u64, (u64, bool, Vec<usize>)> = BTreeMap::new();
+    for s in symbols {
+        let e = by_addr.entry(s.address).or_default();
+        e.0 = e.0.max(s.size);
+        e.1 |= s.function_id.is_some();
+        if s.size > 0 {
+            e.2.push(s.id);
+        }
+    }
+    let total = by_addr.values().map(|e| e.0).sum();
+    let covered = by_addr.iter().filter(|(a, e)| e.1 && !variant_addrs.contains(a)).map(|(_, e)| e.0).sum();
+    let mut unattributed: Vec<(u64, Vec<usize>)> = by_addr.into_values().filter(|e| !e.1 && !e.2.is_empty()).map(|(n, _, ids)| (n, ids)).collect();
+    // stable: a tie stays in address order
+    unattributed.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+    TextBytes { total, covered, unattributed }
+}
+
+/// The image finding for code with no source-coverage evidence behind it,
+/// or `None` when there is none. Its bytes are those `text_bytes` counts,
+/// so they cannot exceed the image's; the largest are listed by address,
+/// with every name each has.
+fn unattributed_finding(symbols: &[Symbol], text: &TextBytes) -> Option<String> {
+    if text.unattributed.is_empty() {
+        return None;
+    }
+    let names: usize = text.unattributed.iter().map(|(_, ids)| ids.len()).sum();
+    let addresses = text.unattributed.len();
+    let bytes: u64 = text.unattributed.iter().map(|(n, _)| n).sum();
+    let pct = if text.total == 0 { 0.0 } else { 100.0 * bytes as f64 / text.total as f64 };
+    let what = if names == addresses {
+        format!("{names} of {} text symbols ({bytes} of {} bytes, {pct:.1}%)", symbols.len(), text.total)
+    } else {
+        format!("{names} of {} text symbols, at {addresses} addresses ({bytes} of {} bytes, {pct:.1}%),", symbols.len(), text.total)
+    };
+    let largest: Vec<String> = text
+        .unattributed
+        .iter()
+        .take(8)
+        .map(|(n, ids)| {
+            let name = |&i: &usize| symbols[i].name.as_str();
+            let also: Vec<&str> = ids[1..].iter().take(3).map(name).collect();
+            let more = ids.len().saturating_sub(1 + also.len());
+            match (also.split_last(), more) {
+                (None, _) => format!("{} ({n} B)", name(&ids[0])),
+                (Some((last, [])), 0) => format!("{} ({n} B, also named {last})", name(&ids[0])),
+                (Some((last, rest)), 0) => format!("{} ({n} B, also named {} and {last})", name(&ids[0]), rest.join(", ")),
+                (Some(_), more) => format!("{} ({n} B, also named {} and {more} more)", name(&ids[0]), also.join(", ")),
+            }
+        })
+        .collect();
+    Some(format!("{what} have no source-coverage evidence behind them (runtime, core/libc, or code outside the coverage build); largest: {}", largest.join(", ")))
+}
+
 /// Invert `table_of` (function symbol -> the data tables that hold it) into
 /// table name -> the function symbols it holds.
 ///
@@ -1109,6 +1199,9 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     // from `step(int)`) are two functions with records of their own (#22).
     let mut records_of: HashMap<DeclKey, Vec<&coverage::CovFunction>> = HashMap::new();
     let mut unplaced_decisions: Vec<String> = Vec::new();
+    // Each file's lines with comments taken out, read once for all its
+    // functions' tags.
+    let mut source_code: HashMap<usize, config::SourceCode> = HashMap::new();
     for cfn in &cov.functions {
         let Some(body) = cfn.regions.iter().find(|r| r.kind == coverage::KIND_CODE) else { continue };
         let fname = cfn.filenames.get(body.file_id).cloned().unwrap_or_default();
@@ -1220,8 +1313,9 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         let lines_total = (line_start..=line_end).filter(|l| file.lines.get((*l - 1) as usize).map(|c| c.count.is_some()).unwrap_or(false)).count();
         let lines_covered = (line_start..=line_end).filter(|l| file.lines.get((*l - 1) as usize).map(|c| matches!(c.count, Some(n) if n > 0)).unwrap_or(false)).count();
 
-        let requirements = tags.find(&file.text, line_start, line_end);
-        let line_requirements = tags.find_lines(&file.text, line_start, line_end);
+        let code = source_code.entry(file_id).or_insert_with(|| config::SourceCode::of(&file.text));
+        let requirements = tags.find_in(&file.text, code, line_start, line_end);
+        let line_requirements = tags.find_lines_in(&file.text, code, line_start, line_end, |l| l > 0 && file.lines.get((l - 1) as usize).is_some_and(|c| c.count.is_some()));
         let name = demangle(&cfn.name);
         // Both columns or neither, normalised once: the function is keyed by
         // this pair and its records are filed under it, so a record with one
@@ -1620,7 +1714,15 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     // the files the build used, which the source revision is judged over
     // (#300). A header can reach the object code without appearing in the
     // coverage export.
-    let mut dwarf_files: BTreeSet<String> = BTreeSet::new();
+    let mut dwarf_files: BTreeMap<String, objectcode::NameMd5> = BTreeMap::new();
+    // The images whose line tables were not read, and why: the files they
+    // were compiled from are not among those names (review of 5b3d964).
+    let mut unread_lines: Vec<(String, String)> = Vec::new();
+    // An object discovery found but left out is said, not dropped without a
+    // word (review of 5b3d964): its code is in none of this evidence.
+    for (path, why) in &opts.objects_left_out {
+        caveats.push(format!("{}: discovery left this object out of the analysis, so none of its code is in this evidence: {why}", path.display()));
+    }
 
     for obj_path in &opts.objects {
         // Load first, then hash what it admitted. Reading the object here to
@@ -1671,26 +1773,65 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         if let (Some(d), Some(db)) = (&bin.dwarf_source, &bin.dwarf_bytes) {
             inputs.push(artifact("dwarf", d, db));
         }
-        {
-            let mut last: Option<&str> = None;
-            for r in &bin.line_rows {
-                let f: &str = r.file.as_ref();
-                if last != Some(f) && !f.is_empty() && !dwarf_files.contains(f) {
-                    dwarf_files.insert(r.file.to_string());
-                }
-                last = Some(f);
+        // Every name a line row gives is a key of `line_md5`, under the name
+        // the source revision judges it by: an absolute name with `..` after
+        // a directory as the tables spell it, which the record resolves as
+        // the kernel did (review of 5b3d964). What each image's tables record
+        // of a name's content is taken together.
+        for (name, m) in &bin.line_md5 {
+            if !name.is_empty() {
+                dwarf_files.entry(name.to_string()).or_default().merge(m);
             }
         }
-        if bin.line_rows.is_empty() {
-            if declared.as_ref().is_some_and(|d| d.debug) {
-                bail!(
-                    "{}: build-info.txt declares a debug build (-g), but the image has no DWARF line table{}. It was stripped, or linked without its debug information: every instruction would have no source line. Rebuild without stripping{}.",
+        // An image whose line tables were not read names none of the files
+        // its code was compiled from: said in a caveat, and a doubt in the
+        // source revision, which read clean over a modified header only those
+        // tables name (review of 5b3d964).
+        match &bin.no_lines {
+            None => {}
+            Some(objectcode::NoLines::Absent) => {
+                if declared.as_ref().is_some_and(|d| d.debug) {
+                    bail!(
+                        "{}: build-info.txt declares a debug build (-g), but the image has no DWARF line table{}. It was stripped, or linked without its debug information: every instruction would have no source line. Rebuild without stripping{}.",
+                        obj_path.display(),
+                        if cfg!(target_os = "macos") { " and no .dSYM beside it" } else { "" },
+                        if cfg!(target_os = "macos") { ", and run dsymutil on the linked image" } else { "" }
+                    );
+                }
+                // a linked Mach-O image keeps its DWARF in a dSYM beside it
+                let dsym = bin.format == "MachO" && !bin.relocatable;
+                caveats.push(format!(
+                    "{}: no DWARF line table found{}: object code cannot be mapped to source, and the files it was compiled from are not named, so the source revision is not clean over them (build with -g{}).",
                     obj_path.display(),
-                    if cfg!(target_os = "macos") { " and no .dSYM beside it" } else { "" },
-                    if cfg!(target_os = "macos") { ", and run dsymutil on the linked image" } else { "" }
-                );
+                    if dsym { ", and no .dSYM beside it" } else { "" },
+                    if dsym { ", and run dsymutil on the linked image" } else { "" }
+                ));
+                unread_lines.push((obj_path.display().to_string(), if dsym { "there are none, and no .dSYM is beside it" } else { "there are none" }.to_string()));
             }
-            caveats.push(format!("{}: no DWARF line table found; object code cannot be mapped to source (build with -g).", obj_path.display()));
+            Some(objectcode::NoLines::Compressed) => {
+                const UNDO: &str = "Build without compressing them, or decompress them first with llvm-objcopy --decompress-debug-sections.";
+                if declared.as_ref().is_some_and(|d| d.debug) {
+                    bail!("{}: build-info.txt declares a debug build (-g), but the image's debug sections are compressed (-gz, or the linker's --compress-debug-sections), and butterfly does not read compressed ones: every instruction would have no source line. {UNDO}", obj_path.display());
+                }
+                caveats.push(format!(
+                    "{}: its debug sections are compressed (-gz, or the linker's --compress-debug-sections), and butterfly does not read compressed ones: object code cannot be mapped to source, and the files it was compiled from are not named, so the source revision is not clean over them. {UNDO}",
+                    obj_path.display()
+                ));
+                unread_lines.push((obj_path.display().to_string(), "they are compressed, and butterfly does not read compressed debug sections".to_string()));
+            }
+            Some(objectcode::NoLines::Unreadable(why)) => {
+                if declared.as_ref().is_some_and(|d| d.debug) {
+                    bail!(
+                        "{}: build-info.txt declares a debug build (-g), but the image's DWARF line tables could not be read: {why}. Every instruction would have no source line.",
+                        obj_path.display()
+                    );
+                }
+                caveats.push(format!(
+                    "{}: its DWARF line tables could not be read ({why}): object code cannot be mapped to source, and the files it was compiled from are not named, so the source revision is not clean over them.",
+                    obj_path.display()
+                ));
+                unread_lines.push((obj_path.display().to_string(), format!("they could not be read: {why}")));
+            }
         }
         if bin.stack_sizes_malformed {
             // Explicit invalid-metadata outcome (#247): the decoder stopped at
@@ -2664,23 +2805,13 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
                 functions[fid].pointer_callers = pc;
             }
 
-            // Image / link map.
-            // Each address once: an alias (ELF emits a constructor's C1 as
-            // one of C2) is the same bytes under a second name. Covered bytes
-            // are those a coverage record's counters stand behind: attributed
-            // to a function, and not one of its constructor/destructor
-            // variants, which have a functionId but no counter (#266).
+            // Image / link map: each address once (#266), and the code with
+            // no source-coverage evidence counted the same way -- summed per
+            // name, three folded pairs in core's formatting made one image
+            // 101.2% uncovered.
             let variant_addrs: HashSet<u64> = functions.iter().flat_map(|f| f.variants.iter().map(|o| o.address)).collect();
-            let mut by_addr: BTreeMap<u64, (u64, bool)> = BTreeMap::new();
-            for s in &symbols {
-                let e = by_addr.entry(s.address).or_default();
-                e.0 = e.0.max(s.size);
-                e.1 |= s.function_id.is_some() && !variant_addrs.contains(&s.address);
-            }
-            let text_bytes: u64 = by_addr.values().map(|(n, _)| n).sum();
-            let text_bytes_covered: u64 = by_addr.values().filter(|(_, c)| *c).map(|(n, _)| n).sum();
-            let mut uncovered: Vec<usize> = symbols.iter().filter(|s| s.function_id.is_none() && s.size > 0).map(|s| s.id).collect();
-            uncovered.sort_by_key(|&i| std::cmp::Reverse(symbols[i].size));
+            let text = text_bytes(&symbols, &variant_addrs);
+            let uncovered: Vec<usize> = text.unattributed.iter().flat_map(|(_, ids)| ids.iter().copied()).collect();
             let mut findings = attribution_findings;
             for (i, a) in bin.segments.iter().enumerate() {
                 for b in &bin.segments[i + 1..] {
@@ -2720,14 +2851,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
                     ));
                 }
             }
-            if !uncovered.is_empty() {
-                let bytes: u64 = uncovered.iter().map(|&i| symbols[i].size).sum();
-                let top: Vec<String> = uncovered.iter().take(8).map(|&i| format!("{} ({} B)", symbols[i].name, symbols[i].size)).collect();
-                findings.push(format!(
-                    "{} of {} text symbols ({} of {} bytes, {:.1}%) have no source-coverage evidence behind them (runtime, core/libc, or code outside the coverage build); largest: {}",
-                    uncovered.len(), symbols.len(), bytes, text_bytes, if text_bytes == 0 { 0.0 } else { 100.0 * bytes as f64 / text_bytes as f64 }, top.join(", ")
-                ));
-            }
+            findings.extend(unattributed_finding(&symbols, &text));
             let sections = bin
                 .sections
                 .iter()
@@ -2822,8 +2946,8 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
                 findings,
                 text_symbols: symbols.len(),
                 text_symbols_uncovered: uncovered,
-                text_bytes,
-                text_bytes_covered,
+                text_bytes: text.total,
+                text_bytes_covered: text.covered,
             });
 
             // Measured coverage from an execution trace.
@@ -3337,11 +3461,24 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     // Judged over the files the build used, with the bytes read above for
     // the coverage files; never a failure, always a caveat when not clean.
     let source_revision = {
-        let mut files: Vec<revision::BuildFile> =
-            cov.files.iter().filter_map(|cf| bound.read.get(&cf.filename)).map(|(real, bytes)| revision::BuildFile { path: real.clone(), bytes: Some(bytes.as_slice()) }).collect();
-        files.extend(dwarf_files.iter().map(|f| revision::BuildFile { path: PathBuf::from(f), bytes: None }));
+        let mut files: Vec<revision::BuildFile> = cov
+            .files
+            .iter()
+            .filter_map(|cf| bound.read.get(&cf.filename).map(|read| (cf, read)))
+            .map(|(cf, (real, bytes))| revision::BuildFile {
+                path: real.clone(),
+                bytes: Some(bytes.as_slice()),
+                recorded: revision::Recorded::Nothing,
+                // the export's name, which was opened through any symlink in
+                // it: the ones the revision holds are judged too (review of
+                // 5b3d964)
+                spelled: std::path::absolute(&cf.filename).ok(),
+            })
+            .collect();
+        files.extend(dwarf_files.iter().map(|(f, m)| revision::BuildFile { path: PathBuf::from(f), bytes: None, recorded: m.into(), spelled: None }));
         let mut req = revision::Request::new(bound.root.clone(), files);
         req.max_file_bytes = lim.cap(limits::Kind::Source);
+        req.unread_lines = unread_lines;
         revision::inspect(&req)
     };
     // the git or svn that ran, and for SVN the svnversion beside it (#301)
@@ -4243,6 +4380,65 @@ mod tests {
     }
 
     use super::*;
+
+    fn sym(id: usize, name: &str, address: u64, size: u64, function_id: Option<usize>) -> Symbol {
+        Symbol { id, name: name.into(), address, size, function_id, ..Default::default() }
+    }
+
+    /// The image is counted per address, and so is the code no coverage
+    /// stands behind: the demo's bare-metal image, whose core formatting
+    /// had three folded pairs, reported "39992 of 39528 bytes, 101.2%".
+    #[test]
+    fn an_address_with_several_names_is_counted_once() {
+        let symbols = [
+            sym(0, "a", 0x100, 40, None),
+            sym(1, "a_folded", 0x100, 40, None), // one body, two names
+            sym(2, "b", 0x200, 30, None),
+            sym(3, "covered", 0x300, 50, Some(0)),
+            sym(4, "covered_alias", 0x300, 50, None), // an alias of attributed code is that code
+            sym(5, "label", 0x400, 0, None),          // no size: not listed, no bytes
+            sym(6, "variant", 0x500, 20, Some(0)),    // attributed, but no counter of its own
+            sym(7, "c", 0x600, 30, None),
+        ];
+        let text = text_bytes(&symbols, &HashSet::from([0x500]));
+        assert_eq!(text.total, 40 + 30 + 50 + 20 + 30);
+        assert_eq!(text.covered, 50, "a variant has a function but no counter, so it is not covered");
+        assert_eq!(text.unattributed, vec![(40, vec![0, 1]), (30, vec![2]), (30, vec![7])], "largest first, a tie in address order, names together");
+
+        let f = unattributed_finding(&symbols, &text).expect("a finding");
+        assert!(f.starts_with("4 of 8 text symbols, at 3 addresses (100 of 170 bytes, 58.8%), have no source-coverage evidence"), "{f}");
+        assert!(f.ends_with("largest: a (40 B, also named a_folded), b (30 B), c (30 B)"), "{f}");
+        assert!(!f.contains("covered_alias"), "{f}");
+    }
+
+    #[test]
+    fn the_unattributed_bytes_never_exceed_the_image() {
+        // every name of one body unattributed, as in an image with no
+        // coverage export at all
+        let symbols = [sym(0, "x", 0x10, 8, None), sym(1, "y", 0x10, 8, None), sym(2, "z", 0x20, 4, None)];
+        let text = text_bytes(&symbols, &HashSet::new());
+        let f = unattributed_finding(&symbols, &text).unwrap();
+        assert!(f.starts_with("3 of 3 text symbols, at 2 addresses (12 of 12 bytes, 100.0%), have"), "{f}");
+
+        // one name per address: the sentence it always was
+        let symbols = [sym(0, "x", 0x10, 8, None), sym(1, "y", 0x20, 8, Some(0))];
+        let f = unattributed_finding(&symbols, &text_bytes(&symbols, &HashSet::new())).unwrap();
+        assert!(f.starts_with("1 of 2 text symbols (8 of 16 bytes, 50.0%) have"), "{f}");
+        assert!(f.ends_with("largest: x (8 B)"), "{f}");
+
+        let all_covered = [sym(0, "x", 0x10, 8, Some(0)), sym(1, "y", 0x10, 8, None)];
+        assert_eq!(unattributed_finding(&all_covered, &text_bytes(&all_covered, &HashSet::new())), None);
+    }
+
+    #[test]
+    fn an_address_with_many_names_lists_three_and_counts_the_rest() {
+        let symbols: Vec<Symbol> = (0..6).map(|i| sym(i, &format!("f{i}"), 0x10, 4, None)).collect();
+        let f = unattributed_finding(&symbols, &text_bytes(&symbols, &HashSet::new())).unwrap();
+        assert!(f.ends_with("largest: f0 (4 B, also named f1, f2, f3 and 2 more)"), "{f}");
+        let three: Vec<Symbol> = symbols[..3].to_vec();
+        let f = unattributed_finding(&three, &text_bytes(&three, &HashSet::new())).unwrap();
+        assert!(f.ends_with("largest: f0 (4 B, also named f1 and f2)"), "{f}");
+    }
 
     /// The identities object-code MC/DC's file check relies on come from the
     /// files ingest really read (review of 0440d16: the test of that check

@@ -17,6 +17,7 @@ object.workspace = true
 gimli.workspace = true
 sha2.workspace = true
 sha1-checked.workspace = true
+md-5.workspace = true
 rustc-demangle.workspace = true
 cpp_demangle.workspace = true
 regex = "1"

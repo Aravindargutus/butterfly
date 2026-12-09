@@ -238,6 +238,66 @@ fn the_closure_in_average_is_a_function_of_its_own() {
     assert_eq!(func(&ev, "demo::average").constructs.get("closure"), Some(&1), "average's inventory counts the one closure");
 }
 
+/// The image's code with no source coverage behind it is counted per
+/// address, as the image is. std is in the image, and rustc merges
+/// identical functions into aliases of one body (`<Instant>::checked_add`
+/// is `<SystemTime>::checked_add`): summed per name, this example's image
+/// was "219980 of 219392 bytes, 100.3%" without source-coverage evidence.
+#[test]
+fn code_without_coverage_is_counted_once_per_address() {
+    use std::collections::{BTreeSet, HashSet};
+    let Some(root) = fixture("examples/rust") else { return };
+    let ev = ingest(&root);
+    let im = ev.image.as_ref().expect("an analysed image");
+    let listed: HashSet<usize> = im.text_symbols_uncovered.iter().copied().collect();
+    let at = |a: u64| ev.symbols.iter().filter(move |s| s.address == a);
+    // listed: every name, with a size, at an address no attributed symbol holds
+    for s in ev.symbols.iter().filter(|s| s.size > 0) {
+        let unattributed = at(s.address).all(|t| t.function_id.is_none());
+        assert_eq!(listed.contains(&s.id), unattributed, "{} at {:#x}", s.name, s.address);
+    }
+    let addrs: BTreeSet<u64> = listed.iter().map(|&i| ev.symbols[i].address).collect();
+    let bytes: u64 = addrs.iter().map(|&a| at(a).map(|s| s.size).max().unwrap_or(0)).sum();
+    assert!(bytes + im.text_bytes_covered <= im.text_bytes, "{bytes} uncovered + {} covered > {} in the image", im.text_bytes_covered, im.text_bytes);
+    let finding = im.findings.iter().find(|f| f.contains("have no source-coverage evidence behind them")).expect("std is in the image, and has no coverage");
+    assert!(finding.contains(&format!("({bytes} of {} bytes,", im.text_bytes)), "{finding}");
+    if listed.len() > addrs.len() {
+        assert!(finding.contains(&format!("{} of {} text symbols, at {} addresses (", listed.len(), ev.symbols.len(), addrs.len())), "{finding}");
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        // verified here: rustc's merged functions give std names that share
+        // an address, so a host where it holds cannot skip the case
+        panic!(
+            "no uncovered address in the examples/rust image has two names ({} names at {} addresses), as rustc's merged functions give it on macOS/AArch64",
+            listed.len(),
+            addrs.len()
+        );
+    } else {
+        butterfly_testsupport::not_applicable(&format!(
+            "e2e_rust_constructs: no uncovered address in this host's examples/rust image has two names ({} names at {} addresses); the alias case is asserted on macOS/AArch64, where it holds",
+            listed.len(),
+            addrs.len()
+        ));
+    }
+    // the largest eight addresses, largest first (address order on a tie),
+    // each once with its names together: the first, then "also named" the
+    // next, in symbol order
+    let mut by_size: Vec<(u64, u64, Vec<&str>)> =
+        addrs.iter().map(|&a| (at(a).map(|s| s.size).max().unwrap_or(0), a, at(a).filter(|s| s.size > 0).map(|s| s.name.as_str()).collect())).collect();
+    by_size.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
+    let largest = &finding[finding.find("; largest: ").expect("the largest are listed") + "; largest: ".len()..];
+    let mut from = 0;
+    for (n, a, names) in by_size.iter().take(8) {
+        let entry = format!("{} ({n} B", names[0]);
+        let i = from + largest[from..].find(&entry).unwrap_or_else(|| panic!("{entry} at {a:#x}, after byte {from}: {largest}"));
+        let rest = &largest[i + entry.len()..];
+        match names.get(1) {
+            Some(second) => assert!(rest.starts_with(&format!(", also named {second}")), "{entry} at {a:#x}: {largest}"),
+            None => assert!(rest.starts_with(')'), "{entry} at {a:#x}: {largest}"),
+        }
+        from = i + entry.len();
+    }
+}
+
 // ───────────────────────────────────────────────────────── examples/rust-lib
 
 /// `rust.prologue-frame`. rustc writes no `.su` file, so every Rust frame

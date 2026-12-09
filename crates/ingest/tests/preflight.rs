@@ -3,7 +3,8 @@
 
 //! Preflight: the checks that turn a silent wrong answer into an instruction.
 
-use butterfly_ingest::preflight::{check, Coverage, CoverageState, Level, Toolchain};
+use butterfly_ingest::monarch_cov::{Refusal, RunCoverage};
+use butterfly_ingest::preflight::{check, check_route, Coverage, CoverageState, Level, Route, Toolchain};
 use std::path::PathBuf;
 
 /// A directory no other test in this process is using.
@@ -160,6 +161,68 @@ fn no_coverage_export_offers_both_toolchains() {
     assert_eq!(f.level, Level::Wrong);
     let systems: Vec<&str> = f.fixes.iter().map(|(s, _)| *s).collect();
     assert!(systems.contains(&"clang") && systems.contains(&"gcc"), "{systems:?}");
+    // and the routes that need no export, which doctor checks when told
+    let routes: Vec<&str> = f.fixes.iter().filter(|(s, _)| *s == "monarch" || *s == "omcdc").map(|(_, fix)| fix.as_str()).collect();
+    assert!(routes.len() == 2 && routes[0].contains("--monarch-profiles") && routes[1].contains("--object-mcdc"), "{:?}", f.fixes);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A Monarch run's profiles are the coverage (`--monarch-profiles`): the
+/// directory holds no export, by design, so its absence is not a fault -- and
+/// neither is profile data lying in it, which is not the run's. Telling it to
+/// make one was advice that broke the run: ingest refuses an export beside
+/// the profiles. The demo's doctor run said "WRONG no coverage export".
+#[test]
+fn a_monarch_run_needs_no_export_and_refuses_one() {
+    let d = dir("monarch");
+    std::fs::write(d.join("build-info.txt"), "compiler=x\n").unwrap();
+    std::fs::write(d.join("all.profdata"), b"x").unwrap();
+    let bound = Route::MonarchProfiles(Ok(RunCoverage { binary: d.join("tests-instr"), used: 3, tests: 4 }), None);
+    let fs = check_route(&d, &[d.join("app")], &[], None, None, &[d.join("a.su")], &bound);
+    assert!(fs.iter().all(|f| f.level != Level::Wrong), "{:?}", fs.iter().map(|f| (f.kind, &f.what)).collect::<Vec<_>>());
+    let f = find(&fs, "coverage-from-profiles").expect("said out loud");
+    assert_eq!(f.level, Level::Note);
+    assert!(f.what.contains("tests-instr"), "names the binary the run executed: {}", f.what);
+    assert!(f.what.contains("(3 of 4 tests')"), "and how many tests' profiles it uses: {}", f.what);
+
+    let fs = check_route(&d, &[d.join("app")], &[], Some(&d.join("coverage.json")), ok_cov(), &[d.join("a.su")], &bound);
+    let f = find(&fs, "coverage-conflict").expect("an export beside the profiles is refused by ingest");
+    assert_eq!(f.level, Level::Wrong);
+    assert!(find(&fs, "coverage-from-profiles").is_none());
+
+    let refused = Route::MonarchProfiles(
+        Err(Refusal { reason: "r.jsonl: the Monarch run is not bound to this build".into(), fixes: vec!["ingest the build the run executed".into()] }),
+        None,
+    );
+    let fs = check_route(&d, &[d.join("app")], &[], None, None, &[d.join("a.su")], &refused);
+    let f = find(&fs, "monarch-run-refused").expect("ingest's reason, before ingest");
+    assert_eq!((f.level, f.what.as_str()), (Level::Wrong, "r.jsonl: the Monarch run is not bound to this build"));
+    assert_eq!(f.fixes, vec![("monarch", "ingest the build the run executed".to_string())], "the fix for that reason");
+    assert!(find(&fs, "no-coverage").is_none() && find(&fs, "profile-not-exported").is_none());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// With object-code MC/DC an export is optional: without one the evidence
+/// has no source coverage, which is said, and is weaker only where profile
+/// data was left unexported. An export that is there is checked as ever.
+#[test]
+fn object_mcdc_makes_the_export_optional_but_still_checks_one() {
+    let d = dir("omcdc");
+    std::fs::write(d.join("build-info.txt"), "compiler=x\n").unwrap();
+    let fs = check_route(&d, &[d.join("app")], &[], None, None, &[d.join("a.su")], &Route::ObjectMcdc);
+    assert!(find(&fs, "no-coverage").is_none(), "{:?}", fs.iter().map(|f| f.kind).collect::<Vec<_>>());
+    assert_eq!(find(&fs, "object-mcdc-only").map(|f| f.level), Some(Level::Note));
+
+    std::fs::write(d.join("d.profraw"), b"x").unwrap();
+    let fs = check_route(&d, &[d.join("app")], &[], None, None, &[d.join("a.su")], &Route::ObjectMcdc);
+    let f = find(&fs, "profile-not-exported").expect("measured and about to be left out");
+    assert_eq!(f.level, Level::Weaker);
+    assert!(f.fixes.iter().any(|(_, fix)| fix.contains("llvm-profdata")), "{:?}", f.fixes);
+    assert!(find(&fs, "object-mcdc-only").is_none());
+
+    let bad = Some(Coverage::Unreadable("truncated".into()));
+    let fs = check_route(&d, &[d.join("app")], &[], Some(&d.join("coverage.json")), bad, &[d.join("a.su")], &Route::ObjectMcdc);
+    assert_eq!(find(&fs, "coverage-unreadable").map(|f| f.level), Some(Level::Wrong));
     let _ = std::fs::remove_dir_all(d);
 }
 

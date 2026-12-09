@@ -39,7 +39,7 @@
 //! as their own working copies: the parent revision does not determine
 //! their content, so each records its own.
 
-use super::{crlf_to_lf, lf_to_crlf, read_file, strip_credentials, Placed, Request};
+use super::{crlf_to_lf, lf_to_crlf, read_file, strip_credentials, Between, Placed, Recorded, Request, Standing, Unplaced};
 use crate::helper::{self, Bounds, Extra, HelperError};
 use butterfly_model::revision::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -325,9 +325,15 @@ struct Judged {
     externals: Vec<SvnExternal>,
     notes: Vec<String>,
     doubts: Vec<String>,
+    /// The files absolute names give that are not what the build read, and
+    /// why, as git's.
+    not_read: Vec<(String, Unplaced)>,
+    /// The files that could not be read to judge, and why: one doubt.
+    unreadable: Vec<(String, String)>,
 }
 
-pub(super) fn inspect(req: &Request, files: &[Placed], found: &Path) -> SourceRevision {
+pub(super) fn inspect(req: &Request, prepared: &super::Prepared, found: &Path) -> SourceRevision {
+    let files = &prepared.files;
     let mut rev = SourceRevision { root: Some(found.display().to_string()), ..SourceRevision::unknown(Vcs::Svn, "") };
     let Some(exe) = req.svn.as_deref() else {
         rev.state = SourceState::Unknown("svn was not found on PATH".into());
@@ -413,16 +419,31 @@ pub(super) fn inspect(req: &Request, files: &[Placed], found: &Path) -> SourceRe
         return rev;
     }
 
+    // a name an MD5 placed where another file could have its MD5 is not
+    // judged there
+    let ambiguity = ambiguous(&wc, prepared, req);
+    let withdrawn = prepared.withdrawn(&ambiguity);
+    let also = prepared.also(&ambiguity);
     // outside the working copy: not under version control, not judged
-    let (inside, outside): (Vec<&Placed>, Vec<&Placed>) = files.iter().partition(|f| f.path.starts_with(&top));
+    let (inside, outside): (Vec<&Placed>, Vec<&Placed>) = files.iter().chain(&also).filter(|f| !withdrawn.contains(&f.path)).partition(|f| f.path.starts_with(&top));
     let mut unversioned: Vec<String> = outside.iter().map(|f| f.path.display().to_string()).collect();
     unversioned.sort();
     rev.unversioned_count = unversioned.len() as u64;
     unversioned.truncate(LIST_CAP);
     rev.unversioned = unversioned;
 
+    // the names on the paths the build named its files by, inside the
+    // working copy, that say whether it went through the revision's tree:
+    // judged with them, as git's are (reviews of 5b3d964 and 96981a4)
+    let named = files.iter().chain(&also).filter(|f| !withdrawn.contains(&f.path)).map(|f| &f.through).chain(prepared.placed_through(&ambiguity));
+    let through: Vec<&Path> = super::through_in(named.chain(prepared.unresolved.iter().map(|u| &u.through)), &top).into_iter().collect();
     let mut judged = Judged::default();
-    judge(&svn, &wc, &inside, "", req, 0, &mut judged);
+    judge(&svn, &wc, &inside, &through, "", req, 0, &mut judged);
+    // a name with a `..` after a name no directory is at now: a doubt
+    // wherever its text leads, since that cannot say where the `..` led --
+    // a link outside the working copy could have led into it (reviews of
+    // 96981a4 and 3e06950)
+    judged.not_read.extend(prepared.unresolved.iter().map(|u| u.as_unplaced()));
 
     let mut modified = judged.modified;
     modified.sort_by(|a, b| a.path.cmp(&b.path));
@@ -441,6 +462,9 @@ pub(super) fn inspect(req: &Request, files: &[Placed], found: &Path) -> SourceRe
             detail.status_only
         ));
     }
+    prepared.record(&ambiguity, &judged.not_read, Vcs::Svn, &mut judged.doubts, &mut judged.notes);
+    judged.doubts.extend(super::unreadable_doubt(&judged.unreadable));
+    judged.doubts.extend(super::unread_doubt(&req.unread_lines));
     rev.notes.extend(judged.notes);
     for d in &judged.doubts {
         if !rev.notes.contains(d) {
@@ -464,6 +488,191 @@ pub(super) fn inspect(req: &Request, files: &[Placed], found: &Path) -> SourceRe
     rev
 }
 
+/// Which MD5 placements another file of the working copy could have made,
+/// as `git_ambiguous` decides it for git (review of 23e46aa). As the
+/// revision holds it: a versioned file that svn status reports no change to
+/// and whose bytes have its base checksum, where its properties allow the
+/// comparison -- svn status alone missed an edit that kept the file's size
+/// and time (review of 30e4bed). The unversioned directories svn status
+/// reports are walked for files that end with a placed name, a link to a
+/// file among them as git lists one, up to [`Request::max_walk_entries`]
+/// entries. A file that could not be read is taken to be such a file.
+/// Ignored files, and files inside an external, are not looked at.
+fn ambiguous(wc: &Wc, prepared: &super::Prepared, req: &Request) -> super::Ambiguity {
+    let mut found = super::Found::default();
+    let names = prepared.by_file_name();
+    if names.is_empty() {
+        return Ok(found);
+    }
+    let named = |rel: &[u8]| Path::new(OsStr::from_bytes(rel)).file_name().is_some_and(|n| names.contains_key(&prepared.key(n)));
+    let changed = |rel: &[u8]| wc.status.get(rel).is_some_and(|s| CHANGED.contains(&s.item.as_str()));
+    // an unversioned path svn status reports, or one inside it
+    let unversioned =
+        |rel: &[u8]| wc.status.iter().any(|(p, s)| s.item == "unversioned" && (rel == p.as_slice() || (rel.len() > p.len() && rel.starts_with(p) && rel[p.len()] == b'/')));
+    // as the revision holds it, by its base checksum where its properties
+    // allow that, and by svn status's word where they do not
+    let as_base = |rel: &[u8], bytes: &[u8]| {
+        let Some(node) = wc.nodes.get(rel).filter(|n| n.file) else { return false };
+        if changed(rel) {
+            return false;
+        }
+        let eol = wc.eol_only.contains(rel);
+        match (&node.checksum, wc.translated.contains(rel) && !eol) {
+            (Some(sum), false) => matches!(if eol { compare_normal_form(bytes, sum) } else { compare(bytes, sum) }, Verdict::Same),
+            _ => true,
+        }
+    };
+    // a name on the way to a file as `judge_through` finds it: as svn holds
+    // it or one it says nothing of, changed, or a doubt or judged in a
+    // nested working copy, which is not known here
+    let name_standing = |l: &Path| -> Standing {
+        let Ok(rel) = l.strip_prefix(&wc.root) else { return Standing::Same };
+        let rel = rel.as_os_str().as_bytes();
+        if rel.is_empty() {
+            return Standing::Same;
+        }
+        if nested_root(&wc.root, l, &mut HashMap::new()).is_some() {
+            return Standing::Elsewhere;
+        }
+        let file = wc.nodes.get(rel).is_some_and(|n| n.file || n.checksum.is_some());
+        let item = wc.status.get(rel).map(|s| s.item.as_str());
+        let changed = |c: bool| if c { Standing::Changed } else { Standing::Same };
+        match l.symlink_metadata() {
+            Ok(m) if m.file_type().is_symlink() => match item.unwrap_or("normal") {
+                "unversioned" | "ignored" | "added" => Standing::Same,
+                "incomplete" | "deleted" => Standing::Elsewhere,
+                "modified" | "replaced" | "obstructed" | "conflicted" => Standing::Changed,
+                _ => changed(wc.nodes.get(rel).is_some_and(|n| !n.file)),
+            },
+            Ok(m) if m.is_dir() => changed(file),
+            Ok(m) if m.is_file() => changed(matches!(item, Some("obstructed" | "replaced" | "conflicted"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => changed(file),
+            _ => Standing::Same,
+        }
+    };
+    let links = |through: &mut dyn Iterator<Item = &PathBuf>| through.fold(Standing::Same, |s, l| s.and(name_standing(l)));
+    // the file the build reads by `p`, and every link on the way there: a
+    // versioned link is as svn holds it only where the file it leads to is
+    // too (review of 4d39dca)
+    let reads = |p: &Path, rel: &[u8], bytes: &[u8]| -> Standing {
+        let real = super::real_path(p);
+        if real == p {
+            return if as_base(rel, bytes) { Standing::Same } else { Standing::Changed };
+        }
+        let file = match real.strip_prefix(&wc.root) {
+            Ok(r) if nested_root(&wc.root, &real, &mut HashMap::new()).is_none() => {
+                if as_base(r.as_os_str().as_bytes(), bytes) {
+                    Standing::Same
+                } else {
+                    Standing::Changed
+                }
+            }
+            _ => Standing::Elsewhere,
+        };
+        file.and(links(&mut super::resolve(p).through.iter()))
+    };
+    let mut candidates: Vec<Vec<u8>> = wc.nodes.iter().filter(|(rel, n)| n.file && named(rel)).map(|(rel, _)| rel.clone()).collect();
+    let mut walked = 0usize;
+    for (rel, s) in &wc.status {
+        if s.item != "unversioned" {
+            continue;
+        }
+        let mut stack = vec![wc.root.join(OsStr::from_bytes(rel))];
+        while let Some(p) = stack.pop() {
+            let Ok(m) = p.symlink_metadata() else { continue };
+            // a link to a file is a file the build could have read through
+            // it, and one that cannot be followed may be; a link to a
+            // directory is not followed, as git does not
+            if m.is_file() || (m.file_type().is_symlink() && !super::names_no_file(&p)) {
+                if let Ok(r) = p.strip_prefix(&wc.root) {
+                    let r = r.as_os_str().as_bytes();
+                    if named(r) {
+                        candidates.push(r.to_vec());
+                    }
+                }
+            } else if m.is_dir() {
+                for e in std::fs::read_dir(&p).map_err(|e| format!("{}: {e}", p.display()))? {
+                    walked += 1;
+                    if walked > req.max_walk_entries {
+                        return Err(format!("the unversioned directories hold more than {} entries", req.max_walk_entries));
+                    }
+                    stack.push(e.map_err(|e| format!("{}: {e}", p.display()))?.path());
+                }
+            }
+        }
+    }
+    // in one order, so the record is the same each time
+    candidates.sort();
+    candidates.dedup();
+    // the standing of each placement, once, and how its file is shown
+    let mut standing: HashMap<usize, (String, Standing)> = HashMap::new();
+    let mut spent = 0u64;
+    for rel in candidates {
+        let rel_path = Path::new(OsStr::from_bytes(&rel));
+        let p = wc.root.join(rel_path);
+        let real = super::real_path(&p);
+        // a link to the placed file is another name the build could have
+        // read it by: only the placed file's own name is not another
+        let ids: Vec<usize> = prepared.could_name(&names, rel_path).into_iter().filter(|&i| !prepared.placed_by(i, &p)).collect();
+        if ids.is_empty() {
+            continue;
+        }
+        // a link to a directory, or to nothing, names no file; one that
+        // cannot be followed may, and is judged unread
+        if p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) && super::names_no_file(&p) {
+            continue;
+        }
+        let bytes = match read_file(&p, req.max_file_bytes) {
+            Ok(Some(b)) => Some(b),
+            Ok(None) => continue,
+            Err(_) => None,
+        };
+        spent = spent.saturating_add(bytes.as_ref().map_or(0, |b| b.len() as u64));
+        if spent > req.max_outside_bytes {
+            return Err(format!("the files that end with their names hold more than {}", butterfly_model::limits::human(req.max_outside_bytes)));
+        }
+        let digest = bytes.as_deref().map(super::md5);
+        let here = bytes.as_deref().map(|b| reads(&p, &rel, b));
+        let through: BTreeSet<PathBuf> = super::resolve(&p).through.into_iter().collect();
+        for i in ids {
+            let m = &prepared.by_md5[i];
+            if digest.is_some_and(|d| d != m.want) {
+                continue;
+            }
+            let (at_shown, placed) = standing.entry(i).or_insert_with(|| {
+                // the links on the way are judged wherever the file stands
+                let Ok(rel) = m.at.strip_prefix(&wc.root) else {
+                    return (format!("{} (outside the working copy)", m.at.display()), Standing::Elsewhere.and(links(&mut m.through.iter())));
+                };
+                let rel = rel.as_os_str().as_bytes();
+                let versioned = wc.nodes.get(rel).is_some_and(|n| n.file);
+                // with every link the build went through to it
+                if versioned && read_file(&m.at, req.max_file_bytes).ok().flatten().is_some_and(|b| as_base(rel, &b)) {
+                    (show_rel(rel), links(&mut m.through.iter()))
+                } else if versioned || unversioned(rel) {
+                    (show_rel(rel), Standing::Changed)
+                } else {
+                    // ignored, or inside an external or a working copy of
+                    // its own
+                    (format!("{} (ignored, or in an external)", show_rel(rel)), Standing::Elsewhere.and(links(&mut m.through.iter())))
+                }
+            });
+            let other = if digest.is_some() { show_rel(&rel) } else { format!("{} (unread)", show_rel(&rel)) };
+            let shown = prepared.shown_as(i, &wc.root, at_shown);
+            match placed.against(here) {
+                Between::Alike => {}
+                Between::Differs => found.ambiguous.entry(i).or_insert_with(|| vec![shown.clone()]).push(other),
+                Between::BothChanged => {
+                    let (shown_all, real_all) = found.also.entry(i).or_insert_with(|| (vec![shown.clone()], Vec::new()));
+                    shown_all.push(other);
+                    real_all.push((real.clone(), through.clone()));
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// The nearest working copy nested inside `root` that holds `file` -- an
 /// external, or a checkout inside this one -- found by its `.svn`.
 fn nested_root(root: &Path, file: &Path, cache: &mut HashMap<PathBuf, Option<PathBuf>>) -> Option<PathBuf> {
@@ -485,10 +694,13 @@ fn nested_root(root: &Path, file: &Path, cache: &mut HashMap<PathBuf, Option<Pat
     found
 }
 
-/// Judge `files` (all inside `wc.root`) against the working copy, recursing
-/// into the nested working copies that hold any of them. `prefix` places
-/// this working copy's paths under the top one.
-fn judge(svn: &Svn, wc: &Wc, files: &[&Placed], prefix: &str, req: &Request, depth: usize, out: &mut Judged) {
+/// Judge `files` (all inside `wc.root`) against the working copy, and the
+/// names `through` on the paths the build named them by
+/// ([`super::Walked::through`]), recursing into the nested working copies
+/// that hold any of them. `prefix` places this working copy's paths under
+/// the top one.
+#[allow(clippy::too_many_arguments)]
+fn judge(svn: &Svn, wc: &Wc, files: &[&Placed], through: &[&Path], prefix: &str, req: &Request, depth: usize, out: &mut Judged) {
     let show = |rel: &[u8]| format!("{prefix}{}", String::from_utf8_lossy(rel));
     let locked = wc.locked();
     if !locked.is_empty() {
@@ -510,6 +722,17 @@ fn judge(svn: &Svn, wc: &Wc, files: &[&Placed], prefix: &str, req: &Request, dep
         here.insert(rel.clone());
         judge_file(wc, f, &rel, &show(&rel), req, out);
     }
+    let mut nested_through: BTreeMap<PathBuf, Vec<&Path>> = BTreeMap::new();
+    for l in through {
+        if let Some(n) = nested_root(&wc.root, l, &mut cache) {
+            nested_through.entry(n).or_default().push(l);
+            continue;
+        }
+        let rel = l.strip_prefix(&wc.root).unwrap_or(l).as_os_str().as_bytes().to_vec();
+        if judge_through(wc, l, &rel, &show(&rel), out) {
+            here.insert(rel);
+        }
+    }
 
     // changes the build does not use, from svn status: an unversioned
     // directory holding a build file, or a nested working copy, is not one
@@ -525,7 +748,10 @@ fn judge(svn: &Svn, wc: &Wc, files: &[&Placed], prefix: &str, req: &Request, dep
     }
     out.outside += wc.status.iter().filter(|(p, s)| !shelter.contains(p.as_slice()) && CHANGED.contains(&s.item.as_str())).count() as u64;
 
-    for (root, sub_files) in nested {
+    let roots: BTreeSet<PathBuf> = nested.keys().chain(nested_through.keys()).cloned().collect();
+    for root in roots {
+        let sub_files = nested.remove(&root).unwrap_or_default();
+        let sub_through = nested_through.remove(&root).unwrap_or_default();
         let path = show(root.strip_prefix(&wc.root).unwrap_or(&root).as_os_str().as_bytes());
         let mut record = SvnExternal { path: path.clone(), ..Default::default() };
         if depth >= MAX_DEPTH {
@@ -547,7 +773,7 @@ fn judge(svn: &Svn, wc: &Wc, files: &[&Placed], prefix: &str, req: &Request, dep
                     out.doubts.push(format!("{path}: the working copy is at r0, so there is no revision to compare with"));
                     continue;
                 }
-                judge(svn, &sub, &sub_files, &format!("{path}/"), req, depth + 1, out);
+                judge(svn, &sub, &sub_files, &sub_through, &format!("{path}/"), req, depth + 1, out);
             }
             Err((reason, id)) => {
                 record.id = id;
@@ -558,6 +784,67 @@ fn judge(svn: &Svn, wc: &Wc, files: &[&Placed], prefix: &str, req: &Request, dep
     }
 }
 
+/// Judge a name on a path the build named a file by
+/// ([`super::Walked::through`]) by what is there now against what svn holds
+/// there, as git's are judged (reviews of 5b3d964 and 96981a4). A symlink is
+/// judged by svn status, as a versioned link -- `svn:special` -- is:
+/// retargeted since the base, it is `modified`, and a versioned file or
+/// directory a link stands in for is `obstructed`. Either way the build went
+/// through another link than the revision's build does, even where the
+/// file it led to is unchanged. A link svn does not hold is followed: the
+/// files read through it are judged where it leads. A directory a `..` left
+/// where svn holds a file -- a link is one, to svn -- is not the revision's
+/// either, nor is a file svn reports obstructed (`~`), one kind replaced by
+/// another; and nothing, with a `..` after it, where svn holds a file is
+/// missing, since a `..` cannot follow a file. Anything else says nothing:
+/// a directory as svn holds it, or nothing where svn holds a directory or
+/// nothing, which leaves the name with a `..` after it a doubt. Whether the
+/// name is one the build used, so a change svn reports at it is not counted
+/// outside the build.
+fn judge_through(wc: &Wc, l: &Path, rel: &[u8], shown: &str, out: &mut Judged) -> bool {
+    // svn holds a file there. svn info gives no kind for a node missing from
+    // disk (1.14), but its checksum says it is a file: a directory has none.
+    let file = wc.nodes.get(rel).is_some_and(|n| n.file || n.checksum.is_some());
+    let change = match l.symlink_metadata() {
+        Ok(m) if m.file_type().is_symlink() => match wc.status.get(rel).map(|s| s.item.as_str()).unwrap_or("normal") {
+            "unversioned" | "ignored" | "added" => return true,
+            "incomplete" => {
+                out.doubts.push(format!("{shown}: svn reports it incomplete, as an interrupted update leaves it"));
+                return true;
+            }
+            // svn status says nothing of where a link scheduled for deletion
+            // points now, as it does not of a file's content (review of
+            // 4d39dca)
+            "deleted" => {
+                out.doubts.push(format!("{shown} is a link scheduled for deletion, so svn status does not say whether it still points where the revision's does"));
+                return true;
+            }
+            "modified" | "replaced" | "obstructed" | "conflicted" => Some(Change::Content),
+            // not versioned, and not reported: ignored
+            _ => match wc.nodes.get(rel) {
+                None => return true,
+                Some(node) => (!node.file).then_some(Change::Content),
+            },
+        },
+        Ok(m) if m.is_dir() && file => Some(Change::Content),
+        // a file where svn holds a link or a directory
+        Ok(m) if m.is_file() => match wc.status.get(rel).map(|s| s.item.as_str()) {
+            Some("obstructed" | "replaced" | "conflicted") => Some(Change::Content),
+            _ => return false,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && file => Some(Change::Missing),
+        _ => return false,
+    };
+    out.verified += 1;
+    match change {
+        Some(change) => out.modified.push(ChangedSource { path: shown.to_string(), change }),
+        // svn status's word, not a checksum: an svn:special file's base
+        // checksum is over its `link TARGET` form
+        None => out.status_only += 1,
+    }
+    true
+}
+
 fn judge_file(wc: &Wc, f: &Placed, rel: &[u8], shown: &str, req: &Request, out: &mut Judged) {
     let item = wc.status.get(rel).map(|s| s.item.as_str()).unwrap_or("normal");
     let change = |out: &mut Judged, c: Change| {
@@ -565,16 +852,49 @@ fn judge_file(wc: &Wc, f: &Placed, rel: &[u8], shown: &str, req: &Request, out: 
         out.modified.push(ChangedSource { path: shown.to_string(), change: c });
     };
     match item {
-        "unversioned" | "ignored" | "added" | "replaced" => return change(out, Change::NotInRevision),
+        "unversioned" | "ignored" | "added" => return change(out, Change::NotInRevision),
         "missing" => return change(out, Change::Missing),
         "deleted" if f.bytes.is_none() && f.path.symlink_metadata().is_err() => return change(out, Change::Missing),
-        "modified" | "conflicted" | "obstructed" => return change(out, Change::Content),
         "incomplete" => {
             out.doubts.push(format!("{shown}: svn reports it incomplete, as an interrupted update leaves it"));
             return;
         }
-        // normal, a file external, or scheduled for deletion but still here
+        // modified, normal, a file external, or scheduled for deletion but
+        // still here
         _ => {}
+    }
+    // Where the line tables record what the build read of the file, the
+    // bytes judged are checked against it first, before svn's word on the
+    // file is taken: a file modified since the build is not one the build
+    // read modified (review of 30e4bed).
+    let early;
+    let mut held: Option<&[u8]> = f.bytes.as_deref();
+    if f.want != Recorded::Nothing {
+        if held.is_none() {
+            match read_file(&f.path, req.max_file_bytes) {
+                Ok(Some(b)) => {
+                    early = b;
+                    held = Some(early.as_slice());
+                }
+                Ok(None) => return change(out, Change::Missing),
+                Err(e) => {
+                    out.unreadable.push((shown.to_string(), e));
+                    return;
+                }
+            }
+        }
+        if let Some(why) = held.and_then(|b| f.not_read(b)) {
+            out.not_read.push((shown.to_string(), why));
+            return;
+        }
+    }
+    // replaced: added in place of the revision's, so not in it -- once the
+    // bytes are known to be the ones the build read (review of 4d39dca)
+    if item == "replaced" {
+        return change(out, Change::NotInRevision);
+    }
+    if matches!(item, "modified" | "conflicted" | "obstructed") {
+        return change(out, Change::Content);
     }
     // not versioned, and not reported: ignored
     let Some(node) = wc.nodes.get(rel) else { return change(out, Change::NotInRevision) };
@@ -595,7 +915,7 @@ fn judge_file(wc: &Wc, f: &Placed, rel: &[u8], shown: &str, req: &Request, out: 
         }
     };
     let read;
-    let bytes = match f.bytes {
+    let bytes = match held {
         Some(b) => b,
         None => match read_file(&f.path, req.max_file_bytes) {
             Ok(Some(b)) => {
@@ -604,7 +924,7 @@ fn judge_file(wc: &Wc, f: &Placed, rel: &[u8], shown: &str, req: &Request, out: 
             }
             Ok(None) => return change(out, Change::Missing),
             Err(e) => {
-                out.doubts.push(format!("{shown} could not be read to compare with the revision: {e}"));
+                out.unreadable.push((shown.to_string(), e));
                 return;
             }
         },

@@ -222,9 +222,247 @@ fn every_eligible_profile_is_attributed_and_the_aggregate_is_their_merge() {
     assert!(html.contains("its coverage reached "), "each cited test's reach is shown");
 }
 
+/// When no profile can be used, doctor gives the fix for each reason the
+/// tests hold, in a fixed order, and names the tests by reason: five of each
+/// and the rest counted. The fix for a profile missing from the directory
+/// was given whatever the reason, naming the directory already given, and
+/// every test was named (review of 23e46aa).
+#[test]
+fn doctor_gives_a_fix_for_each_reason_no_profile_is_usable() {
+    let Some((root, commit)) = root() else { return };
+    let dir = butterfly_testsupport::scratch_dir("monarch-cov-none-usable");
+    let directory_fix = "give --monarch-profiles the run's own coverage directory, which its results name:";
+    let not_exited = "monarch   not-exited: a test that did not exit -- it crashed, or was stopped at its timeout -- leaves no complete profile";
+    let changed = "monarch   digest-mismatch: the profiles are not as the run recorded them -- changed since, or another run's";
+    let doctor = |run: &Run| {
+        let o = Command::new(BIN)
+            .args(["doctor", run.build.to_str().unwrap(), "--monarch-results", run.results.to_str().unwrap(), "--monarch-profiles", run.cov.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(3), "{}", err(&o));
+        String::from_utf8_lossy(&o.stdout).into_owned() + &err(&o)
+    };
+    let named = |reason: &str, ids: &[String]| {
+        let more = if ids.len() > 5 { format!(", and {} more", ids.len() - 5) } else { String::new() };
+        format!("{reason}: {} test(s) ({}{more})", ids.len(), ids[..ids.len().min(5)].join(", "))
+    };
+    for (tag, fix, other) in [("not-exited", not_exited, changed), ("digest-mismatch", changed, not_exited)] {
+        let here = dir.join(tag);
+        std::fs::create_dir_all(&here).unwrap();
+        let run = monarch_run(&root, &commit, &here, |tests, _| {
+            for t in tests.iter_mut() {
+                match tag {
+                    "not-exited" => t["coverage_profile"]["exited"] = json!(false),
+                    _ => t["coverage_profile"]["sha256"] = json!("0".repeat(64)),
+                }
+            }
+        });
+        assert!(run.ids.len() > 5, "the fixture has more tests than are named");
+        let out = doctor(&run);
+        assert!(out.contains(&named(tag, &run.ids)), "{tag}: {out}");
+        assert!(out.contains(fix), "{tag}: {out}");
+        assert!(!out.contains(other) && !out.contains(directory_fix), "{tag}: only the fix for the reason held: {out}");
+    }
+    // the reasons Monarch's own records give, a profile missing from a
+    // directory that is not the run's own, and one behind a link: each its
+    // own fix, and only that one (review of 30e4bed: doctor's text was
+    // asserted for two reasons of six)
+    let monarch_fix = "Monarch found no profile it could read after these tests: run them again with the instrumented binary and --coverage-profiles";
+    let link_fix =
+        "give --monarch-profiles the run's own coverage directory as Monarch wrote it: a profile behind a link, or with more than one name, is not the file the run wrote";
+    for (tag, fix) in
+        [("absent", monarch_fix.to_string()), ("unreadable", monarch_fix.to_string()), ("missing-file", format!("{directory_fix} /work/cov")), ("wrong-path", link_fix.to_string())]
+    {
+        let here = dir.join(tag);
+        std::fs::create_dir_all(&here).unwrap();
+        let run = monarch_run(&root, &commit, &here, |tests, cov| {
+            for (i, t) in tests.iter_mut().enumerate() {
+                let file = cov.join(t["coverage_profile"]["file"].as_str().unwrap());
+                match tag {
+                    "absent" | "unreadable" => {
+                        let p = t["coverage_profile"].as_object_mut().unwrap();
+                        p.insert("state".into(), json!(tag));
+                        p.remove("bytes");
+                        p.remove("sha256");
+                        // Monarch says why it could not read one
+                        if tag == "unreadable" {
+                            p.insert("reason".into(), json!("Permission denied (os error 13)"));
+                        }
+                    }
+                    "missing-file" => std::fs::remove_file(&file).unwrap(),
+                    // the profile behind a link to a copy outside the directory
+                    _ => {
+                        let copy = cov.parent().unwrap().join(format!("outside-{i}.profraw"));
+                        std::fs::rename(&file, &copy).unwrap();
+                        std::os::unix::fs::symlink(&copy, &file).unwrap();
+                    }
+                }
+            }
+        });
+        let out = doctor(&run);
+        assert!(out.contains(&named(tag, &run.ids)), "{tag}: {out}");
+        assert!(out.contains(&format!("monarch   {tag}: {fix}")), "{tag}: {out}");
+        assert_eq!(out.matches("monarch   ").count(), 1, "{tag}: only the fix for the reason held: {out}");
+    }
+    // two reasons: both fixes, the changed profiles' first
+    let here = dir.join("both");
+    std::fs::create_dir_all(&here).unwrap();
+    let run = monarch_run(&root, &commit, &here, |tests, _| {
+        tests[0]["coverage_profile"]["exited"] = json!(false);
+        for t in tests.iter_mut().skip(1) {
+            t["coverage_profile"]["sha256"] = json!("0".repeat(64));
+        }
+    });
+    let out = doctor(&run);
+    assert!(out.contains(&format!("{}; {}", named("digest-mismatch", &run.ids[1..]), named("not-exited", &run.ids[..1]))), "{out}");
+    let (a, b) = (out.find(changed), out.find(not_exited));
+    assert!(a.is_some() && b.is_some() && a < b, "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // --- ineligible profiles ----------------------------------------------------------
 
 /// One test per reason, in one run; the rest stay eligible.
+/// Doctor's fix fits what is wrong, not only the label of the reason
+/// (review of 30e4bed): the directory given that is the run's own is not
+/// told to be given; a profile, a test's directory or the directory that
+/// cannot be read is said so, with the system's word, and is made
+/// readable; a record naming another test's path is the results file's
+/// fault; a limit is raised whichever it is; and both exports beside the
+/// profiles are named, by doctor and by ingest.
+#[test]
+fn doctor_says_what_to_change_for_what_is_wrong() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some((root, commit)) = root() else { return };
+    let dir = butterfly_testsupport::scratch_dir("monarch-cov-advice");
+    let doctor = |run: &Run, extra: &[&str], env: &[(&str, &str)]| {
+        let o = Command::new(BIN)
+            .args(["doctor", run.build.to_str().unwrap(), "--monarch-results", run.results.to_str().unwrap(), "--monarch-profiles", run.cov.to_str().unwrap()])
+            .args(extra)
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(3), "{}", err(&o));
+        String::from_utf8_lossy(&o.stdout).into_owned() + &err(&o)
+    };
+    let directory_fix = "give --monarch-profiles the run's own coverage directory, which its results name:";
+    let profiles = |run: &Run| -> Vec<PathBuf> {
+        let mut v = Vec::new();
+        for d in std::fs::read_dir(&run.cov).unwrap() {
+            for f in std::fs::read_dir(d.unwrap().path()).unwrap() {
+                v.push(f.unwrap().path());
+            }
+        }
+        v
+    };
+    let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+
+    // the run's own directory, as its results name it: the profiles gone
+    // from it, then the directory itself
+    let here = dir.join("own");
+    std::fs::create_dir_all(&here).unwrap();
+    let run = monarch_run(&root, &commit, &here, |_, _| {});
+    let text = std::fs::read_to_string(&run.results).unwrap().replace("\"/work/cov\"", &json!(run.cov.display().to_string()).to_string());
+    std::fs::write(&run.results, text).unwrap();
+    for p in profiles(&run) {
+        std::fs::remove_file(p).unwrap();
+    }
+    let out = doctor(&run, &[], &[]);
+    assert!(
+        out.contains(&format!(
+            "missing-file: the run's own coverage directory {} no longer holds these tests' profiles: they were moved or removed since the run",
+            run.cov.display()
+        )),
+        "{out}"
+    );
+    assert!(!out.contains(directory_fix), "the directory given is not to be given again: {out}");
+    std::fs::remove_dir_all(&run.cov).unwrap();
+    let out = doctor(&run, &[], &[]);
+    assert!(out.contains(&format!("the run's own coverage directory {} is not there: it was moved or removed since the run", run.cov.display())), "{out}");
+    assert!(!out.contains(directory_fix), "{out}");
+
+    // what cannot be read: the profiles, the tests' directories, the
+    // directory. Root reads them all the same: nothing to see then.
+    let here = dir.join("unreadable");
+    std::fs::create_dir_all(&here).unwrap();
+    let run = monarch_run(&root, &commit, &here, |_, _| {});
+    let n = run.ids.len();
+    for p in profiles(&run) {
+        mode(&p, 0o000);
+    }
+    if std::fs::read(&profiles(&run)[0]).is_err() {
+        let out = doctor(&run, &[], &[]);
+        assert!(out.contains(&format!(", {n} of them unreadable: Permission denied")), "{out}");
+        assert!(out.contains(&format!("digest-mismatch: {n} could not be read (Permission denied")), "{out}");
+        assert!(out.contains("make the coverage directory and its profiles readable to the user running butterfly"), "{out}");
+        assert!(!out.contains("changed since, or another run's"), "not a changed profile: {out}");
+        for p in profiles(&run) {
+            mode(&p, 0o644);
+            mode(p.parent().unwrap(), 0o000);
+        }
+        let out = doctor(&run, &[], &[]);
+        assert!(out.contains(&format!("wrong-path: {n} could not be read (Permission denied")), "{out}");
+        assert!(!out.contains("behind a link"), "not a profile elsewhere: {out}");
+        for d in std::fs::read_dir(&run.cov).unwrap() {
+            mode(&d.unwrap().path(), 0o755);
+        }
+        mode(&run.cov, 0o000);
+        let out = doctor(&run, &[], &[]);
+        assert!(out.contains(&format!("make {} readable to the user running butterfly", run.cov.display())), "{out}");
+        assert!(!out.contains(directory_fix), "{out}");
+        mode(&run.cov, 0o755);
+    }
+
+    // every record names another test's path: the results file is wrong
+    let here = dir.join("recorded");
+    std::fs::create_dir_all(&here).unwrap();
+    let run = monarch_run(&root, &commit, &here, |tests, _| {
+        let files: Vec<Value> = tests.iter().map(|t| t["coverage_profile"]["file"].clone()).collect();
+        for (i, t) in tests.iter_mut().enumerate() {
+            t["coverage_profile"]["file"] = files[(i + 1) % files.len()].clone();
+        }
+    });
+    let out = doctor(&run, &[], &[]);
+    assert!(
+        out.contains("wrong-path: the results record a profile outside its test's own directory, where Monarch never writes one: give --monarch-results the run's own results file, as Monarch wrote it"),
+        "{out}"
+    );
+    assert!(!out.contains("behind a link"), "the directory is not what is wrong: {out}");
+
+    // a limit, whichever: the total budget, reached by the results file;
+    // the object cap, past which discovery leaves the run's binary out
+    let here = dir.join("total");
+    std::fs::create_dir_all(&here).unwrap();
+    let run = monarch_run(&root, &commit, &here, |tests, _| tests[0]["stdout"]["text"] = json!("x".repeat(1_200_000)));
+    let out = doctor(&run, &[], &[("BUTTERFLY_MAX_TOTAL_MB", "1")]);
+    assert!(out.contains("past its total input budget") && out.contains("raise the limit the reason names, or ingest a run whose results file is within it"), "{out}");
+    assert!(!out.contains("give --monarch-results the run's own results file, as Monarch wrote it"), "{out}");
+    let here = dir.join("object");
+    std::fs::create_dir_all(&here).unwrap();
+    let run = monarch_run(&root, &commit, &here, |_, cov| {
+        let mut f = std::fs::OpenOptions::new().append(true).open(cov.parent().unwrap().join("build/tests-instr")).unwrap();
+        std::io::Write::write_all(&mut f, &vec![0u8; 1_200_000]).unwrap();
+    });
+    let out = doctor(&run, &[], &[("BUTTERFLY_MAX_OBJECT_MB", "1")]);
+    assert!(out.contains("discovery leaves out a binary larger than the object limit (BUTTERFLY_MAX_OBJECT_MB), so if the build holds one, raise that limit"), "{out}");
+
+    // both exports beside the profiles: both named, as ingest refuses both
+    let here = dir.join("exports");
+    std::fs::create_dir_all(&here).unwrap();
+    let run = monarch_run(&root, &commit, &here, |_, _| {});
+    let export = r#"{"data":[{"files":[],"functions":[],"totals":{}}],"type":"llvm.coverage.json.export","version":"2.0.1"}"#;
+    let (inside, given) = (run.build.join("coverage.json"), here.join("given.json"));
+    std::fs::write(&inside, export).unwrap();
+    std::fs::write(&given, export).unwrap();
+    let what = format!("{} (--coverage) and {} (in the directory) are coverage exports", given.display(), inside.display());
+    let fix = format!("drop --coverage and take {} out of the directory you ingest, or leave out --monarch-profiles", inside.display());
+    let out = doctor(&run, &["--coverage", given.to_str().unwrap()], &[]);
+    assert!(out.contains(&what) && out.contains(&fix), "{out}");
+    let (o, _) = ingest(&root, &run, &here, &["--coverage", given.to_str().unwrap()]);
+    assert!(!o.status.success() && err(&o).contains(&what) && err(&o).contains(&fix), "{}", err(&o));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn each_ineligible_profile_is_listed_with_its_reason() {
     let Some((root, commit)) = root() else { return };
@@ -310,9 +548,11 @@ fn a_run_with_no_usable_profile_is_refused_with_every_reason() {
     assert!(!o.status.success());
     let e = err(&o);
     assert!(e.contains("coverage is unavailable"), "{e}");
-    for id in &run.ids {
-        assert!(e.contains(&format!("{id}: absent")), "{e}");
-    }
+    // every reason, with the tests that hold it: five named, the rest counted
+    let n = run.ids.len();
+    let more = if n > 5 { format!(", and {} more", n - 5) } else { String::new() };
+    let named = format!("absent: {n} test(s) ({}{more})", run.ids[..n.min(5)].join(", "));
+    assert!(e.contains(&named), "{named}: {e}");
     assert!(!ev.exists(), "no evidence is written");
 }
 
@@ -332,6 +572,165 @@ fn refused_combinations() {
     // without --monarch-results
     let o = Command::new(BIN).args(["ingest", run.build.to_str().unwrap(), "--monarch-profiles", run.cov.to_str().unwrap()]).output().unwrap();
     assert!(!o.status.success() && err(&o).contains("--monarch-results"), "{}", err(&o));
+}
+
+/// `doctor`, given the options ingest is given, checks the directory for
+/// that route. No export is needed: of exactly such a directory, the demo's
+/// doctor run said "WRONG no coverage export", and making one breaks the
+/// run. An export beside the profiles is what is wrong, and a run of another
+/// binary is refused with ingest's own reason, before ingest.
+#[test]
+fn doctor_checks_the_directory_for_the_monarch_route() {
+    let Some((root, commit)) = root() else { return };
+    let dir = butterfly_testsupport::scratch_dir("monarch-cov-doctor");
+    let run = monarch_run(&root, &commit, &dir, |_, _| {});
+    let doctor = |extra: &[&str]| {
+        let o = Command::new(BIN).args(["doctor", run.build.to_str().unwrap()]).args(extra).output().unwrap();
+        (o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned() + &err(&o))
+    };
+    let route = ["--monarch-results", run.results.to_str().unwrap(), "--monarch-profiles", run.cov.to_str().unwrap()];
+
+    // the control: told nothing of the route, the missing export is a fault,
+    // and the fixes say how to tell it
+    let (code, out) = doctor(&[]);
+    assert_eq!(code, Some(3), "{out}");
+    assert!(out.contains("WRONG     no coverage export"), "{out}");
+    assert!(out.contains("ingest with --monarch-results and --monarch-profiles, and give doctor the same"), "{out}");
+
+    let mut verbose = route.to_vec();
+    verbose.push("-v");
+    let (code, out) = doctor(&verbose);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(!out.contains("WRONG"), "{out}");
+    assert!(out.contains("the coverage is the Monarch run's profiles (") && out.contains(" tests'), merged at ingest with the binary it ran, tests-instr"), "{out}");
+    // and ingest agrees
+    let (o, _) = ingest(&root, &run, &dir, &[]);
+    assert!(o.status.success(), "{}", err(&o));
+
+    // an export beside the profiles, in the directory or given with
+    // --coverage: wrong, as ingest refuses it
+    std::fs::copy(root.join("build/coverage.json"), run.build.join("coverage.json")).unwrap();
+    let (code, out) = doctor(&route);
+    assert_eq!(code, Some(3), "{out}");
+    assert!(out.contains("coverage.json is a coverage export, and --monarch-profiles makes the Monarch run's profiles the coverage"), "{out}");
+    std::fs::remove_file(run.build.join("coverage.json")).unwrap();
+    let export = root.join("build/coverage.json");
+    let mut given = route.to_vec();
+    given.extend(["--coverage", export.to_str().unwrap()]);
+    let (code, out) = doctor(&given);
+    assert_eq!(code, Some(3), "{out}");
+    assert!(out.contains(&format!("{} is a coverage export, and --monarch-profiles makes", export.display())), "{out}");
+
+    // a directory that holds none of the run's profiles -- an empty one, or
+    // the one above the run's -- is a run ingest refuses: no coverage
+    let empty = dir.join("empty-profiles");
+    std::fs::create_dir_all(&empty).unwrap();
+    for p in [empty, dir.clone()] {
+        let (code, out) = doctor(&["--monarch-results", run.results.to_str().unwrap(), "--monarch-profiles", p.to_str().unwrap()]);
+        assert_eq!(code, Some(3), "{out}");
+        assert!(out.contains("WRONG") && out.contains("coverage is unavailable: the run declares coverage profiles"), "{out}");
+        assert!(out.contains("give --monarch-profiles the run's own coverage directory, which its results name:"), "the fix for that reason: {out}");
+        let o = Command::new(BIN)
+            .args(["ingest", run.build.to_str().unwrap(), "--source-root", root.to_str().unwrap(), "--llvm-bin", &llvm_bin(&root)])
+            .args(["--monarch-results", run.results.to_str().unwrap(), "--monarch-profiles", p.to_str().unwrap()])
+            .args(["-o", dir.join("refused.json").to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(!o.status.success() && err(&o).contains("coverage is unavailable: the run declares coverage profiles"), "{}", err(&o));
+    }
+
+    // a profiles path ingest does not open as the coverage directory:
+    // missing, a file, or a symlink to the real one, also with a trailing
+    // `/`, `//` or `/.`, which the kernel resolves through the link before
+    // O_NOFOLLOW applies. Doctor's reason is the one ingest itself gives.
+    let link = dir.join("profiles-link");
+    std::os::unix::fs::symlink(&run.cov, &link).unwrap();
+    let slashed = PathBuf::from(format!("{}/", link.display()));
+    let doubled = PathBuf::from(format!("{}//", link.display()));
+    let dotted = link.join(".");
+    // `..` after the link names the parent of the run's directory's target,
+    // which was read through it (review of 30e4bed)
+    let parent = link.join("..");
+    for (p, cause) in [
+        (dir.join("no-such-dir"), "No such file or directory"),
+        (run.results.clone(), "Not a directory"),
+        (link, "it is a symlink"),
+        (slashed, "it is a symlink"),
+        (doubled, "it is a symlink"),
+        (dotted, "it is a symlink"),
+        (parent, "`..` after the symlink"),
+    ] {
+        let (code, out) = doctor(&["--monarch-results", run.results.to_str().unwrap(), "--monarch-profiles", p.to_str().unwrap()]);
+        let opened = format!("cannot open the coverage directory {}", p.display());
+        assert_eq!(code, Some(3), "{out}");
+        assert!(out.contains("WRONG") && out.contains(&format!("{opened}: {cause}")), "{out}");
+        assert!(out.contains("give --monarch-profiles the run's own coverage directory, which its results name:"), "the fix for that reason: {out}");
+        let o = Command::new(BIN)
+            .args(["ingest", run.build.to_str().unwrap(), "--source-root", root.to_str().unwrap(), "--llvm-bin", &llvm_bin(&root)])
+            .args(["--monarch-results", run.results.to_str().unwrap(), "--monarch-profiles", p.to_str().unwrap()])
+            .args(["-o", dir.join("refused.json").to_str().unwrap()])
+            .output()
+            .unwrap();
+        // ingest's error chain puts the cause on a line of its own
+        assert!(!o.status.success() && err(&o).contains(&opened) && err(&o).contains(cause), "{}", err(&o));
+    }
+
+    // a results file ingest cannot read as a Monarch run's, missing or not
+    // Monarch's: the fix is the run's own results file
+    let garbled = dir.join("garbled.jsonl");
+    std::fs::write(&garbled, "not json\n").unwrap();
+    for r in [dir.join("no-such-results.jsonl"), garbled] {
+        let (code, out) = doctor(&["--monarch-results", r.to_str().unwrap(), "--monarch-profiles", run.cov.to_str().unwrap()]);
+        assert_eq!(code, Some(3), "{out}");
+        assert!(out.contains(&format!("WRONG     {}", r.display())), "{out}");
+        assert!(out.contains("give --monarch-results the run's own results file, as Monarch wrote it"), "the fix for that reason: {out}");
+        let o = Command::new(BIN)
+            .args(["ingest", run.build.to_str().unwrap(), "--source-root", root.to_str().unwrap(), "--llvm-bin", &llvm_bin(&root)])
+            .args(["--monarch-results", r.to_str().unwrap(), "--monarch-profiles", run.cov.to_str().unwrap()])
+            .args(["-o", dir.join("refused.json").to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(!o.status.success() && err(&o).contains(&r.display().to_string()), "{}", err(&o));
+    }
+
+    // past the size limit: the limit is what to change, not the file
+    let huge = dir.join("huge.jsonl");
+    std::fs::write(&huge, vec![b' '; (1 << 20) + 1]).unwrap();
+    let o = Command::new(BIN)
+        .args(["doctor", run.build.to_str().unwrap(), "--monarch-results", huge.to_str().unwrap(), "--monarch-profiles", run.cov.to_str().unwrap()])
+        .env("BUTTERFLY_MAX_AUX_MB", "1")
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).into_owned() + &err(&o);
+    assert_eq!(o.status.code(), Some(3), "{out}");
+    assert!(out.contains("BUTTERFLY_MAX_AUX_MB") && out.contains("raise the limit the reason names, or ingest a run whose results file is within it"), "{out}");
+    assert!(!out.contains("give --monarch-results the run's own results file"), "{out}");
+
+    // a run of another binary: ingest's own reason
+    let text = std::fs::read_to_string(&run.results).unwrap();
+    let exe = sha_hex(&std::fs::read(run.build.join("tests-instr")).unwrap());
+    std::fs::write(&run.results, text.replacen(&exe, &"b".repeat(64), 1)).unwrap();
+    let (code, out) = doctor(&route);
+    assert_eq!(code, Some(3), "{out}");
+    assert!(out.contains("WRONG") && out.contains("the Monarch run is not bound to this build: no instrumented binary"), "{out}");
+    assert!(out.contains("ingest the build the run executed, whose instrumented binary has the run's executable digest"), "the fix for that reason: {out}");
+
+    // a run that recorded no profiles
+    let text = std::fs::read_to_string(&run.results).unwrap();
+    let lines: Vec<String> = text
+        .lines()
+        .map(|l| {
+            let mut v: Value = serde_json::from_str(l).unwrap();
+            v.as_object_mut().unwrap().remove("coverage_profiles");
+            v.as_object_mut().unwrap().remove("coverage_profile");
+            v.to_string()
+        })
+        .collect();
+    std::fs::write(&run.results, lines.join("\n") + "\n").unwrap();
+    let (code, out) = doctor(&route);
+    assert_eq!(code, Some(3), "{out}");
+    assert!(out.contains("WRONG") && out.contains("this Monarch run recorded no coverage profiles"), "{out}");
+    assert!(out.contains("run Monarch with --coverage-profiles, and ingest that run"), "the fix for that reason: {out}");
 }
 
 #[test]

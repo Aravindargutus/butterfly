@@ -240,6 +240,23 @@ fn run_reports_a_review_that_names_nothing() {
     assert!(!err.contains("line:0:1,") && !err.contains(": line:0:1"), "without accusing the valid one: {err}");
 }
 
+/// `run` ingests the export its build makes and takes none of the options
+/// that make coverage another way (a Monarch run's profiles, object-code
+/// MC/DC alone), so its doctor phase does not offer them as fixes. It did:
+/// "give doctor --monarch-results ...", which neither it nor its user could
+/// act on there.
+#[test]
+fn the_run_offers_no_fix_it_cannot_take() {
+    let t = tmp("routes");
+    project(&t, "#!/bin/sh\nexit 0\n");
+    fs::create_dir_all(t.join("build")).unwrap();
+    let out = Command::new(bin()).arg("run").arg(&t).args(["--no-build", "--no-serve"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert!(err.contains("no coverage export") && err.contains("llvm-cov export"), "the export's own fixes stay: {err}");
+    assert!(!err.contains("--monarch") && !err.contains("--object-mcdc"), "{err}");
+}
+
 /// A symlinked `--out-dir` (`build`) must be refused before clearing or writing
 /// outputs, leaving the symlink target's files untouched.
 #[cfg(unix)]
@@ -258,6 +275,212 @@ fn a_symlinked_out_dir_is_refused_and_its_target_is_untouched() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "a symlinked build dir must be refused: {err}");
     assert!(err.contains("symlink"), "{err}");
+    assert_eq!(fs::read_to_string(victim.join("evidence.json")).unwrap(), "PRECIOUS_EVIDENCE");
+    assert_eq!(fs::read_to_string(victim.join("report.html")).unwrap(), "PRECIOUS_REPORT");
+
+    // Named with a trailing `/` or `/.`, the link resolves to its target
+    // before O_NOFOLLOW applies, and the outputs were removed from the
+    // target. Refused the same, as the link it is.
+    for out_dir in ["build/", "build/.", "build//", "build//."] {
+        let out = Command::new(bin()).arg("run").arg(&project).args(["--out-dir", out_dir, "--no-build", "--no-serve"]).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{out_dir}: {err}");
+        assert!(err.contains("is a symlink; refusing to clear outputs through a symlinked --out-dir"), "{out_dir}: {err}");
+        assert_eq!(fs::read_to_string(victim.join("evidence.json")).unwrap(), "PRECIOUS_EVIDENCE", "{out_dir}");
+        assert_eq!(fs::read_to_string(victim.join("report.html")).unwrap(), "PRECIOUS_REPORT", "{out_dir}");
+    }
+}
+
+/// A link the build script makes at the output directory is refused after
+/// the build, however `--out-dir` is spelt, and nothing in its target is
+/// written. Spelt `build/`, `build/.` or `build//`, the check after the
+/// build resolved the link, and the evidence and report were written into
+/// its target -- here a build complete enough to ingest (review of
+/// 23e46aa).
+#[cfg(unix)]
+#[test]
+fn a_link_the_build_makes_is_refused_however_the_out_dir_is_spelt() {
+    let t = tmp("link-by-build");
+    let proj = t.join("project");
+    let victim = t.join("victim");
+    fs::create_dir_all(&victim).unwrap();
+    project(&proj, &format!("#!/bin/sh\nrm -rf build\nln -s '{}' build\n", victim.display()));
+    fs::write(proj.join("a.c"), "int f(void){return 1;}\n").unwrap();
+    let cov = format!(
+        r#"{{"format_version":"2","gcc_version":"16","current_working_directory":"{}",
+          "files":[{{"file":"a.c","functions":[{{"name":"f","start_line":1,"end_line":1,"execution_count":1}}],
+            "lines":[{{"line_number":1,"count":1}}]}}]}}"#,
+        proj.display()
+    );
+    fs::write(victim.join("coverage.json"), cov).unwrap();
+    fs::write(victim.join("evidence.json"), "PRECIOUS_EVIDENCE").unwrap();
+    fs::write(victim.join("report.html"), "PRECIOUS_REPORT").unwrap();
+    for out_dir in ["build", "build/", "build/.", "build//"] {
+        // each run starts with no link: the build makes it
+        let _ = fs::remove_file(proj.join("build"));
+        let out = Command::new(bin()).arg("run").arg(&proj).args(["--out-dir", out_dir, "--force", "--no-serve"]).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{out_dir}: {err}");
+        assert!(err.contains("is a symlink; refusing to ingest or write outputs through a symlinked --out-dir"), "{out_dir}: {err}");
+        assert!(proj.join("build").symlink_metadata().unwrap().file_type().is_symlink(), "{out_dir}: the build made the link");
+        assert_eq!(fs::read_to_string(victim.join("evidence.json")).unwrap(), "PRECIOUS_EVIDENCE", "{out_dir}");
+        assert_eq!(fs::read_to_string(victim.join("report.html")).unwrap(), "PRECIOUS_REPORT", "{out_dir}");
+    }
+    // the control: a directory of its own is written
+    let _ = fs::remove_file(proj.join("build"));
+    project(&proj, "#!/bin/sh\nmkdir -p build\n");
+    fs::create_dir_all(proj.join("build")).unwrap();
+    fs::copy(victim.join("coverage.json"), proj.join("build/coverage.json")).unwrap();
+    let out = Command::new(bin()).arg("run").arg(&proj).args(["--out-dir", "build/.", "--force", "--no-serve"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains(&format!("wrote {}", proj.join("build/evidence.json").display())), "{err}");
+    assert!(fs::read_to_string(proj.join("build/report.html")).unwrap().contains("<html"), "the report is written");
+}
+
+/// A coverage export of `a.c` in `proj` that ingest takes as it is.
+fn gcov_export(proj: &Path) -> String {
+    format!(
+        r#"{{"format_version":"2","gcc_version":"16","current_working_directory":"{}",
+          "files":[{{"file":"a.c","functions":[{{"name":"f","start_line":1,"end_line":1,"execution_count":1}}],
+            "lines":[{{"line_number":1,"count":1}}]}}]}}"#,
+        proj.display()
+    )
+}
+
+/// A link the build script puts above `--out-dir` is refused as one at it
+/// is, and nothing in its target is written: `out` made a link for
+/// `--out-dir out/build` had the evidence and report written into the
+/// target's `build` (review of 30e4bed). A link that was there before the
+/// run is the directory chosen and is followed, and a parent the build
+/// removes and makes again is found.
+#[cfg(unix)]
+#[test]
+fn a_link_the_build_puts_above_the_out_dir_is_refused_and_one_there_before_is_followed() {
+    let t = tmp("link-above");
+    let proj = t.join("project");
+    let victim = t.join("victim");
+    fs::create_dir_all(victim.join("build")).unwrap();
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("a.c"), "int f(void){return 1;}\n").unwrap();
+    fs::write(proj.join("cov.json"), gcov_export(&proj)).unwrap();
+    fs::write(victim.join("build/coverage.json"), gcov_export(&proj)).unwrap();
+    fs::write(victim.join("build/evidence.json"), "PRECIOUS_EVIDENCE").unwrap();
+    fs::write(victim.join("build/report.html"), "PRECIOUS_REPORT").unwrap();
+    let run = |out_dir: &str| Command::new(bin()).arg("run").arg(&proj).args(["--out-dir", out_dir, "--force", "--no-serve"]).output().unwrap();
+
+    project(&proj, &format!("#!/bin/sh\nrm -rf out\nln -s '{}' out\n", victim.display()));
+    let out = run("out/build");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains(&format!("{}, above --out-dir {}, is a symlink that was not there before the build", proj.join("out").display(), proj.join("out/build").display())),
+        "{err}"
+    );
+    assert_eq!(fs::read_to_string(victim.join("build/evidence.json")).unwrap(), "PRECIOUS_EVIDENCE");
+    assert_eq!(fs::read_to_string(victim.join("build/report.html")).unwrap(), "PRECIOUS_REPORT");
+    fs::remove_file(proj.join("out")).unwrap();
+
+    // a link above that was there before the run: the directory chosen
+    let real = t.join("real");
+    fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, proj.join("chosen")).unwrap();
+    project(&proj, "#!/bin/sh\nmkdir -p chosen/rb\ncp cov.json chosen/rb/coverage.json\n");
+    let out = run("chosen/rb");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains(&format!("wrote {}", proj.join("chosen/rb/evidence.json").display())), "{err}");
+    assert!(fs::read_to_string(real.join("rb/evidence.json")).unwrap().contains("\"functions\""), "written in the link's target");
+
+    // a parent the build removes and makes again: the one made
+    fs::create_dir_all(proj.join("out/build")).unwrap();
+    project(&proj, "#!/bin/sh\nrm -rf out\nmkdir -p out/build\ncp cov.json out/build/coverage.json\n");
+    let out = run("out/build");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(fs::read_to_string(proj.join("out/build/report.html")).unwrap().contains("<html"), "{err}");
+}
+
+/// What `run` reads by the build directory's name after checking it must
+/// come from the directory checked: a link put there while discovery read
+/// it had the evidence built from another build's files and written beside
+/// this one's, and the command it printed to serve it opened the other's
+/// (review of 30e4bed). Refused before anything is written. The swap is
+/// made as the ingest phase begins, with the directory full enough that
+/// discovery is still reading it.
+#[cfg(unix)]
+#[test]
+fn a_build_directory_swapped_while_it_is_read_is_refused_before_anything_is_written() {
+    use std::io::BufRead;
+    let t = tmp("swap-in-ingest");
+    let proj = t.join("project");
+    let victim = t.join("victim");
+    fs::create_dir_all(proj.join("build")).unwrap();
+    fs::create_dir_all(&victim).unwrap();
+    fs::write(proj.join("a.c"), "int f(void){return 1;}\n").unwrap();
+    fs::write(proj.join("build/coverage.json"), gcov_export(&proj)).unwrap();
+    fs::write(victim.join("coverage.json"), gcov_export(&proj).replace("\"f\"", "\"g\"")).unwrap();
+    fs::write(victim.join("evidence.json"), "PRECIOUS_EVIDENCE").unwrap();
+    fs::write(victim.join("report.html"), "PRECIOUS_REPORT").unwrap();
+    for i in 0..20_000 {
+        fs::write(proj.join(format!("build/pad{i}")), "").unwrap();
+    }
+    project(&proj, "#!/bin/sh\ntrue\n");
+    let mut child = Command::new(bin()).arg("run").arg(&proj).args(["--force", "--no-serve"]).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let mut seen = String::new();
+    for line in std::io::BufReader::new(child.stderr.take().unwrap()).lines() {
+        let line = line.unwrap();
+        if line.contains("[3/4] ingest") {
+            fs::rename(proj.join("build"), proj.join("build.real")).unwrap();
+            std::os::unix::fs::symlink(&victim, proj.join("build")).unwrap();
+        }
+        seen.push_str(&line);
+        seen.push('\n');
+    }
+    assert!(!child.wait().unwrap().success(), "{seen}");
+    assert!(seen.contains(&format!("{} is no longer the directory checked after the build", proj.join("build").display())), "{seen}");
+    assert!(!seen.contains("serve it with"), "{seen}");
+    assert!(!proj.join("build.real/evidence.json").exists() && !proj.join("build.real/report.html").exists(), "nothing is written");
+    assert_eq!(fs::read_to_string(victim.join("evidence.json")).unwrap(), "PRECIOUS_EVIDENCE");
+    assert_eq!(fs::read_to_string(victim.join("report.html")).unwrap(), "PRECIOUS_REPORT");
+    let _ = fs::remove_dir_all(t);
+}
+
+/// `..` after a symlink names the parent of where the link points, not of
+/// where it is: `--out-dir build/..` with `build` a link wrote the evidence
+/// and report into the parent of the link's target (review of 30e4bed).
+/// Refused before anything is removed, and when the build makes the link,
+/// refused as a link after it.
+#[cfg(unix)]
+#[test]
+fn dotdot_after_a_symlink_in_the_out_dir_is_refused() {
+    let t = tmp("dotdot");
+    let proj = t.join("project");
+    let victim = t.join("victim");
+    fs::create_dir_all(victim.join("inner")).unwrap();
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("a.c"), "int f(void){return 1;}\n").unwrap();
+    fs::write(victim.join("coverage.json"), gcov_export(&proj)).unwrap();
+    fs::write(victim.join("evidence.json"), "PRECIOUS_EVIDENCE").unwrap();
+    fs::write(victim.join("report.html"), "PRECIOUS_REPORT").unwrap();
+    let ran = t.join("ran");
+    project(&proj, &format!("#!/bin/sh\ntouch '{}'\n", ran.display()));
+    std::os::unix::fs::symlink(victim.join("inner"), proj.join("build")).unwrap();
+    let out = Command::new(bin()).arg("run").arg(&proj).args(["--out-dir", "build/..", "--force", "--no-serve"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains(&format!("`..` after the symlink {} names the parent of where the link points", proj.join("build").display())), "{err}");
+    assert!(!ran.exists(), "nothing runs");
+    fs::remove_file(proj.join("build")).unwrap();
+    // made by the build: a link above the directory named
+    project(&proj, &format!("#!/bin/sh\nln -s '{}' build\n", victim.join("inner").display()));
+    let out = Command::new(bin()).arg("run").arg(&proj).args(["--out-dir", "build/..", "--force", "--no-serve"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains(&format!("{}, above --out-dir {}, is a symlink that was not there before the build", proj.join("build").display(), proj.join("build/..").display())),
+        "{err}"
+    );
     assert_eq!(fs::read_to_string(victim.join("evidence.json")).unwrap(), "PRECIOUS_EVIDENCE");
     assert_eq!(fs::read_to_string(victim.join("report.html")).unwrap(), "PRECIOUS_REPORT");
 }

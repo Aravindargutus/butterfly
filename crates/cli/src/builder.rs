@@ -93,7 +93,16 @@ fn split_cmd(s: &str) -> Vec<String> {
     s.split_whitespace().map(str::to_string).collect()
 }
 
-fn run(desc: &str, cwd: &Path, argv: &[String], env: &[(&str, String)]) -> Result<()> {
+/// Where a command starts: a directory by its name, or one held open, which
+/// the child changes to through its descriptor -- so the command, and what
+/// it writes by a relative name, stay in the directory checked whatever its
+/// name leads to by then (review of 30e4bed).
+enum Cwd<'a> {
+    Path(&'a Path),
+    Held(&'a butterfly_ingest::fsauth::HeldDir),
+}
+
+fn run(desc: &str, cwd: Cwd, argv: &[String], env: &[(&str, String)]) -> Result<()> {
     if argv.is_empty() {
         bail!("{desc}: empty command");
     }
@@ -101,7 +110,13 @@ fn run(desc: &str, cwd: &Path, argv: &[String], env: &[(&str, String)]) -> Resul
     let mut c = Command::new(&argv[0]);
     // `build --serve` may hold a token in its environment; no compiler or
     // test binary it runs needs it (review of #65)
-    c.env_remove("BUTTERFLY_TOKEN").args(&argv[1..]).current_dir(cwd);
+    c.env_remove("BUTTERFLY_TOKEN").args(&argv[1..]);
+    match cwd {
+        Cwd::Path(p) => {
+            c.current_dir(p);
+        }
+        Cwd::Held(d) => d.start_in(&mut c).with_context(|| format!("{desc}: starting in {}", d.path().display()))?,
+    }
     for (k, v) in env {
         c.env(k, v);
     }
@@ -292,16 +307,57 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
     check_output_name(&exe)?;
     let base = std::fs::canonicalize(config_path.parent().unwrap_or(Path::new(".")))?;
     let src_root = std::fs::canonicalize(base.join(&cfg.project.source_root))?;
-    let out = base.join(&cfg.project.out_dir);
-    std::fs::create_dir_all(&out)?;
-    let out = std::fs::canonicalize(&out)?;
+    // The output directory as named, without a trailing `/` or `/.`, so a
+    // link there is seen as one. A link at it is refused before anything is
+    // created or removed: the outputs of an earlier run were removed from
+    // its target and this run's written into it (BF-SYMLINK-001; review of
+    // 23e46aa). A link further up the path that is there now is the
+    // directory chosen; one a command of the build puts there later, at it
+    // or above it, is not (review of 30e4bed). `..` after a symlink is
+    // refused by the anchor.
+    let named: PathBuf = base.join(&cfg.project.out_dir).components().collect();
+    let anchor = butterfly_ingest::fsauth::Anchor::new(&named).with_context(|| format!("out_dir {}", named.display()))?;
+    match std::fs::symlink_metadata(&named) {
+        Ok(m) if m.file_type().is_symlink() => {
+            bail!("{} is a symlink; refusing to remove or write the build's outputs through it. Point out_dir at a directory of its own.", named.display())
+        }
+        Ok(m) if !m.is_dir() => bail!("{} is not a directory; out_dir names the directory the build keeps its outputs in. Remove it, or point out_dir elsewhere.", named.display()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(&named).with_context(|| format!("creating {}", named.display()))?,
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", named.display())),
+    }
+    // Held from here on, and named as the kernel names it: its own outputs
+    // are removed and written through it, the build's own tools run in it,
+    // and its name is checked to lead to it still after each command the
+    // build runs that is not butterfly's, and after reading by name what
+    // such a command wrote. The check, the creation and the hold were
+    // separate lookups of the name (review of 30e4bed).
+    let held_out = open_out(&anchor)?.at_real_path()?;
+    let out = held_out.path().to_path_buf();
+    let still = |dirs: &[&butterfly_ingest::fsauth::HeldDir]| -> Result<()> {
+        if let Err(why) = anchor.leads_to(&held_out) {
+            bail!(
+                "{} is no longer the directory the build checked ({why}): a command it ran replaced it, and what it reads or writes there by name would be elsewhere. Point out_dir at a directory the build's commands leave in place.",
+                named.display()
+            );
+        }
+        for d in dirs {
+            if !held_out.holds(d.name(), d) {
+                bail!(
+                    "{} is no longer the directory the build checked: a command it ran replaced it, and what it reads or writes there by name would be elsewhere.",
+                    d.path().display()
+                );
+            }
+        }
+        Ok(())
+    };
     // One build is one transaction: every output it writes is either this
     // run's or absent. The evidence and coverage export of an earlier run
     // go first, so a step that fails below cannot leave them beside this
     // run's as if the two were one build (#287).
-    crate::remove_output(&out.join("coverage.json"))?;
+    crate::remove_output_in(&held_out, std::ffi::OsStr::new("coverage.json"))?;
     for v in &cfg.variants {
-        crate::remove_output(&out.join(format!("evidence-{}.json", v.name)))?;
+        crate::remove_output_in(&held_out, std::ffi::OsStr::new(&format!("evidence-{}.json", v.name)))?;
     }
     let kind = cfg.compiler.kind.as_str();
     // Prefer the LLVM tools of the toolchain that produced the profile.
@@ -320,6 +376,9 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
         },
         llvm_bin,
     );
+    // the probe ran the compiler: the output directory still the one held
+    // before anything is made in it
+    still(&[])?;
     if let Some(d) = &llvm {
         eprintln!("llvm     : {}", d.display());
     }
@@ -337,11 +396,12 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
     let common_flags = abs_paths(&cfg.compiler.common_flags);
 
     // ---- 1. instrumented build + run -> coverage.json ----------------------
-    let cov_held = crate::output_subdir(&out, "coverage")?;
+    let cov_held = crate::output_subdir(&held_out, "coverage")?;
     let cov_dir = cov_held.path().to_path_buf();
     let instr_exe = cov_dir.join(format!("{exe}-instr"));
-    let profraw = cov_dir.join("default.profraw");
-    let profdata = cov_dir.join("default.profdata");
+    let (raw_name, data_name) = ("default.profraw", "default.profdata");
+    let profraw = cov_dir.join(raw_name);
+    let profdata = cov_dir.join(data_name);
     // What an earlier run left here would otherwise stand in for anything
     // this run fails to produce: a run command that writes no profile had
     // the last run's merged, and a build command that ignores `{out}` had
@@ -360,6 +420,8 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
         "custom" => ("not identified (custom coverage build command)".to_string(), None),
         _ => identify_compiler(if cov_cc.is_empty() { default_cc(kind) } else { cov_cc.clone() }.as_str(), kind, &src_root),
     };
+    // asking its version ran the compiler, before the build writes by name
+    still(&[&cov_held])?;
     match kind {
         "clang" | "gcc" | "rustc" => {
             let cc = if cov_cc.is_empty() { default_cc(kind) } else { cov_cc.clone() };
@@ -369,18 +431,20 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
             argv.extend(sources.iter().cloned());
             argv.push("-o".into());
             argv.push(instr_exe.display().to_string());
-            run("coverage build", &src_root, &argv, &[])?;
+            run("coverage build", Cwd::Path(&src_root), &argv, &[])?;
         }
         "custom" => {
             let argv: Vec<String> = cfg.coverage.command.iter().map(|a| a.replace("{out}", &instr_exe.display().to_string())).collect();
-            run("coverage build", &src_root, &argv, &[])?;
+            run("coverage build", Cwd::Path(&src_root), &argv, &[])?;
         }
         other => bail!("unknown compiler kind {other:?} (clang | gcc | rustc | custom)"),
     }
-    produced("coverage build", &instr_exe)?;
+    still(&[&cov_held])?;
+    produced("coverage build", &cov_held, &instr_exe)?;
     let run_argv: Vec<String> = cfg.coverage.run.iter().map(|a| a.replace("{exe}", &instr_exe.display().to_string())).collect();
-    run("coverage run", &cov_dir, &run_argv, &[("LLVM_PROFILE_FILE", profraw.display().to_string())])?;
-    if !profraw.is_file() {
+    run("coverage run", Cwd::Held(&cov_held), &run_argv, &[("LLVM_PROFILE_FILE", profraw.display().to_string())])?;
+    still(&[&cov_held])?;
+    if !cov_held.has_file(std::ffi::OsStr::new(raw_name)) {
         bail!(
             "coverage run: `{}` exited 0 but wrote no profile at {}. The instrumented program must run and exit normally with LLVM_PROFILE_FILE as given; `{{exe}}` in [coverage] run is replaced by {}.",
             run_argv.join(" "),
@@ -389,12 +453,11 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
         );
     }
     let llvm_profdata = tool("llvm-profdata")?;
-    run(
-        "llvm-profdata",
-        &cov_dir,
-        &[llvm_profdata.display().to_string(), "merge".into(), "-sparse".into(), profraw.display().to_string(), "-o".into(), profdata.display().to_string()],
-        &[],
-    )?;
+    // in the coverage directory held, by the names there: the profile read
+    // and the one written are that directory's whatever its name leads to
+    run("llvm-profdata", Cwd::Held(&cov_held), &[llvm_profdata.display().to_string(), "merge".into(), "-sparse".into(), raw_name.into(), "-o".into(), data_name.into()], &[])?;
+    // llvm-cov reads the profile and the executable by name, next
+    still(&[&cov_held])?;
     let cov_json = out.join("coverage.json");
     // A helper like any other (#246), and its output is the coverage export
     // `ingest` reads next, so it is held to the same cap here as there.
@@ -410,15 +473,20 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
         Err(butterfly_ingest::helper::HelperError::Failed { stderr, .. }) => bail!("llvm-cov export failed: {stderr}"),
         Err(e) => bail!("llvm-cov export: {e}"),
     };
-    crate::write_output(&cov_json, &export)?;
+    // the profile and the executable were read by name: still the
+    // directories checked, or the export is of another build's
+    still(&[&cov_held])?;
+    crate::publish_output(&held_out, "coverage.json", &export)?;
     eprintln!("  wrote {}", cov_json.display());
     let coverage_toolchain = coverage_toolchain_info(&compiler_instr, &llvm_profdata, &llvm_cov, &cov_dir);
+    // the tools asked their versions ran there
+    still(&[&cov_held])?;
 
     // ---- 2. variants ----------------------------------------------------
     let mut results = Vec::new();
     for v in &cfg.variants {
         eprintln!("== variant {}", v.name);
-        let vheld = crate::output_subdir(&out, &v.name)?;
+        let vheld = crate::output_subdir(&held_out, &v.name)?;
         let vdir = vheld.path().to_path_buf();
         let vexe = vdir.join(&exe);
         // The executable, its dSYM, build-info and every `.su` file here
@@ -438,6 +506,17 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
         // the `.su` files this variant's own compiles wrote; nothing else in
         // `vdir/obj` is read (#328 review)
         let mut unit_su = Vec::new();
+        // the directory the objects and their `.su` files are in, held: the
+        // `.su` files are read by name, by ingest, after more commands run
+        let mut obj_held: Option<butterfly_ingest::fsauth::HeldDir> = None;
+        let obj_still = |obj: &Option<butterfly_ingest::fsauth::HeldDir>| -> Result<()> {
+            match obj {
+                Some(obj) if !vheld.holds(std::ffi::OsStr::new(OBJ_DIR), obj) => {
+                    bail!("{} is no longer the directory the build made for the objects: a command it ran replaced it.", obj.path().display())
+                }
+                _ => Ok(()),
+            }
+        };
         match kind {
             "clang" | "gcc" | "rustc" => {
                 let cc = if cfg.compiler.cc.is_empty() { default_cc(kind) } else { cfg.compiler.cc.clone() };
@@ -454,20 +533,24 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
                     let mut argv = split_cmd(&cc);
                     argv.extend(flags);
                     argv.extend(sources.iter().cloned());
+                    // by its name in the variant directory, which it runs in
                     argv.push("-o".into());
-                    argv.push(vexe.display().to_string());
-                    run("variant build", &vdir, &argv, &[])?;
+                    argv.push(exe.clone());
+                    run("variant build", Cwd::Held(&vheld), &argv, &[])?;
                 } else {
-                    unit_su = compile_and_link(&cc, &flags, &sources, &vheld, &vexe)?;
+                    let (su, obj) = compile_and_link(&cc, &flags, &sources, &vheld, &exe, &|| still(&[&vheld]))?;
+                    unit_su = su;
+                    obj_held = Some(obj);
                 }
             }
             _ => {
                 let argv: Vec<String> = v.command.iter().map(|a| a.replace("{out}", &vexe.display().to_string())).collect();
                 flags_text = argv.join(" ");
-                run("variant build", &vdir, &argv, &[])?;
+                run("variant build", Cwd::Held(&vheld), &argv, &[])?;
             }
         }
-        produced("variant build", &vexe)?;
+        still(&[&vheld])?;
+        produced("variant build", &vheld, &vexe)?;
         // The provenance version probe goes through the same bounded helper as
         // the configuration probes (#246): resolved path, cleared environment,
         // deadline and output ceiling. A bare `Command::output()` here had
@@ -487,9 +570,14 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
         } else {
             identify_compiler(&if cfg.compiler.cc.is_empty() { default_cc(kind) } else { cfg.compiler.cc.clone() }, kind, &vdir)
         };
+        // asking its version ran the compiler, before the variant's files
+        // are read by name
+        still(&[&vheld])?;
+        obj_still(&obj_held)?;
         let compiler_path = compiler_path.map(|p| format!("compiler_path={}\n", p.display())).unwrap_or_default();
-        crate::write_output(
-            &vdir.join("build-info.txt"),
+        crate::publish_output(
+            &vheld,
+            "build-info.txt",
             format!(
                 "project={}\nvariant={}\ncompiler={}\n{compiler_path}flags_target={}\nflags_instr={}\n{coverage_toolchain}butterfly_build=exploratory\n",
                 cfg.project.name,
@@ -513,7 +601,10 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
         opts.stack_usage.extend(unit_su);
         opts.stack_usage.sort();
         opts.coverage_json = cov_json.clone();
+        // the variant's executable is the object, named: what discovery
+        // took or left out in the directory is not the question
         opts.objects = vec![vexe.clone()];
+        opts.objects_left_out.clear();
         opts.build_info = Some(vdir.join("build-info.txt"));
         opts.source_root = Some(src_root.clone());
         opts.allow_external_source = cfg.project.allow_external_source;
@@ -526,9 +617,12 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
         // failure the operator never asked for.
         opts.llvm_bin = llvm.clone().filter(|d| !cfg.coverage.llvm_bin.is_empty() || d.join("llvm-objdump").is_file());
         let mut ev = butterfly_ingest::ingest(&opts)?;
+        // read by name: still the directories checked, or the evidence is
+        // of another build's files
+        still(&[&vheld])?;
+        obj_still(&obj_held)?;
         ev.provenance.caveats.insert(0, format!("EXPLORATORY BUILD: variant `{}` was compiled by `butterfly build`, not by the configuration-controlled build. Use it to understand the optimiser; it is not certification evidence.", v.name));
-        let ev_path = out.join(format!("evidence-{}.json", v.name));
-        crate::write_output(&ev_path, serde_json::to_string(&ev)?.as_bytes())?;
+        let ev_path = crate::publish_output(&held_out, &format!("evidence-{}.json", v.name), serde_json::to_string(&ev)?.as_bytes())?;
         eprintln!("  wrote {}  ({} instr, {} gaps)", ev_path.display(), ev.summary.instructions_total, ev.summary.gaps_total);
         results.push((v.name.clone(), ev_path));
     }
@@ -618,36 +712,68 @@ const OBJ_DIR: &str = "obj";
 /// Returns the `.su` files these compiles wrote, in source order. Discovery
 /// reads the variant directory itself, not below it, so they are supplied to
 /// ingest explicitly -- and only they, never whatever else `vdir/obj` holds.
-fn compile_and_link(cc: &str, flags: &[String], sources: &[String], vheld: &butterfly_ingest::fsauth::HeldDir, vexe: &Path) -> Result<Vec<PathBuf>> {
+///
+/// Every step runs in the variant directory held open and writes by a name
+/// relative to it, so a link put where the directory was cannot move an
+/// object, the executable or its dSYM bundle into the link's target
+/// (review of 30e4bed).
+fn compile_and_link(
+    cc: &str,
+    flags: &[String],
+    sources: &[String],
+    vheld: &butterfly_ingest::fsauth::HeldDir,
+    exe: &str,
+    still: &dyn Fn() -> Result<()>,
+) -> Result<(Vec<PathBuf>, butterfly_ingest::fsauth::HeldDir)> {
     let vdir = vheld.path();
-    let obj_dir = fresh_obj_dir(vheld)?;
+    let obj = fresh_obj_dir(vheld)?;
+    // after each command, before the next: the variant directory and its
+    // `obj` still the ones made, or the next would write through a link
+    let checked = || -> Result<()> {
+        still()?;
+        if !vheld.holds(std::ffi::OsStr::new(OBJ_DIR), &obj) {
+            bail!("{} is no longer the directory the build made for the objects: a command it ran replaced it.", obj.path().display());
+        }
+        Ok(())
+    };
     let (compile, link) = phase_flags(flags);
     let mut objects = Vec::with_capacity(sources.len());
     let mut su = Vec::new();
     for (i, src) in sources.iter().enumerate() {
-        let obj = obj_dir.join(object_name(i, src));
+        let name = object_name(i, src);
+        let rel = Path::new(OBJ_DIR).join(&name);
         let mut argv = split_cmd(cc);
         argv.extend(compile.iter().cloned());
-        argv.extend(["-c".into(), src.clone(), "-o".into(), obj.display().to_string()]);
-        run("variant build", vdir, &argv, &[])?;
-        let unit = obj.with_extension("su");
-        if std::fs::symlink_metadata(&unit).is_ok_and(|m| m.is_file()) {
-            su.push(unit);
+        argv.extend(["-c".into(), src.clone(), "-o".into(), rel.display().to_string()]);
+        run("variant build", Cwd::Held(vheld), &argv, &[])?;
+        checked()?;
+        let unit = Path::new(&name).with_extension("su");
+        if obj.has_file(unit.as_os_str()) {
+            su.push(obj.path().join(unit));
         }
-        objects.push(obj.display().to_string());
+        objects.push(rel.display().to_string());
     }
     let mut argv = split_cmd(cc);
     argv.extend(link.iter().cloned());
     argv.extend(objects);
     argv.push("-o".into());
-    argv.push(vexe.display().to_string());
-    run("variant link", vdir, &argv, &[])?;
-    if is_mach_o(vexe) && flags.iter().any(|f| f.starts_with("-g") && f != "-g0") {
+    argv.push(exe.into());
+    run("variant link", Cwd::Held(vheld), &argv, &[])?;
+    checked()?;
+    // read through the directory held, not by its name
+    let mach_o = vheld.open_file(std::ffi::OsStr::new(exe)).is_ok_and(|mut f| {
+        let mut magic = [0u8; 4];
+        std::io::Read::read_exact(&mut f, &mut magic).is_ok() && is_mach_o_magic(magic)
+    });
+    if mach_o && flags.iter().any(|f| f.starts_with("-g") && f != "-g0") {
         let (prog, args) = split_cmd(cc).split_first().map(|(p, a)| (p.clone(), a.to_vec())).unwrap_or_default();
         let dsymutil = probe(&prog, &args, &["-print-prog-name=dsymutil"], vdir).filter(|p| Path::new(p).is_absolute()).unwrap_or_else(|| "dsymutil".into());
-        run("dsymutil", vdir, &[dsymutil, vexe.display().to_string()], &[])?;
+        // the probe ran the compiler too
+        checked()?;
+        run("dsymutil", Cwd::Held(vheld), &[dsymutil, exe.into()], &[])?;
+        checked()?;
     }
-    Ok(su)
+    Ok((su, obj))
 }
 
 /// `<index>-<stem>.o`: unique for every index, whatever the stems are.
@@ -660,10 +786,9 @@ fn object_name(i: usize, src: &str) -> String {
 /// removed, never followed, and an earlier run's tree is removed through
 /// descriptors from the variant directory held open -- so `out/<variant>`
 /// swapped for a link after it was checked cannot redirect the removal into
-/// the link's target (#343). Returns the path the compiles are given.
-fn fresh_obj_dir(vheld: &butterfly_ingest::fsauth::HeldDir) -> Result<PathBuf> {
-    let obj = vheld.fresh_subdir(std::ffi::OsStr::new(OBJ_DIR)).with_context(|| format!("emptying {}", vheld.path().join(OBJ_DIR).display()))?;
-    Ok(obj.path().to_path_buf())
+/// the link's target (#343). Returned held open in turn.
+fn fresh_obj_dir(vheld: &butterfly_ingest::fsauth::HeldDir) -> Result<butterfly_ingest::fsauth::HeldDir> {
+    vheld.fresh_subdir(std::ffi::OsStr::new(OBJ_DIR)).with_context(|| format!("emptying {}", vheld.path().join(OBJ_DIR).display()))
 }
 
 /// The configured flags split into those for each `-c` compile and those for
@@ -766,10 +891,8 @@ fn phase_flags(flags: &[String]) -> (Vec<String>, Vec<String>) {
 }
 
 /// A Mach-O image, thin or universal, by its magic number.
-fn is_mach_o(path: &Path) -> bool {
-    let mut magic = [0u8; 4];
-    let read = std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic));
-    read.is_ok() && matches!(magic, [0xcf, 0xfa, 0xed, 0xfe] | [0xce, 0xfa, 0xed, 0xfe] | [0xfe, 0xed, 0xfa, 0xcf] | [0xfe, 0xed, 0xfa, 0xce] | [0xca, 0xfe, 0xba, 0xbe])
+fn is_mach_o_magic(magic: [u8; 4]) -> bool {
+    matches!(magic, [0xcf, 0xfa, 0xed, 0xfe] | [0xce, 0xfa, 0xed, 0xfe] | [0xfe, 0xed, 0xfa, 0xcf] | [0xfe, 0xed, 0xfa, 0xce] | [0xca, 0xfe, 0xba, 0xbe])
 }
 
 /// Variant names become a directory under the output directory and part of
@@ -827,12 +950,29 @@ fn dsym_of(exe: &Path) -> PathBuf {
 
 /// A build step's output exists: the step ran and wrote it. A step that
 /// exits 0 without writing `{out}` is a failure, not permission to read
-/// whatever an earlier run left there (#287).
-fn produced(step: &str, path: &Path) -> Result<()> {
-    if !path.is_file() {
+/// whatever an earlier run left there (#287). Asked of the directory held,
+/// not of the name.
+fn produced(step: &str, dir: &butterfly_ingest::fsauth::HeldDir, path: &Path) -> Result<()> {
+    if !dir.has_file(file_name(path)) {
         bail!("{step}: the command exited 0 but did not write {}. A custom command must write the file named by {{out}}.", path.display());
     }
     Ok(())
+}
+
+/// The output directory, opened through its anchor: a symlink on the way
+/// that was not there when it was anchored is refused by name.
+fn open_out(anchor: &butterfly_ingest::fsauth::Anchor) -> Result<butterfly_ingest::fsauth::HeldDir> {
+    anchor.open().map_err(|e| match butterfly_ingest::fsauth::symlink_at(&e) {
+        Some(at) if at == anchor.path() => {
+            anyhow::anyhow!("{} is a symlink; refusing to remove or write the build's outputs through it. Point out_dir at a directory of its own.", at.display())
+        }
+        Some(at) => anyhow::anyhow!(
+            "{}, above out_dir {}, is a symlink that was not there when the build began; refusing to remove or write the build's outputs through it.",
+            at.display(),
+            anchor.path().display()
+        ),
+        None => anyhow::anyhow!("opening {}, which the build keeps its outputs in, as a directory of its own: {e}", anchor.path().display()),
+    })
 }
 
 fn default_cc(kind: &str) -> String {
@@ -867,7 +1007,7 @@ mod tests {
         std::fs::create_dir_all(elsewhere.join("obj")).unwrap();
         std::fs::write(elsewhere.join("obj/precious"), "the attacker's target, never ours").unwrap();
 
-        let vdir = crate::output_subdir(&out, "O0").unwrap();
+        let vdir = crate::output_subdir(&butterfly_ingest::fsauth::HeldDir::open(&out).unwrap(), "O0").unwrap();
         std::fs::create_dir(out.join("O0/obj")).unwrap();
         std::fs::write(out.join("O0/obj/stale.o"), "an earlier run's object").unwrap();
         // the swap: the checked directory moves away, a link takes its name
@@ -879,6 +1019,32 @@ mod tests {
         assert!(!root.join("moved/obj/stale.o").exists(), "the directory that was checked is the one cleaned");
         assert!(root.join("moved/obj").is_dir(), "and its obj made afresh");
         let _ = obj;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `out` itself swapped for a link after it was held: the variant
+    /// directory is found, made and cleaned in the directory held, never in
+    /// the link's target (review of 30e4bed, where `output_subdir` went by
+    /// the name and cleaned the target's `O0`).
+    #[cfg(unix)]
+    #[test]
+    fn a_variant_directory_is_found_in_the_output_directory_held_not_where_its_name_leads() {
+        let root = butterfly_testsupport::scratch_dir("out-swap");
+        let out = root.join("out");
+        std::fs::create_dir(&out).unwrap();
+        let victim = root.join("victim");
+        std::fs::create_dir_all(victim.join("O0")).unwrap();
+        std::fs::write(victim.join("O0/keep.su"), "PRECIOUS").unwrap();
+        let held = butterfly_ingest::fsauth::HeldDir::open(&out).unwrap();
+        std::fs::rename(&out, root.join("out.real")).unwrap();
+        std::os::unix::fs::symlink(&victim, &out).unwrap();
+        for name in ["O0", "O1"] {
+            let v = crate::output_subdir(&held, name).unwrap();
+            crate::remove_output_in(&v, std::ffi::OsStr::new("keep.su")).unwrap();
+            assert!(root.join("out.real").join(name).is_dir(), "{name}");
+        }
+        assert_eq!(std::fs::read_to_string(victim.join("O0/keep.su")).unwrap(), "PRECIOUS");
+        assert!(!victim.join("O1").exists());
         let _ = std::fs::remove_dir_all(root);
     }
 

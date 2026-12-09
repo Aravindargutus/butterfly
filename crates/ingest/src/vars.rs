@@ -343,7 +343,7 @@ fn formed_address(m: &str, ops: &[String], base: Base) -> Option<i64> {
 /// inside an `if` is still a variable of that function, and stopping at the
 /// first block would drop it.
 pub fn declared(file: &object::File) -> anyhow::Result<std::collections::HashMap<u64, Vec<Declared>>> {
-    let (sections, endian, _) = crate::objectcode::dwarf_sections_of(file)?;
+    let (sections, endian, _) = crate::objectcode::dwarf_sections_of(file, false)?;
     let dwarf = sections.borrow(|section| gimli::EndianSlice::new(section, endian));
     declared_from_dwarf(&dwarf)
 }

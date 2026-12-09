@@ -223,10 +223,28 @@ enum Cmd {
     /// Check a build directory before ingesting it: is everything butterfly
     /// needs here, and if not, what should the build produce instead. Exit
     /// status 3 when something would make the evidence wrong rather than
-    /// merely thinner.
+    /// merely thinner. Give the coverage options the ingest will be given:
+    /// where the coverage comes from decides what the directory must hold.
     Doctor {
         /// The build directory that would be ingested.
         dir: PathBuf,
+        /// As `ingest --coverage`: the export to check instead of the
+        /// directory's own.
+        #[arg(long)]
+        coverage: Option<PathBuf>,
+        /// As `ingest --monarch-results`; read here only with
+        /// --monarch-profiles.
+        #[arg(long = "monarch-results")]
+        monarch_results: Option<PathBuf>,
+        /// As `ingest --monarch-profiles`: the run's profiles are the
+        /// coverage, so the directory must hold no export, and must hold the
+        /// instrumented binary the run executed.
+        #[arg(long = "monarch-profiles", requires = "monarch_results")]
+        monarch_profiles: Option<PathBuf>,
+        /// As `ingest --object-mcdc`: an export is then optional. The
+        /// campaign itself is checked by ingest.
+        #[arg(long = "object-mcdc")]
+        object_mcdc: Option<PathBuf>,
         /// Report the notes as well as the problems.
         #[arg(short, long)]
         verbose: bool,
@@ -1030,25 +1048,38 @@ fn main() -> Result<()> {
             config,
             out,
         } => {
-            let mut opts = match (dir, &monarch_profiles) {
-                // the run's profiles are the coverage, so the build directory
-                // need not hold an export (and must not, #20)
-                (Some(d), Some(_)) => {
-                    let (mut o, found) = butterfly_ingest::discover_artifacts(&d)?;
+            // The directory's export is the coverage unless --coverage names
+            // another. A directory without one is refused below only when
+            // nothing else gives the coverage: a Monarch run's profiles,
+            // beside which an export found here is kept so that ingest
+            // refuses the two together (#20), or object-code MC/DC.
+            let mut opts = match &dir {
+                Some(d) => {
+                    let (mut o, found) = butterfly_ingest::discover_artifacts(d)?;
                     if let Some(c) = found {
                         o.coverage_json = c;
                     }
                     o
                 }
-                (Some(d), None) => butterfly_ingest::discover(&d)?,
-                (None, _) => butterfly_ingest::IngestOptions::default(),
+                None => butterfly_ingest::IngestOptions::default(),
             };
             opts.monarch_profiles = monarch_profiles;
             if let Some(c) = coverage {
+                // beside a Monarch run's profiles an export is refused
+                // wherever it is: with --coverage naming another, the
+                // directory's is refused too, and both are named, as
+                // doctor names them (review of 30e4bed)
+                if opts.monarch_profiles.is_some() && !opts.coverage_json.as_os_str().is_empty() && opts.coverage_json != c {
+                    let (what, fix) = butterfly_ingest::preflight::monarch_export_conflict(&c, Some(&opts.coverage_json));
+                    anyhow::bail!("{what}: {fix}");
+                }
                 opts.coverage_json = c;
             }
             if !objects.is_empty() {
                 opts.objects = objects;
+                // the objects given replace the directory's: none of them
+                // was left out
+                opts.objects_left_out.clear();
             }
             if build_info.is_some() {
                 opts.build_info = build_info;
@@ -1086,7 +1117,11 @@ fn main() -> Result<()> {
                 opts.rustc_args = rustc_args;
             }
             if opts.coverage_json.as_os_str().is_empty() && opts.monarch_profiles.is_none() && opts.object_mcdc.is_none() {
-                anyhow::bail!("no coverage export given: pass a build directory or --coverage");
+                const ELSE: &str = "or take the coverage from a Monarch run (--monarch-profiles with --monarch-results), or object-code MC/DC alone (--object-mcdc)";
+                match &dir {
+                    Some(d) => anyhow::bail!("no coverage export in {}: build one there or give --coverage, {ELSE}", d.display()),
+                    None => anyhow::bail!("no coverage export given: pass a build directory or --coverage, {ELSE}"),
+                }
             }
             match &opts.monarch_profiles {
                 Some(p) => eprintln!("profiles : {}", p.display()),
@@ -1543,13 +1578,23 @@ fn main() -> Result<()> {
             // should be refused now, not after the build has run
             let serve_opts = if no_serve { None } else { Some(serve_options(net)?) };
             let total = if no_serve { 4 } else { 5 };
-            let build_dir = dir.join(&out_dir);
+            // Without a trailing `/` or `/.`: so spelt, a link there resolves
+            // to its target before any check sees it, and the outputs were
+            // written into the target (review of 23e46aa).
+            let build_dir: PathBuf = dir.join(&out_dir).components().collect();
+            // Anchored before the build: the directories above it that are
+            // there now are the ones chosen, links among them included, and
+            // whatever the build makes or replaces below them is opened
+            // after it refusing a link -- a link the build script put above
+            // the directory was followed (review of 30e4bed). `..` after a
+            // symlink is refused here.
+            let anchor = butterfly_ingest::fsauth::Anchor::new(&build_dir).with_context(|| format!("--out-dir {}", build_dir.display()))?;
             let mut rep = run::Report { phases: Vec::new() };
             // This run's outputs are this run's or absent. A build that fails
             // -- the case this command stops for as "nothing downstream would
             // be trustworthy" -- otherwise left the previous run's evidence
             // beside the new binaries, for `check` to accept (#287).
-            run::clear_outputs(&build_dir)?;
+            run::clear_outputs(&anchor)?;
 
             // 1. build
             if no_build {
@@ -1573,12 +1618,27 @@ fn main() -> Result<()> {
             // wrong from being produced at all, so a Wrong finding halts the
             // run unless the operator overrides it deliberately.
             run::heading(2, total, "doctor");
-            match std::fs::symlink_metadata(&build_dir) {
-                Ok(m) if m.file_type().is_symlink() => {
+            // The build may have made the directory a link, or one above
+            // it. Refused; and the directory checked is held open, and the
+            // outputs are written through it, so a link put there later
+            // cannot move them either. What is read by its name is checked
+            // to have come from it before anything is written.
+            let held = match anchor.open() {
+                Ok(held) => held,
+                Err(e) if butterfly_ingest::fsauth::symlink_at(&e).is_some_and(|at| at == build_dir) => {
                     anyhow::bail!("{} is a symlink; refusing to ingest or write outputs through a symlinked --out-dir", build_dir.display());
                 }
-                Ok(m) if m.is_dir() => {}
-                _ => {
+                Err(e) if butterfly_ingest::fsauth::symlink_at(&e).is_some() => {
+                    anyhow::bail!(
+                        "{}, above --out-dir {}, is a symlink that was not there before the build; refusing to ingest or write outputs through a symlinked --out-dir",
+                        butterfly_ingest::fsauth::symlink_at(&e).unwrap_or(&build_dir).display(),
+                        build_dir.display()
+                    );
+                }
+                Err(e) if !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                    return Err(e).with_context(|| format!("opening {} as a directory of its own (a symlink there is refused)", build_dir.display()));
+                }
+                Err(_) => {
                     // Reached mainly via --no-build. A bare ENOENT here would be
                     // the same unhelpful failure this command exists to replace.
                     rep.add_phase("doctor", false, format!("{} does not exist", build_dir.display()));
@@ -1593,7 +1653,7 @@ fn main() -> Result<()> {
                     }
                     std::process::exit(2);
                 }
-            }
+            };
             let findings = run::doctor(&build_dir, verbose, &mut rep)?;
             let wrong = findings.iter().filter(|f| f.level == butterfly_ingest::preflight::Level::Wrong).count();
             if wrong > 0 && !force {
@@ -1614,8 +1674,8 @@ fn main() -> Result<()> {
                 opts.config = Some(dir.join("butterfly.toml"));
             }
             let ev = butterfly_ingest::ingest(&opts)?;
-            let evidence_path = build_dir.join("evidence.json");
-            write_output(&evidence_path, serde_json::to_string(&ev)?.as_bytes())?;
+            run::still(&anchor, &held)?;
+            let evidence_path = publish_output(&held, "evidence.json", serde_json::to_string(&ev)?.as_bytes())?;
             eprintln!("wrote {}", evidence_path.display());
             let partial = ev.functions.iter().filter(|f| f.lines_covered < f.lines_total).count();
             // a function with no coverage record was not counted, which is
@@ -1644,8 +1704,8 @@ fn main() -> Result<()> {
             };
             let reqs = load_run_requirements(&evidence_path, requirements, opts.config.as_deref())?;
             let html = butterfly_view::report::render(&ev, &res, reqs.as_ref(), None);
-            let report_path = build_dir.join("report.html");
-            write_output(&report_path, html.as_bytes())?;
+            run::still(&anchor, &held)?;
+            let report_path = publish_output(&held, "report.html", html.as_bytes())?;
             eprintln!("wrote {}", report_path.display());
             let p = rep.add_phase("report", true, format!("{}", report_path.display()));
             match &from {
@@ -1661,6 +1721,8 @@ fn main() -> Result<()> {
                 return Ok(());
             };
             run::heading(5, total, "serve");
+            // served by its name: still the evidence just written
+            run::still(&anchor, &held)?;
             rep.add_phase("serve", true, format!("http://{}/", serve_opts.listen));
             eprint!("{}", rep.render());
             let rt = tokio::runtime::Runtime::new()?;
@@ -1673,8 +1735,23 @@ fn main() -> Result<()> {
             serve_opts.source_root.get_or_insert(dir.clone());
             rt.block_on(butterfly_view::serve(vec![evidence_path], res_path, serve_opts))
         }
-        Cmd::Doctor { dir, verbose } => {
-            let (opts, cov) = butterfly_ingest::discover_artifacts(&dir)?;
+        Cmd::Doctor { dir, coverage, monarch_results, monarch_profiles, object_mcdc, verbose } => {
+            use butterfly_ingest::preflight::Route;
+            let (opts, found) = butterfly_ingest::discover_artifacts(&dir)?;
+            // the directory's export, when --coverage names another: ingest
+            // refuses both beside a Monarch run's profiles
+            let also = found.clone().filter(|f| coverage.as_ref().is_some_and(|c| c != f));
+            // the export ingest would take: --coverage over the directory's
+            let cov = coverage.or(found);
+            let route = match (&monarch_profiles, &monarch_results) {
+                (Some(profiles), Some(results)) => {
+                    let binaries: Vec<PathBuf> = opts.instrumented_skipped.iter().map(|(b, _)| b.clone()).collect();
+                    let lim = butterfly_model::limits::Limits::from_env();
+                    Route::MonarchProfiles(butterfly_ingest::monarch_cov::check_binding(results, profiles, &binaries, &lim), also)
+                }
+                _ if object_mcdc.is_some() => Route::ObjectMcdc,
+                _ => Route::Export,
+            };
             // Read only the head of the export: enough to tell which producer
             // wrote it and whether it carries branch records, without pulling
             // a large file into memory to answer a yes/no question.
@@ -1712,11 +1789,17 @@ fn main() -> Result<()> {
                     }),
                 }
             });
-            let findings = butterfly_ingest::preflight::check(&dir, &opts.objects, &opts.instrumented_skipped, cov.as_deref(), cov_state, &opts.stack_usage);
+            let findings = butterfly_ingest::preflight::check_route(&dir, &opts.objects, &opts.instrumented_skipped, cov.as_deref(), cov_state, &opts.stack_usage, &route);
 
             println!("directory : {}", dir.display());
+            if let Some(p) = &monarch_profiles {
+                println!("profiles  : {}", p.display());
+            }
             if let Some(c) = &cov {
                 println!("coverage  : {}", c.display());
+            }
+            if let Some(d) = &object_mcdc {
+                println!("omcdc     : {}", d.display());
             }
             for o in &opts.objects {
                 println!("object    : {}", o.display());
@@ -2084,31 +2167,30 @@ fn write_output(path: &Path, bytes: &[u8]) -> Result<()> {
 /// not a symlink, and the build cleans it only through that descriptor: a
 /// swap of `parent/name` for a link after this check cannot redirect any of
 /// it (#343).
-pub(crate) fn output_subdir(parent: &Path, name: &str) -> Result<butterfly_ingest::fsauth::HeldDir> {
-    let dir = parent.join(name);
-    match std::fs::symlink_metadata(&dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("inspecting {}", dir.display())),
-        Ok(m) if m.file_type().is_symlink() => {
-            let target = std::fs::read_link(&dir).unwrap_or_default();
-            std::fs::remove_file(&dir).with_context(|| format!("removing the symlink {}", dir.display()))?;
+///
+/// Made and opened through the output directory held open, never by a path
+/// resolved again: `out` swapped for a link after its check had the variant
+/// directory found, cleaned and written in the link's target (review of
+/// 30e4bed).
+pub(crate) fn output_subdir(parent: &butterfly_ingest::fsauth::HeldDir, name: &str) -> Result<butterfly_ingest::fsauth::HeldDir> {
+    use butterfly_ingest::fsauth::Entry;
+    let n = std::ffi::OsStr::new(name);
+    let dir = parent.path().join(name);
+    match parent.entry(n).with_context(|| format!("inspecting {}", dir.display()))? {
+        Entry::Dir => {}
+        Entry::Absent => parent.mkdir(n).with_context(|| format!("creating {}", dir.display()))?,
+        Entry::Symlink(target) => {
+            parent.unlink(n).with_context(|| format!("removing the symlink {}", dir.display()))?;
             eprintln!("warning  : {} was a symlink to {} — it was REPLACED by a directory of its own, not followed; the target is untouched.", dir.display(), target.display());
+            parent.mkdir(n).with_context(|| format!("creating {}", dir.display()))?;
         }
-        Ok(m) if m.is_dir() => return hold_dir(&dir),
-        Ok(_) => anyhow::bail!("{} is not a directory; the build keeps its outputs there. Remove it if it is not wanted.", dir.display()),
+        Entry::Other => anyhow::bail!("{} is not a directory; the build keeps its outputs there. Remove it if it is not wanted.", dir.display()),
     }
-    std::fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    hold_dir(&dir)
+    parent.subdir(n).with_context(|| format!("opening {}, which the build keeps its outputs in, as a directory of its own (a symlink there is refused)", dir.display()))
 }
 
-/// Open the directory just checked or made, refusing it if it has been
-/// swapped for a link in the meantime.
-fn hold_dir(dir: &Path) -> Result<butterfly_ingest::fsauth::HeldDir> {
-    butterfly_ingest::fsauth::HeldDir::open(dir)
-        .with_context(|| format!("opening {}, which the build keeps its outputs in, as a directory of its own (a symlink there is refused)", dir.display()))
-}
-
-/// Remove an earlier run's ordinary output file at `path` before a step that
+/// Remove an earlier run's ordinary output file `name`, in a directory the
+/// build holds open and through its descriptor (#343), before a step that
 /// would write it (#287): a file or a symlink -- the link itself, never its
 /// target, and said out loud as [`write_output`] says it, since the operator
 /// may have put it there on purpose. A directory here is NOT an output this
@@ -2117,31 +2199,6 @@ fn hold_dir(dir: &Path) -> Result<butterfly_ingest::fsauth::HeldDir> {
 /// pre-existing directory colliding with an expected file name is the
 /// operator's, not ours (#287 review). Absent is fine; the point is only that
 /// no earlier *file* is there afterwards.
-pub(crate) fn remove_output(path: &Path) -> Result<()> {
-    let r = match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => Err(e),
-        Ok(m) if m.file_type().is_symlink() => {
-            let target = std::fs::read_link(path).unwrap_or_default();
-            let r = std::fs::remove_file(path);
-            if r.is_ok() {
-                eprintln!("warning  : {} was a symlink to {} — it was REMOVED, not followed; the target is untouched.", path.display(), target.display());
-            }
-            r
-        }
-        Ok(m) if m.is_dir() => {
-            anyhow::bail!(
-                "{} is a directory where an ordinary output file was expected. An earlier run, or something else, put it there; refusing to remove it and everything inside. Remove it yourself if it is not wanted.",
-                path.display()
-            )
-        }
-        Ok(_) => std::fs::remove_file(path),
-    };
-    r.with_context(|| format!("removing {} left by an earlier run", path.display()))
-}
-
-/// [`remove_output`] for `name` in a directory the build holds open, through
-/// its descriptor (#343).
 pub(crate) fn remove_output_in(dir: &butterfly_ingest::fsauth::HeldDir, name: &std::ffi::OsStr) -> Result<()> {
     use butterfly_ingest::fsauth::Entry;
     let path = dir.path().join(name);
@@ -2190,6 +2247,21 @@ pub(crate) fn remove_output_dir_in(dir: &butterfly_ingest::fsauth::HeldDir, name
         Ok(Entry::Other) => dir.unlink(name),
     };
     r.with_context(|| format!("removing {} left by an earlier run", path.display()))
+}
+
+/// Publish an output in a directory held open (`run`'s): atomically and
+/// through its descriptor, so a link put where the directory was cannot move
+/// the write, and a link at `name` is replaced, not written through. The
+/// path it is at, for the messages and the commands after.
+fn publish_output(dir: &butterfly_ingest::fsauth::HeldDir, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let name = std::ffi::OsStr::new(name);
+    let path = dir.path().join(name);
+    let was = dir.entry(name).with_context(|| format!("inspecting {}", path.display()))?;
+    dir.publish(name, bytes).with_context(|| format!("writing {}", path.display()))?;
+    if let butterfly_ingest::fsauth::Entry::Symlink(target) = was {
+        replaced_warning(&path, &target);
+    }
+    Ok(path)
 }
 
 fn replaced_warning(path: &Path, target: &Path) {
@@ -2461,7 +2533,7 @@ fn load_report_requirements(evidence: &std::path::Path, given: Option<PathBuf>) 
 
 #[cfg(test)]
 mod cleanup_tests {
-    use super::{remove_output, remove_output_dir_in, remove_output_in};
+    use super::{remove_output_dir_in, remove_output_in};
     use butterfly_ingest::fsauth::HeldDir;
     use std::ffi::OsStr;
     use std::fs;
@@ -2472,17 +2544,19 @@ mod cleanup_tests {
     }
 
     /// A directory sitting where an ordinary output file is expected is the
-    /// operator's, not ours: remove_output refuses it and leaves it and its
-    /// contents intact, rather than recursively erasing them (#287 review).
+    /// operator's, not ours: remove_output_in refuses it and leaves it and
+    /// its contents intact, rather than recursively erasing them (#287
+    /// review).
     #[test]
-    fn remove_output_refuses_a_directory_and_preserves_its_contents() {
+    fn remove_output_in_refuses_a_directory_and_preserves_its_contents() {
         let d = scratch("refuse-dir");
         let collide = d.join("coverage.json"); // a file name, but a dir is here
         fs::create_dir(&collide).unwrap();
         let inside = collide.join("precious.txt");
         fs::write(&inside, b"keep me").unwrap();
 
-        let err = remove_output(&collide).unwrap_err();
+        let held = HeldDir::open(&d).unwrap();
+        let err = remove_output_in(&held, OsStr::new("coverage.json")).unwrap_err();
         assert!(format!("{err:#}").contains("directory"), "the refusal names the cause: {err:#}");
         assert!(collide.is_dir(), "the directory is left in place");
         assert_eq!(fs::read(&inside).unwrap(), b"keep me", "its contents are untouched");
@@ -2492,14 +2566,15 @@ mod cleanup_tests {
     /// The ordinary case still works: a file (and a symlink) at the path is
     /// removed so the next write is not confused with an earlier run's.
     #[test]
-    fn remove_output_removes_a_file() {
+    fn remove_output_in_removes_a_file() {
         let d = scratch("remove-file");
         let f = d.join("evidence.json");
         fs::write(&f, b"old").unwrap();
-        remove_output(&f).unwrap();
+        let held = HeldDir::open(&d).unwrap();
+        remove_output_in(&held, OsStr::new("evidence.json")).unwrap();
         assert!(!f.exists(), "the file is gone");
         // absent is fine
-        remove_output(&f).unwrap();
+        remove_output_in(&held, OsStr::new("evidence.json")).unwrap();
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -2519,10 +2594,10 @@ mod cleanup_tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// The held-directory form of remove_output keeps its rules: a file goes,
-    /// a symlink goes as itself, a directory is refused and kept.
+    /// A file goes, a symlink goes as itself and its target is untouched, a
+    /// directory is refused and kept.
     #[test]
-    fn remove_output_in_keeps_the_rules_of_remove_output() {
+    fn remove_output_in_removes_a_link_as_itself() {
         let d = scratch("remove-in");
         let outside = scratch("remove-in-outside");
         fs::write(outside.join("target"), b"keep").unwrap();
