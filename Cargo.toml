@@ -28,6 +28,9 @@ sha2 = "0.10"
 sha1-checked = "0.10"
 rustc-demangle = "0.1"
 cpp_demangle = "0.4"
+# The trace add-on's JUnit adapter: a read-only XML tree, with no unsafe
+# code, and no DTD or external entity unless asked.
+roxmltree = "0.21"
 axum = "0.7"
 # `sync` and `time` bound the viewer's expensive routes -- a semaphore and
 # timeouts (#67). Both were already compiled in through hyper and axum; this

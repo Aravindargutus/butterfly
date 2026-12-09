@@ -6,8 +6,16 @@
 //! Every obligation that applies to an item gets exactly one outcome. The
 //! YAML-only obligations are decided here. The ones that need evidence or
 //! results (`O-LLR-CODE`, `O-TC-RUN`, `O-TP-RUN`, `O-CODE-REQ`) are asked of
-//! an [`Evidence`]; with none given -- all T1 has -- they are *not checked*,
+//! an [`Evidence`]: [`crate::code`] answers for the code, and
+//! [`crate::results`] for the runs. With none given they are *not checked*,
 //! with the reason, and never shown as a pass.
+//!
+//! A *declared* outcome is one Butterfly cannot check: a requirement
+//! verified by review or analysis (`O-REQ-OTHER`), or a failed execution an
+//! approved waiver covers (`O-TC-RUN`, `O-TP-RUN`, §8.3). `release` accepts
+//! the first only for the obligations in `accept_declared`. The second
+//! arises only where the profile sets `accept_waivers`, and is accepted
+//! there: that setting is the acceptance.
 //!
 //! # Which items carry obligations
 //!
@@ -134,7 +142,13 @@ fn fails(cfg: &Config, profile: Profile, obligation: Obligation, setting: Settin
     match outcome {
         Outcome::Gap => true,
         Outcome::NotChecked => profile == Profile::Release,
-        Outcome::Declared => profile == Profile::Release && !cfg.profile_settings(profile).accept_declared.contains(&obligation),
+        Outcome::Declared => {
+            let s = cfg.profile_settings(profile);
+            // a run is declared only by a waiver, and only where the profile
+            // accepts waivers (§8.3)
+            let waived = matches!(obligation, Obligation::TcRun | Obligation::TpRun) && s.accept_waivers;
+            profile == Profile::Release && !waived && !s.accept_declared.contains(&obligation)
+        }
         Outcome::Satisfied | Outcome::NotApplicable => false,
     }
 }

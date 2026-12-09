@@ -37,6 +37,16 @@
 //! obligations = { "O-HLR-DOWN" = "required" }
 //! accept_declared = ["O-REQ-OTHER"]
 //! accept_waivers = false
+//!
+//! [trace.results]             # test results (§8.4); Monarch's come in the evidence
+//! junit = [{ report = "out/junit.xml", manifest = "out/run.json" }]
+//! generic = ["out/results.jsonl"]
+//!
+//! [trace.procedures.implicit] # a procedure that is a script (§8.5)
+//! id = "TP-VERIFY"
+//! script = "tools/verify.sh"
+//! implements = ["TC-1"]
+//! executes = [{ test = { adapter = "junit", id = "suite::t1" }, cases = ["TC-1"] }]
 //! ```
 
 use crate::model::{Class, Kind, Level, Obligation, Profile, Setting};
@@ -58,6 +68,45 @@ pub enum CodeLink {
 pub enum Retries {
     All,
     Last,
+}
+
+/// A JUnit report, and the run manifest that says which build it ran
+/// (§8.4). Without the manifest the report is bound to no build.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct JunitInput {
+    pub report: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<String>,
+}
+
+/// `[trace.results]`: the result inputs, each a path relative to the
+/// configuration's directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ResultInputs {
+    pub junit: Vec<JunitInput>,
+    /// `butterfly-results/1` files.
+    pub generic: Vec<String>,
+}
+
+/// One execution of an implicit procedure.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ImplicitExecute {
+    pub adapter: String,
+    pub test: String,
+    pub cases: Vec<String>,
+}
+
+/// `[trace.procedures.implicit]` (§8.5): a procedure that is a script and
+/// not a record. Its version is the script's SHA-256; the cases it
+/// implements and the tests it executes are declared here, as a record
+/// would declare them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Implicit {
+    pub id: String,
+    /// Relative to the configuration's directory.
+    pub script: String,
+    pub implements: Vec<String>,
+    pub executes: Vec<ImplicitExecute>,
 }
 
 /// One named entry of `[trace.files]`.
@@ -127,6 +176,33 @@ pub struct Config {
     pub status: BTreeMap<String, Class>,
     pub development: ProfileSettings,
     pub release: ProfileSettings,
+    /// What claim paths are relative to (§7.2): `[trace] source_root`,
+    /// resolved against `root`. Default: `root` itself.
+    pub source_root: PathBuf,
+    /// `source_root` as written, for the configuration's digest: where the
+    /// project sits on this machine is not part of what it says.
+    pub source_root_written: Option<String>,
+    /// Source paths, relative to `source_root`, that are not airborne code
+    /// -- a test harness -- and so owe no requirement (`O-CODE-REQ`).
+    pub exclude: Vec<String>,
+    /// Role-labelled tag patterns (§7.3).
+    pub tags: Tags,
+    /// The result inputs (§8.4).
+    pub results: ResultInputs,
+    /// The implicit procedure, when the project has one (§8.5).
+    pub implicit: Option<Implicit>,
+}
+
+/// `[trace.tags]`: which source comments implement a requirement and which
+/// verify one. Kept apart from `[requirements].patterns`, whose readers
+/// treat every tag as implementing (§3).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Tags {
+    pub implements: Vec<String>,
+    pub verifies: Vec<String>,
+    /// Comment lines scanned above a function for its header tags, as
+    /// ingest scans them.
+    pub lookback: usize,
 }
 
 impl Config {
@@ -139,6 +215,42 @@ impl Config {
 
     pub fn class_of(&self, status: &str) -> Class {
         self.status.get(status).copied().unwrap_or(Class::Unknown)
+    }
+
+    /// The effective configuration -- every setting, defaults filled in --
+    /// as one canonical JSON value (§9.2): what a sidecar's configuration
+    /// digest is taken over. Locations on this machine are not in it; what
+    /// the project wrote is.
+    pub fn effective(&self) -> serde_json::Value {
+        let profile = |p: &ProfileSettings| {
+            serde_json::json!({
+                "obligations": p.obligations.iter().map(|(o, s)| (o.id().to_string(), serde_json::to_value(s).unwrap_or_default())).collect::<BTreeMap<_, _>>(),
+                "acceptDeclared": p.accept_declared.iter().map(|o| o.id()).collect::<Vec<_>>(),
+                "acceptWaivers": p.accept_waivers,
+            })
+        };
+        serde_json::json!({
+            "level": self.level.name(),
+            "defaultProfile": self.profile.name(),
+            "codeLink": self.code_link,
+            "retries": self.retries,
+            "files": self.files,
+            "containers": self.containers,
+            "ids": self.ids,
+            "status": self.status.iter().map(|(k, c)| (k.clone(), c.name())).collect::<BTreeMap<_, _>>(),
+            "profiles": { "development": profile(&self.development), "release": profile(&self.release) },
+            "sourceRoot": self.source_root_written,
+            "exclude": self.exclude,
+            "tags": self.tags,
+            "results": self.results,
+            "implicit": self.implicit,
+        })
+    }
+
+    /// The SHA-256 of [`Config::effective`], in hex.
+    pub fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(serde_json::to_vec(&self.effective()).unwrap_or_default()))
     }
 }
 
@@ -166,6 +278,71 @@ struct Raw {
     status: RawStatus,
     #[serde(default)]
     profile: BTreeMap<String, toml::Value>,
+    source_root: Option<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    #[serde(default)]
+    tags: RawTags,
+    #[serde(default)]
+    results: RawResults,
+    #[serde(default)]
+    procedures: RawProcedures,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawResults {
+    #[serde(default)]
+    junit: Vec<RawJunit>,
+    #[serde(default)]
+    generic: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawJunit {
+    report: String,
+    manifest: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawProcedures {
+    implicit: Option<RawImplicit>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawImplicit {
+    id: String,
+    script: String,
+    #[serde(default)]
+    implements: Vec<String>,
+    #[serde(default)]
+    executes: Vec<RawExecute>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawExecute {
+    test: RawTest,
+    #[serde(default)]
+    cases: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTest {
+    adapter: String,
+    id: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawTags {
+    implements: Option<Vec<String>>,
+    verifies: Option<Vec<String>>,
+    lookback: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -362,7 +539,96 @@ pub fn parse(text: &str, path: &Path) -> Result<Option<Config>, String> {
     }
 
     let root = path.parent().map(Path::to_path_buf).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| PathBuf::from("."));
-    Ok(Some(Config { path: path.to_path_buf(), root, level, profile, code_link, retries, files, containers, ids, status, development, release }))
+
+    let source_root = match raw.source_root.as_deref() {
+        None => root.clone(),
+        Some(s) if s.trim().is_empty() => return Err(format!("{shown}: [trace] source_root is empty; leave it out to use this file's directory")),
+        Some(s) if Path::new(s).is_absolute() => return Err(format!("{shown}: [trace] source_root {s:?} is absolute; write it relative to this file's directory")),
+        Some(s) => root.join(s),
+    };
+    for g in &raw.exclude {
+        crate::glob::check_match(g).map_err(|e| format!("{shown}: [trace] exclude: {e}"))?;
+    }
+    let t = raw.tags;
+    let tags = Tags {
+        implements: t.implements.unwrap_or_else(|| vec![r"@satisfies\s+([A-Za-z0-9_.:/-]+)".into()]),
+        verifies: t.verifies.unwrap_or_else(|| vec![r"@verifies\s+([A-Za-z0-9_.:/-]+)".into()]),
+        lookback: t.lookback.unwrap_or(30),
+    };
+    for (role, list) in [("implements", &tags.implements), ("verifies", &tags.verifies)] {
+        for p in list {
+            regex::Regex::new(p).map_err(|e| format!("{shown}: [trace.tags] {role}: pattern {p:?}: {e}"))?;
+        }
+    }
+    // Result inputs and the implicit procedure's script are the project's
+    // own files, named relative to this one; one named twice would be read
+    // as two runs.
+    let relative = |what: &str, s: &str| -> Result<(), String> {
+        if s.trim().is_empty() {
+            Err(format!("{shown}: {what} is empty"))
+        } else if Path::new(s).is_absolute() {
+            Err(format!("{shown}: {what} {s:?} is absolute; write it relative to this file's directory"))
+        } else {
+            Ok(())
+        }
+    };
+    let mut results = ResultInputs::default();
+    let mut named: Vec<&str> = Vec::new();
+    for j in &raw.results.junit {
+        relative("[trace.results] junit report", &j.report)?;
+        if let Some(m) = &j.manifest {
+            relative("[trace.results] junit manifest", m)?;
+            named.push(m);
+        }
+        named.push(&j.report);
+        results.junit.push(JunitInput { report: j.report.clone(), manifest: j.manifest.clone() });
+    }
+    for g in &raw.results.generic {
+        relative("[trace.results] generic", g)?;
+        named.push(g);
+        results.generic.push(g.clone());
+    }
+    for (i, n) in named.iter().enumerate() {
+        if named[..i].contains(n) {
+            return Err(format!("{shown}: [trace.results] names {n:?} twice"));
+        }
+    }
+    let implicit = match raw.procedures.implicit {
+        None => None,
+        Some(i) => {
+            if i.id.trim().is_empty() {
+                return Err(format!("{shown}: [trace.procedures.implicit] id is empty"));
+            }
+            relative("[trace.procedures.implicit] script", &i.script)?;
+            Some(Implicit {
+                id: i.id.trim().to_string(),
+                script: i.script,
+                implements: i.implements,
+                executes: i.executes.into_iter().map(|e| ImplicitExecute { adapter: e.test.adapter, test: e.test.id, cases: e.cases }).collect(),
+            })
+        }
+    };
+
+    Ok(Some(Config {
+        path: path.to_path_buf(),
+        root,
+        level,
+        profile,
+        code_link,
+        retries,
+        files,
+        containers,
+        ids,
+        status,
+        development,
+        release,
+        source_root,
+        source_root_written: raw.source_root,
+        exclude: raw.exclude,
+        tags,
+        results,
+        implicit,
+    }))
 }
 
 fn strings(v: &[&str]) -> Vec<String> {

@@ -364,6 +364,25 @@ enum Cmd {
         /// the build and deliberately carries no coverage to regress against
         #[arg(long, value_name = "PRIOR_EVIDENCE")]
         no_regression: Option<PathBuf>,
+        /// A trace sidecar (`butterfly trace build`) to gate on, against this
+        /// evidence, under --trace-config and --trace-profile: a stale
+        /// sidecar, or a current one whose check fails, is a breach. Opt-in:
+        /// no sidecar is ever found by itself, and nothing it records chooses
+        /// what it is checked against
+        #[arg(long, value_name = "TRACE_JSON")]
+        trace: Option<PathBuf>,
+        /// The variant the evidence stands for, compared with the one the
+        /// sidecar was built for
+        #[arg(long, requires = "trace")]
+        trace_variant: Option<String>,
+        /// The butterfly.toml holding the `[trace]` section the sidecar is
+        /// checked against. Default: butterfly.toml
+        #[arg(long, requires = "trace")]
+        trace_config: Option<PathBuf>,
+        /// The profile the sidecar is checked under: development or release.
+        /// Default: `[trace] default_profile`, else development
+        #[arg(long, requires = "trace")]
+        trace_profile: Option<String>,
         /// Machine-readable breaches on stdout
         #[arg(long)]
         json: bool,
@@ -400,9 +419,11 @@ enum Cmd {
 enum TraceCmd {
     /// Check every record and link, and give each obligation an outcome
     /// under a profile and the configured software level. Exit status 3 when
-    /// a record, link or profile error is found or a required obligation
-    /// fails. Evidence- and result-based obligations are reported as not
-    /// checked.
+    /// an error is found or a required obligation fails. With `--evidence`,
+    /// the code obligations are decided from the evidence, and the run
+    /// obligations from the test results bound to its build: the Monarch
+    /// results it holds, and the inputs `[trace.results]` names. Without
+    /// it, both are reported as not checked.
     Check {
         /// The butterfly.toml holding the `[trace]` section; its globs are
         /// resolved against its own directory.
@@ -411,9 +432,79 @@ enum TraceCmd {
         /// development or release. Default: `[trace] default_profile`, else development.
         #[arg(long)]
         profile: Option<String>,
+        /// A Butterfly evidence file: the code obligations are decided from
+        /// its functions and the source it embeds, and a test result counts
+        /// only when it is bound to the build this evidence analysed.
+        /// Without one they are reported as not checked.
+        #[arg(long)]
+        evidence: Option<PathBuf>,
         /// The whole report as JSON on stdout instead of the summary.
         #[arg(long)]
         json: bool,
+    },
+    /// Print the version of every test case and procedure: the SHA-256 of
+    /// what each record says, and of an implicit procedure's script. A test
+    /// run records these (in its run manifest, or the header of a
+    /// `butterfly-results/1` file) so that a result is credited only to the
+    /// version it ran.
+    Digests {
+        /// The butterfly.toml holding the `[trace]` section.
+        #[arg(long, default_value = "butterfly.toml")]
+        config: PathBuf,
+        /// As JSON: `{"case_versions": {...}, "procedure_versions": {...}}`,
+        /// the two maps as a run manifest holds them.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the check against an evidence file and record it, bound to every
+    /// input that can change it, in a trace sidecar (`butterfly-trace/1`).
+    /// Nothing reads a sidecar unless it is given one by path, and every
+    /// consumer checks first that it is still current.
+    Build {
+        /// The butterfly.toml holding the `[trace]` section.
+        #[arg(long, default_value = "butterfly.toml")]
+        config: PathBuf,
+        /// development or release. Default: `[trace] default_profile`, else development.
+        #[arg(long)]
+        profile: Option<String>,
+        /// The evidence the trace is about.
+        #[arg(long)]
+        evidence: PathBuf,
+        /// The variant that evidence stands for, when there are several.
+        #[arg(long)]
+        variant: Option<String>,
+        /// Where to write the sidecar.
+        #[arg(short, long, default_value = "trace.json")]
+        out: PathBuf,
+    },
+    /// Write the trace data of a current sidecar as CSV, JSON or HTML. A
+    /// sidecar that is no longer current -- any input changed, or its
+    /// recorded result is not what its inputs give -- is refused, with the
+    /// reasons, and nothing is written (exit 3).
+    Export {
+        /// The sidecar, from `trace build`.
+        #[arg(long)]
+        trace: PathBuf,
+        /// The evidence it is to be current against.
+        #[arg(long)]
+        evidence: PathBuf,
+        /// The variant that evidence stands for, when there are several.
+        #[arg(long)]
+        variant: Option<String>,
+        /// The butterfly.toml holding the `[trace]` section the sidecar is
+        /// checked against.
+        #[arg(long, default_value = "butterfly.toml")]
+        config: PathBuf,
+        /// The profile it is checked under: development or release. Default:
+        /// `[trace] default_profile`, else development.
+        #[arg(long)]
+        profile: Option<String>,
+        /// csv, json or html.
+        #[arg(long, value_parser = ["csv", "json", "html"])]
+        format: String,
+        /// Where to write it. Default: standard output.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -703,6 +794,37 @@ fn expand_test_exports(given: &[PathBuf]) -> Result<Vec<PathBuf>> {
 /// entry points cannot be made to allocate a hostile file's full size before
 /// it is parsed or validated. One budget per command, which for these
 /// single-evidence commands is one evidence load (review of #5).
+/// The `[trace]` configuration at `path`, read from its canonical location
+/// -- so a result recorded through one spelling of the path compares equal
+/// to one recomputed through another -- and the profile to use: `profile`
+/// when given, else the configuration's `default_profile`.
+fn trace_config_at(path: &std::path::Path, profile: Option<&str>) -> Result<(butterfly_trace::config::Config, butterfly_trace::model::Profile)> {
+    let canonical = path.canonicalize().map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    let cfg = butterfly_trace::config::load(&canonical)
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .ok_or_else(|| anyhow::anyhow!("{}: no [trace] section. Trace is opt-in: add [trace] with a level and [trace.files] to use it", path.display()))?;
+    let profile = match profile {
+        None => cfg.profile,
+        Some(p) => butterfly_trace::model::Profile::parse(p).ok_or_else(|| anyhow::anyhow!("--profile {p:?} is not a profile; the profiles are development and release"))?,
+    };
+    Ok((cfg, profile))
+}
+
+/// An evidence file for trace, read and refused when inconsistent exactly as
+/// `claims` reads one: its text (whose digest a sidecar records) and itself.
+fn trace_evidence(path: &std::path::Path) -> Result<(String, butterfly_model::Evidence)> {
+    let text = read_evidence_text(path)?;
+    let ev: butterfly_model::Evidence = serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("{}: not an evidence file — {e}", path.display()))?;
+    ev.validate().map_err(|e| anyhow::anyhow!("{}: inconsistent evidence — {e}", path.display()))?;
+    ev.check_summary_derivation().map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    Ok((text, ev))
+}
+
+/// This Butterfly, as a sidecar names the tool that built it.
+fn trace_tool() -> String {
+    format!("butterfly {}", version_and_build())
+}
+
 fn read_evidence_text(path: &std::path::Path) -> Result<String> {
     let lim = butterfly_model::limits::Limits::from_env();
     butterfly_model::limits::read_bounded_string(path, butterfly_model::limits::Kind::Evidence, &lim).map_err(|e| anyhow::anyhow!("{e}"))
@@ -1198,6 +1320,10 @@ fn main() -> Result<()> {
             max_requirements_without_passing_test,
             max_failed_requirements,
             no_regression,
+            trace,
+            trace_variant,
+            trace_config,
+            trace_profile,
             json,
         } => {
             let text = read_evidence_text(&evidence)?;
@@ -1296,6 +1422,7 @@ fn main() -> Result<()> {
                 && !require_test_results
                 && max_requirements_without_passing_test.is_none()
                 && max_failed_requirements.is_none()
+                && trace.is_none()
             {
                 eprintln!("note     : no thresholds given; nothing is gated");
             }
@@ -1323,6 +1450,26 @@ fn main() -> Result<()> {
                 let (prior_res, _) = if no_resolutions { (butterfly_model::Resolutions::default(), None) } else { load_resolutions(pp, &prior, None)? };
                 notes = butterfly_ingest::gate::comparison_notes(&ev, &res, &prior, &prior_res);
                 breaches.extend(butterfly_ingest::gate::regressions(&ev, &res, &prior, &prior_res));
+            }
+            if let Some(tp) = &trace {
+                // The sidecar is believed only if it is current against this
+                // evidence, under the operator's configuration and profile
+                // (§9.3); what it records is compared, never used to choose.
+                // A stale sidecar is a breach under either profile: this is a
+                // gate, and a stale trace has no verdict to pass on (`trace
+                // check` is the tool for a trace still being written).
+                let side = butterfly_trace::sidecar::load(tp).map_err(|e| anyhow::anyhow!("{e}"))?;
+                let config = trace_config.clone().unwrap_or_else(|| PathBuf::from("butterfly.toml"));
+                let (cfg, profile) = trace_config_at(&config, trace_profile.as_deref())?;
+                let cur = butterfly_trace::sidecar::currency(&side, &cfg, profile, &evidence, &text, &ev, trace_variant.as_deref(), &trace_tool());
+                let breach = |message: String| butterfly_ingest::gate::Breach { kind: "trace".into(), message, function: None };
+                match cur.report() {
+                    None => breaches.push(breach(format!("{} is stale: {}", tp.display(), cur.reasons.join("; ")))),
+                    Some(rep) if rep.exit != 0 => {
+                        breaches.push(breach(format!("the trace fails under {}: {} errors, {} failed obligations", profile.name(), rep.errors, rep.failed_obligations)))
+                    }
+                    Some(rep) => eprintln!("trace    current; passes under {} ({} satisfied, {} not checked)", profile.name(), rep.counts.satisfied, rep.counts.not_checked),
+                }
             }
 
             if json {
@@ -1589,17 +1736,13 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Trace { cmd: TraceCmd::Check { config, profile, json } } => {
-            let cfg = butterfly_trace::config::load(&config)
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .ok_or_else(|| anyhow::anyhow!("{}: no [trace] section. Trace is opt-in: add [trace] with a level and [trace.files] to use it", config.display()))?;
-            let profile = match profile.as_deref() {
-                None => cfg.profile,
-                Some(p) => {
-                    butterfly_trace::model::Profile::parse(p).ok_or_else(|| anyhow::anyhow!("--profile {p:?} is not a profile; the profiles are development and release"))?
-                }
+        Cmd::Trace { cmd: TraceCmd::Check { config, profile, evidence, json } } => {
+            let (cfg, profile) = trace_config_at(&config, profile.as_deref())?;
+            let ev = match &evidence {
+                None => None,
+                Some(path) => Some(trace_evidence(path)?.1),
             };
-            let rep = butterfly_trace::check::run(&cfg, profile, &butterfly_trace::obligations::NoEvidence);
+            let rep = butterfly_trace::check::run_on(&cfg, profile, ev.as_ref()).map_err(|e| anyhow::anyhow!("{e}"))?;
             {
                 use std::io::Write as _;
                 let out = if json { serde_json::to_string_pretty(&rep)? + "\n" } else { butterfly_trace::check::render(&rep) };
@@ -1608,6 +1751,95 @@ fn main() -> Result<()> {
             }
             if rep.exit != 0 {
                 std::process::exit(rep.exit);
+            }
+            Ok(())
+        }
+        Cmd::Trace { cmd: TraceCmd::Digests { config, json } } => {
+            let (cfg, profile) = trace_config_at(&config, None)?;
+            let set = butterfly_trace::records::load(&cfg, profile);
+            let digests = butterfly_trace::results::digests(&set);
+            let out = if json {
+                serde_json::to_string_pretty(&digests)? + "\n"
+            } else {
+                let mut s = String::new();
+                for (title, map) in [("case_versions", &digests.case_versions), ("procedure_versions", &digests.procedure_versions)] {
+                    s.push_str(title);
+                    s.push('\n');
+                    let width = map.keys().map(String::len).max().unwrap_or(0);
+                    for (id, sha) in map {
+                        s.push_str(&format!("  {id:<width$}  {sha}\n"));
+                    }
+                }
+                s
+            };
+            {
+                use std::io::Write as _;
+                let _ = std::io::stdout().lock().write_all(out.as_bytes());
+            }
+            // The digests are of the records as read. A record that is in
+            // error may not be the one a later check credits.
+            let errors = set.findings.iter().filter(|f| f.severity == butterfly_trace::finding::Severity::Error).count();
+            if errors > 0 {
+                eprintln!("note: the trace records have {errors} error(s); `butterfly trace check` lists them");
+            }
+            Ok(())
+        }
+        Cmd::Trace { cmd: TraceCmd::Build { config, profile, evidence, variant, out } } => {
+            let (cfg, profile) = trace_config_at(&config, profile.as_deref())?;
+            let (text, ev) = trace_evidence(&evidence)?;
+            let (side, rep) = butterfly_trace::sidecar::build(&cfg, profile, &evidence, &text, &ev, variant.as_deref(), &trace_tool()).map_err(|e| anyhow::anyhow!("{e}"))?;
+            write_output(&out, (serde_json::to_string_pretty(&side)? + "\n").as_bytes())?;
+            let c = &rep.counts;
+            eprintln!(
+                "wrote {}: {} satisfied · {} declared · {} gaps · {} not checked · {} not applicable; the check {} under {}",
+                out.display(),
+                c.satisfied,
+                c.declared,
+                c.gap,
+                c.not_checked,
+                c.not_applicable,
+                if rep.exit == 0 { "passes" } else { "fails" },
+                profile.name()
+            );
+            Ok(())
+        }
+        Cmd::Trace { cmd: TraceCmd::Export { trace, evidence, variant, config, profile, format, out } } => {
+            let side = butterfly_trace::sidecar::load(&trace).map_err(|e| anyhow::anyhow!("{e}"))?;
+            // the operator's configuration and profile: the sidecar's are
+            // compared with them, never used in their place
+            let (cfg, profile) = trace_config_at(&config, profile.as_deref())?;
+            let (text, ev) = trace_evidence(&evidence)?;
+            let tool = trace_tool();
+            let cur = butterfly_trace::sidecar::currency(&side, &cfg, profile, &evidence, &text, &ev, variant.as_deref(), &tool);
+            let (Some(rep), Some(binding)) = (cur.report(), cur.binding.as_ref()) else {
+                eprintln!("{} is stale, so it is not exported:", trace.display());
+                for r in &cur.reasons {
+                    eprintln!("  - {r}");
+                }
+                std::process::exit(3);
+            };
+            let checked = butterfly_trace::export::Checked { binding, recorded_by: &side.tool, checked_by: &tool };
+            let body = match format.as_str() {
+                "csv" => butterfly_trace::export::csv(rep),
+                "json" => serde_json::to_string_pretty(&butterfly_trace::export::json(&side, &checked, rep))? + "\n",
+                _ => butterfly_trace::export::html(&side, &checked, rep),
+            };
+            match out {
+                Some(p) => {
+                    write_output(&p, body.as_bytes())?;
+                    eprintln!("wrote {}", p.display());
+                }
+                None => {
+                    // A reader that stops early (`| head`) has what it asked
+                    // for; any other failure to write is a truncated export,
+                    // and fails as one.
+                    use std::io::Write as _;
+                    let mut stdout = std::io::stdout().lock();
+                    match stdout.write_all(body.as_bytes()).and_then(|()| stdout.flush()) {
+                        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                        r => r.context("writing the export to standard output")?,
+                    }
+                }
             }
             Ok(())
         }

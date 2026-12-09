@@ -89,6 +89,17 @@ fn is_wild(component: &str) -> bool {
 
 /// Is `pattern` a glob this module accepts?
 pub fn check(pattern: &str) -> Result<(), String> {
+    check_as(pattern, false)
+}
+
+/// Is `pattern` one [`matches`] accepts? As [`check`], except that it may end
+/// in `**` -- "everything below" -- since it is matched against paths
+/// already known rather than walked to find files.
+pub fn check_match(pattern: &str) -> Result<(), String> {
+    check_as(pattern, true)
+}
+
+fn check_as(pattern: &str, trailing_double_star: bool) -> Result<(), String> {
     if pattern.trim().is_empty() {
         return Err("an empty glob".into());
     }
@@ -114,7 +125,7 @@ pub fn check(pattern: &str) -> Result<(), String> {
         }
         seen_wild |= is_wild(c);
     }
-    if pattern.split('/').next_back() == Some("**") {
+    if !trailing_double_star && pattern.split('/').next_back() == Some("**") {
         return Err(format!("glob {pattern:?} ends in `**`; name the files, for example `**/*.yaml`"));
     }
     Ok(())
@@ -131,6 +142,31 @@ fn component_re(c: &str) -> Regex {
     }
     r.push('$');
     Regex::new(&r).expect("an escaped component is a valid regex")
+}
+
+/// Does `path` (relative, written with `/`) match `pattern`?
+///
+/// For patterns matched against paths already known -- `[trace] exclude`
+/// against the evidence's source files -- rather than walked. Same syntax
+/// as the walk: `*` and `?` within a component, `**` for any number of
+/// whole components, or at the end for everything below. `pattern` must
+/// pass [`check_match`].
+pub fn matches(pattern: &str, path: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('/').collect();
+    let mut r = String::from("^");
+    for (i, c) in parts.iter().enumerate() {
+        if *c == "**" {
+            r.push_str(if i + 1 == parts.len() { ".+" } else { "(?:[^/]+/)*" });
+            continue;
+        }
+        let body = component_re(c).as_str().trim_start_matches('^').trim_end_matches('$').to_string();
+        r.push_str(&body);
+        if i + 1 < parts.len() {
+            r.push('/');
+        }
+    }
+    r.push('$');
+    Regex::new(&r).is_ok_and(|re| re.is_match(path))
 }
 
 /// Nothing is there: the one failure that is an empty match.
@@ -524,6 +560,25 @@ mod tests {
         assert!(paths(ex(&d, "a.yaml/*.yaml")).is_empty(), "below a file nothing exists");
         assert!(paths(ex(&d, "*/missing/x.yaml")).is_empty());
         assert!(paths(ex(&d, "*/nothing.yaml")).is_empty());
+    }
+
+    #[test]
+    fn a_pattern_matches_a_known_path_as_the_walk_would() {
+        assert!(matches("src/tests.c", "src/tests.c"));
+        assert!(!matches("src/tests.c", "lib/src/tests.c"));
+        assert!(matches("tests/**/*.c", "tests/a.c"));
+        assert!(matches("tests/**/*.c", "tests/x/y/a.c"));
+        assert!(!matches("tests/**/*.c", "src/tests/a.c"));
+        assert!(matches("**/test_*.c", "a/b/test_x.c"));
+        assert!(matches("**/test_*.c", "test_x.c"));
+        assert!(!matches("*.c", "a/b.c"), "* stays within a component");
+        assert!(matches("src/?.c", "src/a.c"));
+        // a trailing ** is everything below, and only below
+        assert!(check("tests/**").is_err() && check_match("tests/**").is_ok());
+        assert!(matches("tests/**", "tests/t.c"));
+        assert!(matches("tests/**", "tests/a/b.c"));
+        assert!(!matches("tests/**", "tests"));
+        assert!(!matches("tests/**", "src/tests/t.c"));
     }
 
     #[test]

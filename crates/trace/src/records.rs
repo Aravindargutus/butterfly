@@ -9,6 +9,16 @@
 //! they name. Nothing is skipped in silence: each thing that cannot be read
 //! as a record is a finding.
 //!
+//! A test case and a procedure each carry a **version** (§8.1): the SHA-256
+//! of what the record says, written one way whatever its layout. A run
+//! records the versions it ran, and a result counts only for the version
+//! that stands today.
+//!
+//! Two things that are not records in a file are read here too:
+//! - the **implicit procedure** of `[trace.procedures.implicit]` (§8.5),
+//!   which becomes an active procedure whose version is its script's digest;
+//! - the **waiver register** (§8.3), the files of `[trace.files] waivers`.
+//!
 //! Codes this module adds to the draft-3 catalogue, for cases the catalogue
 //! does not name:
 //! - `TR-I-12` a file, document, container or entry that is not shaped as a
@@ -20,8 +30,9 @@ use crate::config::{Config, FileGroup};
 use crate::finding::{Finding, Severity};
 use crate::model::{Class, Kind, Profile};
 use crate::yaml::{self, Node, Value};
-use butterfly_model::limits::Limits;
+use butterfly_model::limits::{self, Limits};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The family a container holds (§5.1).
@@ -105,6 +116,43 @@ pub struct Record {
     /// `traceability.tests`: likewise.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub test_claims: Vec<String>,
+    /// A test case's or a procedure's version (§8.1): the SHA-256 of what
+    /// the record says. For an implicit procedure, of its script's digest
+    /// and what it declares.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The script an implicit procedure is (§8.5). Absent on a record read
+    /// from a file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub implicit: Option<ImplicitScript>,
+}
+
+/// The script an implicit procedure is (§8.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ImplicitScript {
+    /// Relative to the configuration.
+    pub script: String,
+    /// Its SHA-256, when it could be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+/// An approved waiver of a failed execution (§8.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Waiver {
+    pub id: String,
+    /// The execution it waives: the run, the adapter and the test.
+    pub run: String,
+    pub adapter: String,
+    pub test: String,
+    /// The cases it waives that execution for.
+    pub cases: Vec<Ref>,
+    pub problem_report: String,
+    pub approved_by: String,
+    pub date: String,
+    pub file: String,
+    pub line: usize,
 }
 
 /// What one glob of `[trace.files]` matched.
@@ -122,6 +170,8 @@ pub struct Set {
     pub records: Vec<Record>,
     pub matched: Vec<Matched>,
     pub findings: Vec<Finding>,
+    /// The waiver register (§8.3).
+    pub waivers: Vec<Waiver>,
     index: HashMap<String, usize>,
 }
 
@@ -131,8 +181,8 @@ impl Set {
     }
 }
 
-/// The waiver register is a T2 input: its globs are expanded and checked
-/// like the others (`TR-I-09`), but its files are not read as records.
+/// The waiver register (§8.3): its globs are expanded and checked like the
+/// others (`TR-I-09`), and its files hold waivers, not records.
 pub const WAIVERS: &str = "waivers";
 
 /// Read and validate every record the configuration names.
@@ -149,6 +199,7 @@ pub fn load_observed(cfg: &Config, profile: Profile, observe: &mut dyn FnMut(cra
     // letter case on a case-insensitive disk) is read once: identified by the
     // object read, and taken as named whole if any glob names it so.
     let mut files: BTreeMap<(u64, u64), crate::glob::Found> = BTreeMap::new();
+    let mut waiver_files: BTreeSet<(u64, u64)> = BTreeSet::new();
     for FileGroup { name, globs, required } in &cfg.files {
         for g in globs {
             let found = match crate::glob::expand_observed(&cfg.root, g, &limits, observe) {
@@ -170,6 +221,11 @@ pub fn load_observed(cfg: &Config, profile: Profile, observe: &mut dyn FnMut(cra
             }
             set.matched.push(Matched { group: name.clone(), glob: g.clone(), required: *required, files: found.iter().map(|f| f.path.clone()).collect() });
             if name == WAIVERS {
+                for f in found {
+                    if waiver_files.insert(f.id) {
+                        read_waivers(&f.path, f.text, &mut set);
+                    }
+                }
                 continue;
             }
             for f in found {
@@ -187,8 +243,256 @@ pub fn load_observed(cfg: &Config, profile: Profile, observe: &mut dyn FnMut(cra
     for f in files {
         read_file(cfg, &f.path, f.text, &mut set);
     }
+    implicit_procedure(cfg, &limits, &mut set);
     validate_links(profile, &mut set);
     set
+}
+
+fn sha(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// A value written one way whatever its layout: scalars trimmed, a
+/// mapping's keys in order, a list in the order written.
+fn canonical(n: Option<&Node>, out: &mut String) {
+    let quoted = |s: &str| serde_json::to_string(s).unwrap_or_default();
+    match n.map(|n| &n.value) {
+        None | Some(Value::Null) => out.push_str("null"),
+        Some(Value::Text(t)) => out.push_str(&quoted(t.trim())),
+        Some(Value::List(items)) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canonical(Some(item), out);
+            }
+            out.push(']');
+        }
+        Some(Value::Map(m)) => {
+            let mut keys: Vec<&(String, Node)> = m.iter().collect();
+            keys.sort_by(|a, b| a.0.cmp(&b.0));
+            out.push('{');
+            for (i, (k, v)) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&quoted(k));
+                out.push(':');
+                canonical(Some(v), out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// The version of a test case or a procedure (§8.1): the SHA-256 of its ID,
+/// the fields §5.2 defines for its kind, and its links. Its status, any
+/// other field, comments and layout are not part of it: approving a case
+/// does not change what it tests.
+fn version(kind: Kind, id: &str, item: &Node, links: &[Ref], executes: &[Execute]) -> Option<String> {
+    let (fields, link): (&[&str], &str) = match kind {
+        Kind::TestCase => (&["purpose", "inputs", "conditions", "expected", "pass_criteria", "category", "robustness"], "verifies"),
+        Kind::TestProcedure => (&["steps", "environment", "evaluation"], "implements"),
+        _ => return None,
+    };
+    let mut s = format!("{}\n{}\n", kind.name(), quoted(id));
+    for f in fields {
+        s.push_str(f);
+        s.push('=');
+        canonical(item.get(f), &mut s);
+        s.push('\n');
+    }
+    s.push_str(&linked(link, links, (kind == Kind::TestProcedure).then_some(executes)));
+    Some(sha(s.as_bytes()))
+}
+
+fn quoted(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_default()
+}
+
+/// A record's links, written one way: the IDs of a link in order, each
+/// once, and a procedure's executions in order, each with its adapter, its
+/// test and its cases.
+fn linked(link: &str, links: &[Ref], executes: Option<&[Execute]>) -> String {
+    let listed = |ids: &mut Vec<&str>| {
+        ids.sort_unstable();
+        ids.dedup();
+        format!("[{}]", ids.iter().map(|i| quoted(i)).collect::<Vec<_>>().join(","))
+    };
+    let mut s = format!("{link}={}\n", listed(&mut links.iter().map(|r| r.id.as_str()).collect()));
+    if let Some(executes) = executes {
+        let mut entries: Vec<String> = executes
+            .iter()
+            .map(|e| {
+                format!(
+                    "[{},{},{}]",
+                    quoted(e.adapter.as_deref().unwrap_or("")),
+                    quoted(e.test.as_deref().unwrap_or("")),
+                    listed(&mut e.cases.iter().map(|c| c.id.as_str()).collect())
+                )
+            })
+            .collect();
+        entries.sort_unstable();
+        s.push_str(&format!("executes=[{}]\n", entries.join(",")));
+    }
+    s
+}
+
+/// The implicit procedure (§8.5), as the active procedure it declares
+/// itself to be.
+///
+/// Its version is the SHA-256 of its script's digest and of what it
+/// declares: the cases it implements and the tests it executes. A record's
+/// version covers its links, and this procedure's links are its
+/// declaration: a result of `suite::t1` when the procedure said that test
+/// exercises one case is not a result of the procedure that now says it
+/// exercises two.
+fn implicit_procedure(cfg: &Config, limits: &Limits, set: &mut Set) {
+    let Some(imp) = &cfg.implicit else { return };
+    let file = cfg.path.file_name().map_or_else(|| "butterfly.toml".to_string(), |n| n.to_string_lossy().into_owned());
+    let id = imp.id.as_str();
+    let what = "[trace.procedures.implicit]";
+    let mut f = |code: &'static str, msg: String| set.findings.push(Finding::error(code, msg).on(id).in_file(&file));
+    if !id.starts_with(cfg.ids.prefix(Kind::TestProcedure)) {
+        f("TR-I-02", format!("{what} {id}: the ID of a test procedure starts with {:?} ([trace.ids])", cfg.ids.prefix(Kind::TestProcedure)));
+    }
+    if imp.implements.is_empty() {
+        f("TR-I-03", format!("{what} {id}: `implements` is required: the test cases this procedure was developed from"));
+    }
+    if imp.executes.is_empty() {
+        f("TR-I-03", format!("{what} {id}: `executes` is required: the tests it runs, each with the cases it exercises"));
+    }
+    for e in &imp.executes {
+        if e.test.trim().is_empty() {
+            f("TR-I-03", format!("{what} {id}: each `executes` entry names its test as `test = {{ adapter, id }}`"));
+        }
+        if e.cases.is_empty() {
+            f("TR-I-03", format!("{what} {id}: each `executes` entry lists the cases it exercises in `cases`"));
+        }
+        if !crate::results::ADAPTERS.contains(&e.adapter.as_str()) {
+            f("TR-I-13", format!("{what} {id}: adapter {:?} is not one of {}", e.adapter, crate::results::ADAPTERS.join(", ")));
+        }
+    }
+    let script = match limits::read_bounded(&cfg.root.join(&imp.script), limits::Kind::Auxiliary, limits) {
+        Ok(bytes) => Some(sha(&bytes)),
+        Err(e) => {
+            f("TR-I-12", format!("{what} {id}: its script {} cannot be read, so the procedure has no version: {e}", imp.script));
+            None
+        }
+    };
+    if let Some(&first) = set.index.get(id) {
+        let r = &set.records[first];
+        let (at, line) = (r.file.clone(), r.line);
+        f("TR-I-01", format!("{id} is defined twice: first at {at}:{line}; {what} is not read"));
+        return;
+    }
+    let refs = |ids: &[String]| ids.iter().map(|i| Ref { id: i.trim().to_string(), line: 1 }).collect::<Vec<_>>();
+    let implements = refs(&imp.implements);
+    let executes: Vec<Execute> = imp
+        .executes
+        .iter()
+        .map(|e| Execute { adapter: Some(e.adapter.clone()), test: Some(e.test.trim().to_string()).filter(|t| !t.is_empty()), cases: refs(&e.cases), line: 1 })
+        .collect();
+    let version =
+        script.as_ref().map(|digest| sha(format!("implicit test procedure\n{}\nscript={digest}\n{}", quoted(id), linked("implements", &implements, Some(&executes))).as_bytes()));
+    set.index.insert(id.to_string(), set.records.len());
+    set.records.push(Record {
+        id: id.to_string(),
+        kind: Some(Kind::TestProcedure),
+        derived: false,
+        status: Some("implicit".to_string()),
+        class: Class::Active,
+        file,
+        line: 1,
+        text: None,
+        rationale: None,
+        verification_method: Vec::new(),
+        verified_by: None,
+        category: None,
+        parents: Vec::new(),
+        verifies: Vec::new(),
+        implements,
+        executes,
+        code_claims: Vec::new(),
+        test_claims: Vec::new(),
+        version,
+        implicit: Some(ImplicitScript { script: imp.script.clone(), sha256: script }),
+    });
+}
+
+/// A waiver register (§8.3): a list of waivers, or a mapping whose
+/// `waivers` key holds one. A waiver that lacks a field is not read, and
+/// neither is a key a register does not have: both say so.
+fn read_waivers(rel: &str, text: Result<String, String>, set: &mut Set) {
+    let docs = match text.and_then(|t| yaml::parse(&t, rel)) {
+        Ok(d) => d,
+        Err(e) => return set.findings.push(Finding::error("TR-I-12", e).in_file(rel)),
+    };
+    for doc in docs {
+        let items = match &doc.value {
+            Value::List(items) => items.as_slice(),
+            Value::Map(keys) => {
+                // a misspelt `waivers` would otherwise drop its waivers in silence
+                for (key, value) in keys.iter().filter(|(key, _)| key != WAIVERS) {
+                    set.findings.push(Finding::error("TR-I-10", format!("unknown key `{key}` in a waiver register, which holds `{WAIVERS}`")).at(rel, value.line));
+                }
+                match doc.get(WAIVERS).map(|w| &w.value) {
+                    Some(Value::List(items)) => items.as_slice(),
+                    Some(Value::Null) => &[],
+                    _ => {
+                        set.findings.push(
+                            Finding::error("TR-I-12", format!("{rel}: a waiver register is a list of waivers, or a mapping whose `waivers` key holds one")).at(rel, doc.line),
+                        );
+                        continue;
+                    }
+                }
+            }
+            _ => {
+                set.findings.push(Finding::error("TR-I-12", format!("{rel}: a waiver register is a list of waivers, not {}", doc.kind())).at(rel, doc.line));
+                continue;
+            }
+        };
+        for (n, item) in items.iter().enumerate() {
+            let Some(id) = item.get("id").and_then(Node::text).map(str::to_string) else {
+                set.findings.push(Finding::error("TR-I-03", format!("waiver {} has no `id`", n + 1)).at(rel, item.line));
+                continue;
+            };
+            let execution = item.get("execution");
+            let field = |from: Option<&Node>, name: &str| from.and_then(|f| f.get(name)).and_then(Node::text).map(str::to_string);
+            let mut missing: Vec<&str> = Vec::new();
+            let mut take = |value: Option<String>, name: &'static str| {
+                if value.is_none() {
+                    missing.push(name);
+                }
+                value.unwrap_or_default()
+            };
+            let run = take(field(execution, "run"), "execution.run");
+            let adapter = take(field(execution, "adapter"), "execution.adapter");
+            let test = take(field(execution, "test"), "execution.test");
+            let problem_report = take(field(Some(item), "problem_report"), "problem_report");
+            let approved_by = take(field(Some(item), "approved_by"), "approved_by");
+            let date = take(field(Some(item), "date"), "date");
+            // each case once, as first written
+            let mut cases = refs(item.get("cases")).unwrap_or_default();
+            let mut seen = BTreeSet::new();
+            cases.retain(|c| seen.insert(c.id.clone()));
+            if cases.is_empty() {
+                missing.push("cases");
+            }
+            if !missing.is_empty() {
+                set.findings.push(Finding::error("TR-I-03", format!("waiver {id} is not read: it lacks {}", missing.join(", "))).on(&id).at(rel, item.line));
+                continue;
+            }
+            if let Some(first) = set.waivers.iter().find(|w| w.id == id) {
+                set.findings.push(
+                    Finding::error("TR-I-01", format!("waiver {id} is defined twice: first at {}:{}; this one is not read", first.file, first.line)).on(&id).at(rel, item.line),
+                );
+                continue;
+            }
+            set.waivers.push(Waiver { id, run, adapter, test, cases, problem_report, approved_by, date, file: rel.to_string(), line: item.line });
+        }
+    }
 }
 
 fn read_file(cfg: &Config, rel: &str, text: Result<String, String>, set: &mut Set) {
@@ -449,6 +753,7 @@ fn read_record(cfg: &Config, family: Family, rel: &str, n: usize, item: &Node, o
         _ => None,
     };
 
+    let version = kind.and_then(|k| version(k, &id, item, if k == Kind::TestCase { &verifies } else { &implements }, &executes));
     let record = Record {
         id: id.clone(),
         kind,
@@ -468,6 +773,8 @@ fn read_record(cfg: &Config, family: Family, rel: &str, n: usize, item: &Node, o
         executes,
         code_claims,
         test_claims,
+        version,
+        implicit: None,
     };
 
     // A tombstone needs only its id, type and status (§5.2).
@@ -607,6 +914,11 @@ fn check_fields(r: &Record, k: Kind, item: &Node, f: &mut dyn FnMut(&'static str
             for e in &r.executes {
                 if e.adapter.is_none() || e.test.is_none() {
                     f("TR-I-03", format!("{id}: each `executes` entry names its test as `test: {{ adapter, id }}`"), e.line);
+                }
+                // a misspelt adapter would never be given a result, and stay
+                // not checked for ever
+                if let Some(a) = e.adapter.as_deref().filter(|a| !crate::results::ADAPTERS.contains(a)) {
+                    f("TR-I-13", format!("{id}: adapter {a:?} is not one of {}", crate::results::ADAPTERS.join(", ")), e.line);
                 }
                 if e.cases.is_empty() {
                     f("TR-I-03", format!("{id}: each `executes` entry lists the cases it exercises in `cases`"), e.line);

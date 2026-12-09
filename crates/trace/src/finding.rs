@@ -20,7 +20,8 @@ pub struct Finding {
     /// The record it is about, when it is about one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    /// The file, relative to the configuration's directory.
+    /// The file: a record file relative to the configuration's directory;
+    /// for a finding about code, a source file relative to the source root.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

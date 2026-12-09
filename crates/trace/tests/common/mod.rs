@@ -116,6 +116,14 @@ pub fn tp(id: &str, cases: &[&str]) -> String {
     s
 }
 
+/// A waiver of `adapter:test` as it failed in `run`, for `cases` (§8.3).
+pub fn waiver(id: &str, run: &str, adapter: &str, test: &str, cases: &[&str]) -> String {
+    format!(
+        "- id: {id}\n  execution: {{ run: {run}, adapter: {adapter}, test: {test} }}\n  cases: [{}]\n  problem_report: PR-7\n  approved_by: the QA lead\n  date: 2026-12-01\n",
+        cases.join(", ")
+    )
+}
+
 pub fn reqs(items: &[String]) -> String {
     format!("requirements:\n{}", items.concat())
 }

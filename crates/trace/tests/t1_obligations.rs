@@ -6,7 +6,7 @@
 
 mod common;
 use butterfly_trace::check;
-use butterfly_trace::model::{Outcome, Profile, Setting};
+use butterfly_trace::model::{Obligation, Outcome, Profile, Setting};
 use common::*;
 
 fn complete() -> std::path::PathBuf {
@@ -429,6 +429,47 @@ fn a_procedure_that_implements_a_case_but_does_not_execute_it_opens_the_case() {
     assert_eq!(row(&r, "O-TC-RUN", "TC-LIM-SET-R").outcome, Outcome::Satisfied);
     let r = run(&d, Profile::Development);
     assert_eq!(row(&r, "O-TC-RUN", "TC-LIM-SET-N").outcome, Outcome::Gap, "no results needed to see it");
+}
+
+/// Stands in for results in which every execution failed and was waived:
+/// what `O-TC-RUN` and `O-TP-RUN` come to under a profile that accepts
+/// waivers (§8.3), decided here by the same engine and exit rule.
+struct Waived;
+
+impl butterfly_trace::obligations::Evidence for Waived {
+    fn outcome(&self, o: Obligation, _: &str) -> Option<(Outcome, String)> {
+        Some(match o {
+            Obligation::TcRun | Obligation::TpRun => (Outcome::Declared, "waived: W-1".into()),
+            _ => (Outcome::Satisfied, "bound and passed (test stand-in)".into()),
+        })
+    }
+    fn functions(&self) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
+}
+
+#[test]
+fn a_declared_run_fails_release_unless_the_profile_accepts_waivers() {
+    let fails = |extra: &str, profile: Profile| {
+        let r = run_with(&hlrs_no_llrs(extra, "D"), profile, &Waived);
+        let (case, procedure) = (row(&r, "O-TC-RUN", "TC-1N"), row(&r, "O-TP-RUN", "TP-1"));
+        assert_eq!((case.outcome, case.reason.as_str(), procedure.outcome), (Outcome::Declared, "waived: W-1", Outcome::Declared));
+        (case.fails, procedure.fails, r.exit)
+    };
+    assert_eq!(fails("", Profile::Release), (true, true, 3), "release accepts no waiver unless told to");
+    assert_eq!(fails("[trace.profile.release]\naccept_waivers = true\n", Profile::Release), (false, false, 0));
+    assert_eq!(
+        fails("[trace.profile.release]\naccept_declared = [\"O-TC-RUN\", \"O-TP-RUN\"]\n", Profile::Release),
+        (false, false, 0),
+        "accept_declared names them as it names any obligation"
+    );
+    assert_eq!(fails("", Profile::Development), (false, false, 0), "development accepts every declared outcome");
+
+    // accepting waivers accepts no other declared outcome
+    let analysis = hlr("HLR-1", "SYS-1", "approved").replace("[test]", "[analysis]") + "    verified_by: SVR-12 rev C\n";
+    let strict = format!("{}[trace.profile.release]\naccept_declared = []\naccept_waivers = true\n", toml("C"));
+    let d = project(&strict, &[("r.yaml", &reqs(&[sys("SYS-1"), analysis]))]);
+    assert!(row(&run(&d, Profile::Release), "O-REQ-OTHER", "HLR-1").fails);
 }
 
 /// Review of 23c9bba: a case waiting on a planned procedure is not run yet,
