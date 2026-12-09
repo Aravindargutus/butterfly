@@ -753,9 +753,12 @@ impl<'a> Reader<'a> {
 /// each with whether it is part of a literal. A line whose code begins
 /// with `#` is an attribute's, or in C a directive's, unless it is
 /// attributes (`#[...]`, `#![...]`) with code after them, as
-/// `#[inline] fn g() {}`; the last attribute may run on to the next line.
-/// A bracket in a literal is the literal's, as the lexer read it.
-fn rust_code(code: &[(u8, bool)]) -> bool {
+/// `#[inline] fn g() {}`. `open` is the depth of brackets of an attribute
+/// still open at the line's start, and is left as it stands at its end: the
+/// lines an attribute runs on over are the attribute's too, up to code after
+/// its last bracket. A bracket in a literal is the literal's, as the lexer
+/// read it.
+fn rust_code(code: &[(u8, bool)], open: &mut usize) -> bool {
     let at = |i: usize| code.get(i).filter(|(_, lit)| !lit).map(|&(c, _)| c);
     let skip_space = |i: &mut usize| {
         while code.get(*i).is_some_and(|(c, lit)| !lit && c.is_ascii_whitespace()) {
@@ -763,50 +766,45 @@ fn rust_code(code: &[(u8, bool)]) -> bool {
         }
     };
     let mut i = 0;
-    skip_space(&mut i);
-    if i == code.len() {
-        return false;
-    }
-    if at(i) != Some(b'#') {
-        return true;
-    }
     let mut first = true;
     loop {
-        i += 1; // the `#`
-        if at(i) == Some(b'!') {
-            i += 1;
-        }
-        skip_space(&mut i);
-        if at(i) != Some(b'[') {
-            // not an attribute: a directive's line, or code after attributes
-            return !first;
+        if *open == 0 {
+            skip_space(&mut i);
+            if i == code.len() {
+                return false;
+            }
+            if at(i) != Some(b'#') {
+                // code, after attributes or with none before it
+                return true;
+            }
+            i += 1; // the `#`
+            if at(i) == Some(b'!') {
+                i += 1;
+            }
+            skip_space(&mut i);
+            if at(i) != Some(b'[') {
+                // not an attribute: a directive's line, or code after attributes
+                return !first;
+            }
         }
         first = false;
         // to the bracket that closes it
-        let mut depth = 0usize;
         while i < code.len() {
             let c = at(i);
             i += 1;
             match c {
-                Some(b'[') => depth += 1,
-                Some(b']') => {
-                    depth -= 1;
-                    if depth == 0 {
+                Some(b'[') => *open += 1,
+                Some(b']') if *open > 0 => {
+                    *open -= 1;
+                    if *open == 0 {
                         break;
                     }
                 }
                 _ => {}
             }
         }
-        if depth > 0 {
+        if *open > 0 {
             return false; // it runs on past this line
-        }
-        skip_space(&mut i);
-        if i == code.len() {
-            return false;
-        }
-        if at(i) != Some(b'#') {
-            return true;
         }
     }
 }
@@ -818,13 +816,15 @@ fn outcome(text: &str, lines: &[String], starts: &[usize], lexed: &Lexed, rust: 
     for &(s, e) in &lexed.directives {
         in_directive[s.min(b.len())..e.min(b.len())].fill(true);
     }
+    // an attribute still open, from one line to the next
+    let mut open = 0usize;
     let blocks = starts
         .iter()
         .zip(lines)
         .map(|(&s, line)| {
             let mut code = (s..s + line.len()).filter(|&k| lexed.code[k]);
             if rust {
-                rust_code(&code.map(|k| (b[k], lexed.literal[k])).collect::<Vec<_>>())
+                rust_code(&code.map(|k| (b[k], lexed.literal[k])).collect::<Vec<_>>(), &mut open)
             } else {
                 code.any(|k| !in_directive[k])
             }
@@ -1255,9 +1255,16 @@ mod tests {
         // and in Rust one with code after its attributes is code
         assert_eq!(blocks("#[inline] fn g() {}\nfn f() {}"), [true, true]);
         assert_eq!(blocks("#[allow(dead_code)] const X: i32 = 1;\nfn f() {}"), [true, true]);
-        // attributes alone, several, inner, with a bracket in a string, a
-        // comment after them, or running on to the next line, are not
-        assert_eq!(blocks("#[a] #![b] #[doc = \"]\"] // c\n#[cfg(any(\n  x))]\nfn f() {}"), [false, false, true, true]);
+        // attributes alone, several, inner, with a bracket in a string or a
+        // comment after them, are not
+        assert_eq!(blocks("#[a] #![b] #[doc = \"]\"] // c\nfn f() {}"), [false, true]);
+        // in Rust neither are the lines an attribute runs on over, up to code
+        // after it; but in C the directive ends with its line, and what
+        // follows is code, so the line blocks as it does under any reading
+        let src = "#[cfg(any(\n  a,\n  b))]\n#[inline] #[cfg(x\n)] fn g() {}\nfn f() {}";
+        assert_eq!(one_reading(src, RUST).1, [false, false, false, false, true, true]);
+        assert_eq!(one_reading(src, C).1, [false, true, true, false, true, true]);
+        assert_eq!(blocks(src), [false, true, true, false, true, true]);
         assert_eq!(blocks("#[a = ']'] #[b]\nfn f() {}"), [false, true]);
         // a raw string is read as the lexer reads it: no escape, and its
         // quotes and brackets are its own
