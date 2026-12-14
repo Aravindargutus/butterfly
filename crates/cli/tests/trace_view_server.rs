@@ -238,7 +238,11 @@ fn the_configurations_own_directory_is_never_served_even_where_a_finding_names_i
     std::fs::write(d.join("butterfly.toml"), toml).unwrap();
     let (c, _, e) = bf(&d, &["trace", "build", "--evidence", "evidence.json"]);
     assert!(matches!(c, Some(0 | 3)), "{e}");
-    let link = d.with_file_name(format!("{}-link", d.file_name().unwrap().to_str().unwrap()));
+    // named so that its path does not hold the project's: where the
+    // temporary directory resolves as it is given (Linux's /tmp), a link
+    // named `<project>-link` begins with the project's path, and the given
+    // path the server is meant to show would read as the one it must not
+    let link = d.with_file_name(format!("link-{}", d.file_name().unwrap().to_str().unwrap()));
     std::os::unix::fs::symlink(&d, &link).unwrap();
     let home = d.canonicalize().unwrap().display().to_string();
     let shown = link.display().to_string();
