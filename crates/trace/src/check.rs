@@ -31,6 +31,23 @@ pub struct Counts {
     pub not_applicable: usize,
 }
 
+impl Counts {
+    /// How many of `rows` have each outcome.
+    pub fn of<'a>(rows: impl IntoIterator<Item = &'a Row>) -> Counts {
+        let mut counts = Counts::default();
+        for r in rows {
+            match r.outcome {
+                Outcome::Satisfied => counts.satisfied += 1,
+                Outcome::Declared => counts.declared += 1,
+                Outcome::Gap => counts.gap += 1,
+                Outcome::NotChecked => counts.not_checked += 1,
+                Outcome::NotApplicable => counts.not_applicable += 1,
+            }
+        }
+        counts
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -70,6 +87,12 @@ pub struct Report {
     pub warnings: usize,
     pub failed_obligations: usize,
     pub exit: i32,
+    /// The analysed functions `O-CODE-REQ` was decided for, each with the
+    /// evidence's id for it, when evidence was given: what lets the trace
+    /// view find the function an obligation is about. Never serialized, so
+    /// the JSON report and what a sidecar records are unchanged by it.
+    #[serde(skip)]
+    pub functions: Vec<crate::code::FunctionItem>,
 }
 
 /// Run the check under `profile`, with `evidence` deciding what needs it.
@@ -122,7 +145,10 @@ pub fn run_on(cfg: &Config, profile: Profile, evidence: Option<&butterfly_model:
     let mut decided = results::decide(cfg, profile, &set, evidence);
     let (mut findings, edges) = code.as_ref().map_or_else(Default::default, |c| (c.findings.clone(), c.edges.clone()));
     findings.append(&mut decided.findings);
-    Ok(report(cfg, profile, set, &Both { code: code.as_ref(), results: &decided }, findings, edges, decided.clone()))
+    let functions = code.as_ref().map(|c| c.items.clone()).unwrap_or_default();
+    let mut rep = report(cfg, profile, set, &Both { code: code.as_ref(), results: &decided }, findings, edges, decided.clone());
+    rep.functions = functions;
+    Ok(rep)
 }
 
 /// The report for `set`, with `evidence` deciding what needs evidence,
@@ -157,16 +183,7 @@ fn report(cfg: &Config, profile: Profile, set: records::Set, evidence: &dyn Evid
         }
     }
     let rows = obligations::evaluate(cfg, profile, &set, evidence);
-    let mut counts = Counts::default();
-    for r in &rows {
-        match r.outcome {
-            Outcome::Satisfied => counts.satisfied += 1,
-            Outcome::Declared => counts.declared += 1,
-            Outcome::Gap => counts.gap += 1,
-            Outcome::NotChecked => counts.not_checked += 1,
-            Outcome::NotApplicable => counts.not_applicable += 1,
-        }
-    }
+    let counts = Counts::of(&rows);
     let errors = findings.iter().filter(|f| f.severity == Severity::Error).count();
     let warnings = findings.len() - errors;
     let failed = rows.iter().filter(|r| r.fails).count();
@@ -188,6 +205,7 @@ fn report(cfg: &Config, profile: Profile, set: records::Set, evidence: &dyn Evid
         warnings,
         failed_obligations: failed,
         exit,
+        functions: Vec::new(),
     }
 }
 

@@ -4,12 +4,12 @@
 //! The requirements × tests matrix (#42), against the per-test example.
 //!
 //! Most cases run only when examples/c-per-test has been built and are
-//! skipped otherwise; the last one is synthetic and always runs.
+//! skipped otherwise; the synthetic ones always run.
 
 mod common;
 
 use butterfly_model::reqmatrix;
-use butterfly_model::{Evidence, TestRun};
+use butterfly_model::{Evidence, Function, LineCov, SourceFile, TestRun};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -175,4 +175,53 @@ fn the_reviews_two_line_reproduction_reports_no_test_and_one_open_line() {
     // test claims it, so this requirement is unverified -- 0 of 1.
     assert_eq!(row.lines_covered, 0);
     assert!(m.requirements_without_tests.iter().any(|r| r == "REQ-LINE-2"), "and it is listed as implemented-but-unverified");
+}
+
+/// Two functions `f` (REQ-F) and `g` on line 1 of one file, and a test
+/// that entered `entered`; `g` claims `g_req` when given.
+fn shared_line(entered: Vec<usize>, g_req: Option<&str>, per_test: bool) -> reqmatrix::ReqRow {
+    let fun = |id: usize, name: &str, req: Option<&str>, count: u64| Function {
+        id,
+        name: name.into(),
+        file_id: 0,
+        line_start: 1,
+        line_end: 1,
+        count,
+        requirements: req.map(|r| vec![r.to_string()]).unwrap_or_default(),
+        ..Default::default()
+    };
+    let ev = Evidence {
+        schema: butterfly_model::SCHEMA.into(),
+        files: vec![SourceFile {
+            id: 0,
+            path: "a.c".into(),
+            text: vec!["int f(void) { return 1; } int g(void) { return 2; }".into()],
+            lines: vec![LineCov { count: Some(1) }],
+            ..Default::default()
+        }],
+        functions: vec![fun(0, "f", Some("REQ-F"), u64::from(entered.contains(&0))), fun(1, "g", g_req, u64::from(entered.contains(&1)))],
+        tests: if per_test { vec![TestRun { id: 0, name: "t".into(), path: "t.json".into(), functions: entered, lines: BTreeMap::from([(0, vec![(1, 1)])]) }] } else { vec![] },
+        ..Default::default()
+    };
+    reqmatrix::compute(&ev).rows.into_iter().find(|r| r.requirement == "REQ-F").expect("a row for REQ-F")
+}
+
+#[test]
+fn a_neighbours_hit_on_a_shared_line_is_not_the_requirements() {
+    // the test entered g only: the hit on f's line is g's
+    let r = shared_line(vec![1], None, true);
+    assert_eq!((r.lines_covered, r.tests.len()), (0, 0));
+    // both: not told apart, so not counted
+    let r = shared_line(vec![0, 1], None, true);
+    assert_eq!((r.lines_covered, r.tests.len()), (0, 0));
+    // f alone: its own
+    let r = shared_line(vec![0], None, true);
+    assert_eq!((r.lines_covered, r.tests.as_slice()), (1, &[0][..]));
+    // g claims the line for the requirement too: a hit by either is one
+    let r = shared_line(vec![0, 1], Some("REQ-F"), true);
+    assert_eq!((r.lines_covered, r.tests.as_slice()), (1, &[0][..]));
+    // the aggregate asks the same of what ran at all
+    assert_eq!(shared_line(vec![1], None, false).lines_covered, 0, "only g ran");
+    assert_eq!(shared_line(vec![0, 1], None, false).lines_covered, 0, "both ran");
+    assert_eq!(shared_line(vec![0], None, false).lines_covered, 1);
 }

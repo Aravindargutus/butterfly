@@ -425,6 +425,21 @@ nothing below is waiting on the tag.
     hand-edited sidecar is refused. `trace export` writes the trace data
     of a current sidecar as CSV, JSON or HTML, and `check --trace` gates
     on one.
+- Trace data, T3: the trace in the viewer. `serve --trace trace.json`
+  (with `--trace-config`, `--trace-profile` and, for several evidence
+  files, `--trace-variant`) adds a Trace button and a read-only page at
+  `#/trace`, from a sidecar checked current at most every few seconds; a
+  stale one shows only its reasons. *From the requirements* is a matrix,
+  one row per requirement under its parent: what it traces up to and is
+  developed into, its cases, procedures, results and outcome, and the
+  functions that implement no requirement (`TR-U-03`). *From the code*
+  lists the functions by file with their requirements, and for one shows
+  its source, its chain to the system level, each case, procedure,
+  execution and result, and per requirement how many of the lines the
+  trace links it to each test's own coverage reached, only where that
+  coverage is the execution's (a Monarch run's own profiles, or an export
+  under a test name one adapter alone runs). The page decides nothing: every
+  number and outcome is the check's, joined by `butterfly_trace::view`.
 - Monarch phase 4 (#20): `ingest --monarch-profiles DIR` turns a Monarch
   run's per-test profiles (`--coverage-profiles`, Monarch TOR §28) into the
   coverage. Butterfly merges every collected, exited profile into the

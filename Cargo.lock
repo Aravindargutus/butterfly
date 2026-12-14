@@ -261,6 +261,7 @@ dependencies = [
  "butterfly-model",
  "butterfly-omcdc",
  "butterfly-testsupport",
+ "butterfly-trace",
  "libc",
  "serde",
  "serde_json",

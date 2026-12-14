@@ -154,19 +154,33 @@ fn fails(cfg: &Config, profile: Profile, obligation: Obligation, setting: Settin
 }
 
 /// Who links to whom, the reverse of the declared links: computed, never
-/// stored (§4.3). Only non-retired linkers of the right kind count.
-struct Reverse<'a> {
-    children: BTreeMap<&'a str, Vec<&'a Record>>,
-    verifiers: BTreeMap<&'a str, Vec<&'a Record>>,
-    implementers: BTreeMap<&'a str, Vec<&'a Record>>,
+/// stored (§4.3). Only non-retired linkers of the right kind count. The
+/// trace view reads the same, so what it lists beside a requirement is what
+/// its obligations were decided from.
+pub(crate) struct Reverse<'a> {
+    /// Per requirement, the non-retired requirements one level down whose
+    /// `parents` name it: an HLR under a system requirement, an LLR under an
+    /// HLR.
+    pub(crate) children: BTreeMap<&'a str, Vec<&'a Record>>,
+    /// Per ID, the non-retired test cases whose `verifies` names it.
+    pub(crate) verifiers: BTreeMap<&'a str, Vec<&'a Record>>,
+    /// Per case, the non-retired procedures whose `implements` names it.
+    pub(crate) implementers: BTreeMap<&'a str, Vec<&'a Record>>,
     /// Active procedures whose `executes` names the case.
-    executions: BTreeMap<&'a str, Vec<&'a Record>>,
+    pub(crate) executions: BTreeMap<&'a str, Vec<&'a Record>>,
 }
 
 fn reverse(set: &Set) -> Reverse<'_> {
+    reverse_of(&set.records)
+}
+
+/// [`Reverse`] over `records`, whose IDs are unique (a second definition is
+/// not read: `TR-I-01`).
+pub(crate) fn reverse_of(records: &[Record]) -> Reverse<'_> {
     let mut r = Reverse { children: BTreeMap::new(), verifiers: BTreeMap::new(), implementers: BTreeMap::new(), executions: BTreeMap::new() };
-    let kind_of = |id: &str| set.get(id).and_then(|t| t.kind);
-    for rec in set.records.iter().filter(|x| x.class != Class::Retired) {
+    let kinds: BTreeMap<&str, Option<Kind>> = records.iter().map(|x| (x.id.as_str(), x.kind)).collect();
+    let kind_of = |id: &str| kinds.get(id).copied().flatten();
+    for rec in records.iter().filter(|x| x.class != Class::Retired) {
         match rec.kind {
             Some(Kind::HighLevel) => {
                 for p in rec.parents.iter().filter(|p| kind_of(&p.id) == Some(Kind::System)) {

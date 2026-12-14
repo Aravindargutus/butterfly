@@ -13,6 +13,10 @@ butterfly-model = { path = "../model" }
 # without a second implementation that could disagree with the CLI (#75).
 # `ingest` does not depend on `view`, so this is not a cycle.
 butterfly-ingest = { path = "../ingest" }
+# The trace page (T3) checks a trace sidecar's currency exactly as `trace
+# export` does, and shows the view `trace` builds from the fresh check.
+# `trace` does not depend on `view`, so this is not a cycle.
+butterfly-trace = { path = "../trace" }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true

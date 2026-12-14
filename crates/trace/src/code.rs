@@ -70,6 +70,7 @@ use crate::finding::Finding;
 use crate::model::{Class, Kind, Obligation, Outcome};
 use crate::records::{Record, Set};
 use butterfly_model::limits::{self, Limits};
+use butterfly_model::nesting::{colocated, within};
 use butterfly_model::{Evidence, Function};
 use regex::Regex;
 use serde::Serialize;
@@ -152,11 +153,46 @@ impl Edge {
     }
 }
 
+/// Where an analysed function stands with respect to the project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CodeScope {
+    /// Under the source root, and not excluded: the project's code.
+    In,
+    /// Under the source root, and matched by `[trace] exclude`.
+    Excluded,
+    /// Not under the source root, or not shown to be.
+    Outside,
+}
+
+/// One analysed function, as `O-CODE-REQ` names it: so that a reader of a
+/// report can find the function an obligation is about (the trace view).
+/// It is not written into any report's JSON, so a sidecar records exactly
+/// what it did before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FunctionItem {
+    /// The `O-CODE-REQ` item.
+    pub item: String,
+    /// The evidence's id for the function: the first copy of its
+    /// declaration, as a [`Place`] names it.
+    pub function_id: usize,
+    /// The evidence's id for its file.
+    pub file_id: usize,
+    /// Its file relative to the source root, written with `/`; `None` when
+    /// it lies outside the root.
+    pub file: Option<String>,
+    pub scope: CodeScope,
+    pub lines: (u32, u32),
+}
+
 /// What the evidence says about the code obligations.
 #[derive(Debug, Clone, Default)]
 pub struct Code {
     pub edges: Vec<Edge>,
     pub findings: Vec<Finding>,
+    /// Every analysed function `O-CODE-REQ` is decided for, in its order.
+    pub items: Vec<FunctionItem>,
     llr: BTreeMap<String, (Outcome, String)>,
     /// `O-CODE-REQ`, one per analysed function, in evidence order.
     functions: Vec<(String, Outcome, String)>,
@@ -269,48 +305,11 @@ fn symbol_matches(fn_name: &str, symbol: &str) -> bool {
 /// instances, and the explicit specializations or overloads that one macro
 /// writes, all share one place and differ only in their names, so each of
 /// them is an item of its own. They do share their source text, and a tag
-/// in that text is in each of them (see [`colocated`]).
+/// in that text is in each of them (see [`butterfly_model::nesting::colocated`]).
 type Declaration = (usize, u32, u32, Option<u32>, Option<u32>, String);
 
 fn declaration(f: &Function) -> Declaration {
     (f.file_id, f.line_start, f.line_end, f.col_start, f.col_end, f.name.clone())
-}
-
-/// Two functions written at the same place to the column: one source text,
-/// as a template's instances have, or the functions one macro call writes.
-/// A tag in that text is in each of them. Without columns, the same lines
-/// may hold different code, so this needs them.
-fn colocated(a: &Function, b: &Function) -> bool {
-    a.file_id == b.file_id
-        && (a.line_start, a.line_end) == (b.line_start, b.line_end)
-        && a.col_start.is_some()
-        && a.col_end.is_some()
-        && (a.col_start, a.col_end) == (b.col_start, b.col_end)
-}
-
-/// Does the evidence show `inner`'s code to lie within `outer`'s, as a
-/// closure lies in its function? Lines in common are not enough: two
-/// functions written on one line share it, and neither holds the other. It
-/// takes one of these:
-/// - their columns put one inside the other;
-/// - `inner`'s lines lie strictly inside `outer`'s;
-/// - `inner`'s name continues `outer`'s path (`outer::{closure#0}`), and
-///   its lines lie within `outer`'s.
-fn within(inner: &Function, outer: &Function) -> bool {
-    let at = |f: &Function| (f.file_id, f.line_start, f.line_end, f.col_start, f.col_end);
-    if inner.file_id != outer.file_id || at(inner) == at(outer) {
-        return false;
-    }
-    if !(outer.line_start <= inner.line_start && inner.line_end <= outer.line_end) {
-        return false;
-    }
-    let strictly = outer.line_start < inner.line_start && inner.line_end < outer.line_end;
-    let columns = match (outer.col_start, outer.col_end, inner.col_start, inner.col_end) {
-        (Some(os), Some(oe), Some(is), Some(ie)) => (outer.line_start, os) <= (inner.line_start, is) && (inner.line_end, ie) <= (outer.line_end, oe),
-        _ => false,
-    };
-    let named = inner.name.strip_prefix(outer.name.as_str()).is_some_and(|rest| rest.len() > 2 && rest.starts_with("::"));
-    strictly || columns || named
 }
 
 /// How a position stands to a function's code.
@@ -842,6 +841,19 @@ pub fn analyse(cfg: &Config, set: &Set, ev: &Evidence) -> Result<Code, String> {
         if code.by_item.contains_key(&item) {
             item = format!("{item}#{k}");
         }
+        let scope = match idx.scope_of(f.file_id) {
+            Scope::In(_) => CodeScope::In,
+            Scope::Excluded(_) => CodeScope::Excluded,
+            Scope::Outside => CodeScope::Outside,
+        };
+        code.items.push(FunctionItem {
+            item: item.clone(),
+            function_id: *first,
+            file_id: f.file_id,
+            file: idx.scope_of(f.file_id).rel().map(|r| r.join("/")),
+            scope,
+            lines: (f.line_start, f.line_end),
+        });
         code.by_item.insert(item.clone(), code.functions.len());
         code.functions.push((item, outcome.0, outcome.1));
     }
@@ -992,28 +1004,6 @@ mod tests {
         ] {
             assert_ne!(declaration(&func(a, (1, 1), c)), declaration(&func(b, (1, 1), c)), "{a} and {b}");
         }
-    }
-
-    #[test]
-    fn functions_written_at_one_place_to_the_column_share_their_text() {
-        let c = Some((27, 38));
-        assert!(colocated(&func("int f<1>()", (2, 2), c), &func("int f<2>()", (2, 2), c)));
-        assert!(!colocated(&func("f", (1, 1), None), &func("g", (1, 1), None)), "without columns the same lines may hold different code");
-        assert!(!colocated(&func("f", (1, 1), Some((1, 20))), &func("g", (1, 1), Some((22, 40)))));
-    }
-
-    #[test]
-    fn nesting_takes_evidence_beyond_lines_in_common() {
-        let outer = func("outer", (1, 6), None);
-        assert!(within(&func("outer::{closure#0}", (3, 5), None), &outer), "strictly inside");
-        assert!(within(&func("outer::{closure#0}", (3, 6), None), &outer), "named, and ending on its last line");
-        assert!(!within(&func("other", (3, 6), None), &outer), "unnamed, sharing its last line");
-        // two functions on one line: neither holds the other
-        assert!(!within(&func("g", (1, 1), None), &func("f", (1, 1), None)));
-        assert!(!within(&func("f", (1, 1), None), &func("g", (1, 1), None)));
-        // columns decide
-        assert!(within(&func("g", (1, 1), Some((20, 30))), &func("f", (1, 1), Some((10, 40)))));
-        assert!(!within(&func("g", (1, 1), Some((20, 30))), &func("f", (1, 1), Some((1, 15)))));
     }
 
     #[test]

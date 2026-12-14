@@ -72,7 +72,8 @@ function ingest(example, dir) {
 /// the working directory (crates/view `for_display`, #214), so a check of
 /// that behaviour has to be able to say what the working directory is. Left
 /// out, the server inherits this process's, which is the repository root.
-async function serve(evidence, {readOnly = false, resolutions, dir, out, cwd} = {}) {
+/// `args` are more options for `serve`, such as `--trace` and its file.
+async function serve(evidence, {readOnly = false, resolutions, dir, out, cwd, args: more = []} = {}) {
   // One path or several: a multi-variant server is the same command with
   // more evidence files, and the variant checks need exactly that.
   const paths = Array.isArray(evidence) ? evidence : [evidence];
@@ -89,6 +90,7 @@ async function serve(evidence, {readOnly = false, resolutions, dir, out, cwd} = 
   // relative name `resolutions.json`, resolved against the process's cwd --
   // so a review saved by a test could land in the developer's work tree.
   args.push('--resolutions', resolutions || path.join(dir, 'resolutions.json'));
+  args.push(...more);
 
   const child = spawn(BIN, args, {stdio: ['ignore', log, log], ...(cwd ? {cwd} : {})});
   const url = `http://127.0.0.1:${port}`;

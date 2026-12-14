@@ -13,6 +13,8 @@ pub mod freshness;
 pub mod report;
 mod report_omcdc;
 pub mod sidecar;
+mod trace;
+pub use trace::TraceOptions;
 
 use anyhow::{bail, Context, Result};
 use axum::{
@@ -208,6 +210,15 @@ struct AppState {
     authority: freshness::Authority,
     /// `serve --min-mcdc`: see [`ServeOptions::min_mcdc`].
     min_mcdc: Option<f64>,
+    /// `serve --trace`: see [`ServeOptions::trace`].
+    trace: Option<Served>,
+}
+
+/// The trace this server shows, and its answer, kept for as long as a
+/// freshness answer is.
+struct Served {
+    trace: trace::Trace,
+    cache: Arc<Cached>,
 }
 
 /// A refusal for load, with the time to come back. Deterministic: this is
@@ -273,7 +284,9 @@ fn at_limit(s: &AppState) -> Response {
 
 /// The answer for `key` from `c`: stored, being computed, or computed now.
 ///
-/// A stored answer younger than `ttl` is a hit and needs no slot. A
+/// A stored answer is a hit, needing no slot, while the job that computed it
+/// started less than `ttl` ago: an answer is as old as the inputs it read,
+/// so a job that took a while does not buy its answer more time. A
 /// computation already running for the same key is joined. Otherwise a slot
 /// is taken (or the request refused at once) and `job` starts on the
 /// blocking pool, where it stores its own result -- never over a newer key --
@@ -305,12 +318,14 @@ async fn single_flight(
                     let _slot = slot;
                     let _finished = Finished(c2.clone(), key);
                     c2.computed.fetch_add(1, Ordering::Relaxed);
+                    // when the job read its inputs, not when it finished
+                    let started = Instant::now();
                     let out = job();
                     if let Ok(body) = &out {
                         let mut st = c2.lock();
                         // an older key finishing late must not replace a newer answer
                         if st.done.as_ref().is_none_or(|(k, _, _)| *k <= key) {
-                            st.done = Some((key, Instant::now(), body.clone()));
+                            st.done = Some((key, started, body.clone()));
                         }
                     }
                     let _ = tx.send(Some(out));
@@ -601,6 +616,9 @@ pub struct ServeOptions {
     /// judged against, instead of the saved policy's; the report and the
     /// viewer say so (object-mcdc-cli-and-viewer.md §5).
     pub min_mcdc: Option<f64>,
+    /// `--trace` and its companions: the trace sidecar the trace page
+    /// shows, checked for currency each time the page asks for it.
+    pub trace: Option<TraceOptions>,
 }
 
 impl ServeOptions {
@@ -656,7 +674,7 @@ pub async fn serve(evidence: Vec<PathBuf>, resolutions: PathBuf, opts: ServeOpti
     // Loopback unless the operator asks for more, twice: the evidence embeds
     // the complete source text, and this server speaks plain HTTP.
     let net = opts.check()?;
-    let ServeOptions { listen, read_only, token, source_root, repo, min_mcdc, .. } = opts;
+    let ServeOptions { listen, read_only, token, source_root, repo, min_mcdc, trace, .. } = opts;
     let authority = freshness::Authority::resolve(source_root.as_deref(), repo.as_deref())?;
     eprintln!(
         "butterfly: freshness reads sources only under {}, and runs git only in {}",
@@ -821,6 +839,25 @@ pub async fn serve(evidence: Vec<PathBuf>, resolutions: PathBuf, opts: ServeOpti
             fresh_cache: Arc::default(),
         });
     }
+    // The trace is checked as far as it can be before anything is served;
+    // whether it is current is the page's to ask, each time it is opened.
+    let trace = match trace {
+        None => None,
+        Some(o) => {
+            let names: Vec<String> = variants.iter().map(|v| v.name.clone()).collect();
+            let t = trace::prepare(o, &names)?;
+            // with one evidence file, --trace-variant says what that file
+            // stands for, which need not be the name the viewer gives it
+            let checked_as = t.opts.variant.as_deref().filter(|v| *v != names[t.served]).map(|v| format!(", checked as variant `{v}`")).unwrap_or_default();
+            eprintln!(
+                "butterfly: trace page: {} against variant `{}`{checked_as}, under {}; its currency is checked each time the page is opened",
+                t.opts.sidecar.display(),
+                names[t.served],
+                t.opts.config.display()
+            );
+            Some(Served { trace: t, cache: Arc::default() })
+        }
+    };
     let ui_dir = std::env::var_os("BUTTERFLY_UI_DIR").map(PathBuf::from);
     let bounds = Bounds::default();
     let listener = tokio::net::TcpListener::bind(&listen).await?;
@@ -838,7 +875,7 @@ pub async fn serve(evidence: Vec<PathBuf>, resolutions: PathBuf, opts: ServeOpti
     // The allow-list follows the socket, as the exposure check above does:
     // whether this is a wildcard listener is the bound address's to say.
     let hosts = HostPolicy::for_bind(&bare, listener.local_addr()?.ip());
-    let state = Arc::new(AppState { variants, ui_dir, hosts, access, bounds, jobs: Arc::new(Semaphore::new(bounds.jobs)), authority, min_mcdc });
+    let state = Arc::new(AppState { variants, ui_dir, hosts, access, bounds, jobs: Arc::new(Semaphore::new(bounds.jobs)), authority, min_mcdc, trace });
     let app = app(state);
     let bound = format!("{bind_host}:{}", listener.local_addr()?.port());
     eprintln!("butterfly: http://{bound}/");
@@ -861,6 +898,7 @@ fn app(state: Arc<AppState>) -> Router {
         .route("/api/tags", get(tags_handler))
         .route("/api/requirements", get(requirements_handler))
         .route("/api/gates", get(gates_handler))
+        .route("/api/trace", get(trace_handler))
         .route("/api/resolutions", get(get_resolutions))
         .layer(middleware::from_fn_with_state(state.clone(), guard_read));
     let writes = Router::new()
@@ -1048,7 +1086,52 @@ async fn variants_handler(State(s): State<Arc<AppState>>) -> Response {
         // `serve --min-mcdc`: the viewer judges the deciding MC/DC fraction
         // against it instead of the saved threshold, and names it (§5).
         "minMcdc": s.min_mcdc,
+        // `serve --trace`: the variant the trace page is about, so the
+        // viewer offers the page only where there is one, and the variant
+        // its evidence is checked as (`--trace-variant`), which with one
+        // evidence file need not be that name
+        "trace": s.trace.as_ref().map(|t| serde_json::json!({ "variant": s.variants[t.trace.served].name, "checkedAs": t.trace.opts.variant })),
     }))
+}
+
+/// The trace page's data (T3): the sidecar given to `serve --trace`, checked
+/// for currency against this variant's evidence, the configuration and the
+/// profile, as `trace export` checks it. Current: the check run afresh, and
+/// its view. Not current: the reasons, and nothing else (§9.3). Run off the
+/// async threads, within the job cap, and an answer is reused for as long as
+/// a freshness answer is.
+async fn trace_handler(State(s): State<Arc<AppState>>, Query(q): Query<VQuery>) -> Response {
+    let i = match pick_index(&s, &q) {
+        Ok(i) => i,
+        Err(r) => return r,
+    };
+    let Some(t) = &s.trace else {
+        return no_store(json_value(&serde_json::json!({ "state": "off" })));
+    };
+    if i != t.trace.served {
+        return no_store(json_value(&serde_json::json!({ "state": "other-variant", "variant": s.variants[t.trace.served].name })));
+    }
+    let st = s.clone();
+    match single_flight(&s, &t.cache, 0, Some(s.bounds.fresh_ttl), move || {
+        let v = &st.variants[i];
+        let t = &st.trace.as_ref().expect("a trace is served").trace;
+        let text = std::str::from_utf8(&v.evidence_json).map_err(|e| e.to_string())?;
+        serde_json::to_vec(&trace::answer(t, &v.path, text, &v.evidence, &|p| for_display(p))).map(Bytes::from).map_err(|e| e.to_string())
+    })
+    .await
+    {
+        Ok((body, hit)) => {
+            ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff"), (X_CACHE, cache_word(hit))], body)
+                .into_response()
+        }
+        Err(r) => r,
+    }
+}
+
+/// `r`, marked never to be stored: an answer that is true only now.
+fn no_store(mut r: Response) -> Response {
+    r.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    r
 }
 
 /// Read `<evidence-stem>.tags.json` beside the evidence, if it is there and
@@ -2059,6 +2142,7 @@ mod tests {
                 jobs: Arc::new(Semaphore::new(bounds.jobs)),
                 authority: freshness::Authority { source_root: std::env::temp_dir().canonicalize().unwrap(), repo: None },
                 min_mcdc: None,
+                trace: None,
             })
         }
 
@@ -2398,6 +2482,7 @@ mod tests {
             jobs: Arc::new(Semaphore::new(bounds.jobs)),
             authority: freshness::Authority { source_root: std::env::temp_dir().canonicalize().unwrap(), repo: None },
             min_mcdc: None,
+            trace: None,
         });
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
@@ -2456,6 +2541,7 @@ mod tests {
                 jobs: Arc::new(Semaphore::new(bounds.jobs)),
                 authority: freshness::Authority { source_root: std::env::temp_dir().canonicalize().unwrap(), repo: None },
                 min_mcdc: None,
+                trace: None,
             });
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = l.local_addr().unwrap().port();
@@ -2529,6 +2615,7 @@ mod tests {
                 jobs: Arc::new(Semaphore::new(bounds.jobs)),
                 authority: freshness::Authority { source_root: std::env::temp_dir().canonicalize().unwrap(), repo: None },
                 min_mcdc: None,
+                trace: None,
             })
         }
 
@@ -2784,6 +2871,30 @@ mod tests {
             assert_eq!(get(port, "/quick", None).await.0, 200);
         }
 
+        /// An answer is as old as the inputs it read: a job that took longer
+        /// than the TTL gives an answer that is already too old to reuse, so
+        /// the next request computes again rather than being served what was
+        /// read before it (the trace page's "Check again", review of T3).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_answer_is_dated_from_when_its_job_started() {
+            let s = state_with("dated", loopback(), Bounds::default());
+            let c = Arc::new(Cached::default());
+            let ttl = Some(Duration::from_millis(1000));
+            let slow = || {
+                std::thread::sleep(Duration::from_millis(1200));
+                Ok(Bytes::from_static(b"read at the start"))
+            };
+            let Ok((_, hit)) = single_flight(&s, &c, 1, ttl, slow).await else { panic!("the job failed") };
+            assert!(!hit);
+            let Ok((body, hit)) = single_flight(&s, &c, 1, ttl, || Ok(Bytes::from_static(b"read again"))).await else { panic!("the second job failed") };
+            assert!(!hit, "the first answer was read more than the TTL ago");
+            assert_eq!(&body[..], b"read again");
+            assert_eq!(c.computed.load(Ordering::SeqCst), 2);
+            // a quick one is reused within the TTL
+            let Ok((_, hit)) = single_flight(&s, &c, 1, ttl, || panic!("computed again within the TTL")).await else { panic!("the hit failed") };
+            assert!(hit);
+        }
+
         /// The finding: a report or freshness job that overran the wait was
         /// dropped, and the retry the 503 asked for started the same work
         /// again -- which overran again. Now the job keeps its answer, a
@@ -2885,6 +2996,7 @@ mod tests {
                 source_root: None,
                 repo: None,
                 min_mcdc: None,
+                trace: None,
             };
             for read_only in [false, true] {
                 let e = o(None, false, read_only).check().unwrap_err().to_string();
@@ -2904,6 +3016,7 @@ mod tests {
                 source_root: None,
                 repo: None,
                 min_mcdc: None,
+                trace: None,
             };
             assert!(local.check().is_ok(), "loopback is unchanged: no token, no flags");
         }

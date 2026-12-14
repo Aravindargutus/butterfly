@@ -139,7 +139,7 @@ cargo uninstall butterfly
 | `claims <evidence>` | compare the requirements document's own traceability claims with what the build measured. Exit 3 when they disagree, `--json` for machines. |
 | `requirements <input…>` | **optional.** read low-level requirement text from YAML, CSV or Markdown into `requirements.json` beside the evidence, so a `@satisfies` tag can show what it refers to. A directory is walked for `llr.yaml`, `llr.csv` and `llr.md` (and `.yml`/`.markdown`). Kept out of the evidence deliberately: prose is owned by the requirements tool and baselined on its own schedule. |
 | `trace check` | **opt-in.** DO-178C trace data from your own YAML records: system, high-level and low-level requirements, test cases and procedures. Checks every record and link and gives each trace obligation one outcome under a profile and your software level, deciding the code obligations from `--evidence` and the run obligations from the test results bound to its build. Exit 3 for CI, `--json` for machines. Active only with a `[trace]` section in `butterfly.toml`; see [Trace data](#trace-data-butterfly-trace-check). |
-| `trace build`, `trace export` | **opt-in.** Record the trace check in a sidecar bound to every input that can change it, and export a *current* sidecar's trace data as CSV, JSON or HTML. `check --trace` gates on one. |
+| `trace build`, `trace export` | **opt-in.** Record the trace check in a sidecar bound to every input that can change it, and export a *current* sidecar's trace data as CSV, JSON or HTML. `check --trace` gates on one, and `serve --trace` shows it in the viewer. |
 | `trace digests` | **opt-in.** Print the version (a SHA-256) of every test case and procedure, for a test run to record, so that a result is credited only to the version it ran. See [Test results](#test-results-runs-bound-to-the-build). |
 
 `ingest <dir>` discovers what it needs: the llvm-cov export, the
@@ -645,6 +645,13 @@ renders, labelled as the aggregate proxy it then is.
 A tag's **scope** is respected: `@satisfies` on one line claims that line, not
 the whole function it sits in, so a test that entered the function elsewhere
 does not count as verifying it. A tag above the function claims the function.
+
+A hit counts only where the claiming function's own code ran. Coverage counts
+lines of a file, so two functions written on one line share it: a test that
+entered only the neighbour does not reach the claimed line, and one that
+entered both cannot be told apart and is not counted. A closure inside the
+function, a template's copies written at the same place, and a copy that
+claims the line for the same requirement are the function's own code.
 
 The orphans are the point, in three directions: a requirement in the supplied
 `--requirements` universe that no code is tagged with (absence is only
@@ -1514,6 +1521,58 @@ executes = [{ test = { adapter = "junit", id = "suite::t1" }, cases = ["TC-1"] }
 A run is bound only to sources at a Git commit. Evidence of a Subversion
 working copy binds no result yet: a revision number names no repository,
 and a run records none.
+
+### The trace in the viewer
+
+Give `serve` the sidecar and the viewer gains a **Trace** button and a
+page at `#/trace`:
+
+```sh
+butterfly trace build --evidence evidence.json
+butterfly serve evidence.json --trace trace.json
+```
+
+The page is read-only. It checks the sidecar as `trace export` does, at
+most once every few seconds, against `./butterfly.toml` (or
+`--trace-config`) under the configuration's default profile (or
+`--trace-profile`). With several evidence files, `--trace-variant` names
+the build the trace is about, and the other builds say so. A stale or
+unreadable sidecar shows its reasons and the command to build it again,
+and no numbers. **Check again** asks once more after an edit. Nothing
+finds a sidecar by itself: without `--trace` there is no button.
+
+- **From the requirements** is the matrix: one row per requirement under
+  its parent, with what it traces up to, what it is developed into (child
+  requirements and the functions credited with it), its normal-range and
+  robustness cases, its procedures, how their executions ended and its
+  outcome. Then come derived requirements, the analysed functions that
+  implement no requirement (`TR-U-03`), and a count of the functions
+  outside the trace. Filter by outcome, or search any ID, test or function.
+  Open a row for each unmet obligation and why, each execution with its
+  run and disposition, the statement and the chain.
+- **From the code** lists the functions by file, most gaps first. For
+  one, it shows the source with the lines that implement a requirement
+  and the tags that give no credit, the chain up to the system level (or
+  a derived requirement's rationale), and for each requirement each case,
+  procedure, execution and result. *Reach* gives, for each requirement
+  the function is credited with, the lines the trace links it to (a tag in
+  the body its line, or on a comment line of its own the code under it; a
+  tag on the function, or a record naming the function with no tag to
+  place it, all of it) and how many of them each
+  test's own coverage reached. Coverage counts for an execution only where
+  it is that execution's: a Monarch run's own profiles for that run's
+  Monarch tests, or a coverage export for the one adapter that runs a test
+  of its name, and only for a test that ran. A test reaches a function's
+  lines only where its coverage shows it entered that function; a line
+  another function it entered shares is shown as not told apart, unless
+  that one is a closure inside it, a copy written at the same place, or
+  claims the line for the same requirement. Otherwise
+  the test reads *reach not measured*, and why.
+  Reach is never inferred from the links.
+
+The page decides nothing. Every outcome and count is the check's, joined
+row by row by `butterfly_trace::view`. Only resolved links give credit,
+and *not checked* and *not applicable* are never drawn as a pass.
 
 ## GCC coverage (gcov)
 

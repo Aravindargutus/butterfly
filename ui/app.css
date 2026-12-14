@@ -839,3 +839,234 @@ button.badge { font-family: var(--font); cursor: pointer; }
 .om-points { font-size: 11px; color: var(--fg-1); margin-bottom: 6px; }
 .om-pair { font-size: 11px; cursor: default; }
 .om-h { margin-top: 6px; }
+
+/* ---------- trace page (T3) ----------
+   The outcome colours are the trace vocabulary (design §6.2): satisfied
+   green, declared violet, gap red, not checked grey, not applicable a dashed
+   outline. Not checked is never green, and not applicable is never filled:
+   neither is a pass. */
+:root { --t-ok: var(--cov); --t-decl: var(--accent-2); --t-gap: var(--unc); --t-nc: var(--unk); --t-na: var(--line-2); }
+.traceside { display: none; flex-direction: column; flex: 1; min-height: 0; }
+body.trace-mode #sidebar > .side-head,
+body.trace-mode #sidebar > .side-search,
+body.trace-mode #fnlist { display: none; }
+body.trace-mode .traceside { display: flex; }
+/* the mode bar spans the page under the top bar, above the list and the
+   content it switches between */
+body.trace-mode #app {
+  grid-template-rows: auto auto 1fr auto;
+  grid-template-areas: "top top" "mode mode" "side main" "foot foot";
+}
+#modebar {
+  grid-area: mode; display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap;
+  padding: 8px 14px; border-bottom: 1px solid var(--line); background: var(--bg-1);
+}
+#modebar .seg button { padding: 6px 14px; font-size: 13px; }
+#modebar .seg button:disabled { cursor: default; opacity: .5; }
+#modebar .trace-note { font-size: 12px; flex: 1 1 260px; min-width: 0; }
+/* the trace footer leads with what it shows, not with a warning */
+#caveat .w.plain { color: var(--fg-1); font-weight: 600; margin-right: 0; }
+#traceSearch {
+  width: 100%; box-sizing: border-box; padding: 6px 10px;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--bg-2); outline: none;
+}
+#traceSearch:focus { border-color: var(--accent); }
+
+.trace-page { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.trace-body { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
+.trace-problem { max-width: 760px; margin: 28px auto; padding: 18px 22px; border: 1px solid var(--line); border-left: 3px solid var(--unc); border-radius: var(--radius); background: var(--bg-1); }
+.trace-problem h2 { margin: 0 0 8px; font-size: 15px; }
+.trace-problem p { color: var(--fg-1); line-height: 1.5; }
+.trace-problem ul { margin: 8px 0 12px; padding-left: 20px; line-height: 1.6; }
+.trace-problem pre { background: var(--bg-2); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* a set of outcomes as one stacked bar */
+.t-bar { display: flex; height: 4px; border-radius: 2px; background: var(--bg-3); overflow: hidden; }
+.t-bar > i { display: block; height: 100%; }
+.t-bar > i.o-ok { background: var(--t-ok); }
+.t-bar > i.o-decl { background: var(--t-decl); }
+.t-bar > i.o-gap { background: var(--t-gap); }
+.t-bar > i.o-nc { background: var(--t-nc); }
+.t-bar > i.o-na { background: transparent; box-shadow: inset 0 0 0 1px var(--t-na); }
+/* an outcome as words */
+.t-out { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 999px; border: 1px solid; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.t-out.o-ok { color: var(--t-ok); border-color: rgba(63,185,80,.45); background: var(--cov-bg); }
+.t-out.o-gap { color: var(--t-gap); border-color: rgba(248,81,73,.5); background: var(--unc-bg); }
+.t-out.o-nc { color: var(--fg-1); border-color: var(--t-nc); background: var(--unk-bg); }
+.t-out.o-na { color: var(--fg-2); border-color: var(--line-2); border-style: dashed; background: transparent; }
+.t-out.o-decl { color: var(--t-decl); border-color: rgba(167,139,250,.5); background: rgba(167,139,250,.12); }
+.t-st { font-size: 10px; text-transform: uppercase; letter-spacing: .4px; color: var(--fg-2); border: 1px solid var(--line-2); border-radius: 3px; padding: 0 4px; white-space: nowrap; }
+.t-st.planned, .t-st.draft { border-style: dashed; }
+.t-st.retired { text-decoration: line-through; }
+.t-small { font-size: 10.5px; color: var(--fg-2); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.t-none { color: var(--fg-2); font-size: 11.5px; }
+.t-btn { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border: 1px solid var(--accent); color: var(--accent); border-radius: 6px; font-size: 12px; font-weight: 500; background: rgba(108,179,255,.08); cursor: pointer; }
+.t-btn:hover { background: rgba(108,179,255,.16); }
+.t-btn:focus-visible, .t-row:focus-visible, .t-pill.go:focus-visible, .t-fchip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* an item, coloured by its worst outcome */
+.t-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px; border-radius: 5px; font-family: var(--mono); font-size: 11px; background: var(--bg-2); border: 1px solid var(--line-2); color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.t-pill i { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+.t-pill.o-ok i { background: var(--t-ok); } .t-pill.o-gap i { background: var(--t-gap); } .t-pill.o-nc i { background: var(--t-nc); } .t-pill.o-decl i { background: var(--t-decl); }
+.t-pill.o-na i, .t-pill.o-none i { background: transparent; border: 1px dashed var(--fg-2); }
+.t-pill.o-gap { border-color: rgba(248,81,73,.6); background: var(--unc-bg); }
+.t-pill.o-na { border-style: dashed; color: var(--fg-2); }
+.t-pill.o-nc { color: var(--fg-1); }
+.t-pill.go { cursor: pointer; }
+.t-pill.go:hover { border-color: var(--accent); }
+
+/* ---------- the requirements matrix ---------- */
+.t-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--bg-1); }
+.t-filters { display: flex; gap: 8px; flex-wrap: wrap; }
+.t-fchip { padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line-2); color: var(--fg-1); font-size: 12px; background: var(--bg-2); cursor: pointer; }
+.t-fchip:hover { color: var(--fg); }
+.t-fchip.on { border-color: var(--accent); color: var(--fg); background: rgba(108,179,255,.14); }
+.t-fchip b { font-variant-numeric: tabular-nums; margin-left: 5px; }
+.t-fchip.o-gap b { color: var(--t-gap); } .t-fchip.o-decl b { color: var(--t-decl); }
+.t-search { padding: 5px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg-2); min-width: 300px; outline: none; }
+.t-search:focus { border-color: var(--accent); }
+.t-summary { display: flex; align-items: center; gap: 12px 16px; flex-wrap: wrap; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+.t-summary > .t-bar { flex: 1 1 200px; max-width: 420px; height: 8px; border-radius: 4px; }
+.t-legend { display: flex; gap: 8px; flex-wrap: wrap; }
+.t-sumtext { font-size: 11.5px; }
+.t-mx-wrap { padding: 0 16px 16px; }
+.t-missing { margin: 10px 16px 0; padding: 8px 12px; border-left: 3px solid var(--jus); background: var(--bg-2); border-radius: 4px; font-size: 12px; }
+.t-mx { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: fixed; }
+.t-mx col.t-c-req { width: 24%; } .t-mx col.t-c-up { width: 10%; } .t-mx col.t-c-down { width: 13%; }
+.t-mx col.t-c-tc { width: 11%; } .t-mx col.t-c-tp { width: 9.5%; } .t-mx col.t-c-res { width: 10%; }
+.t-mx th { text-align: left; font-size: 10.5px; text-transform: uppercase; letter-spacing: .5px; color: var(--fg-2); font-weight: 600; padding: 8px; border-bottom: 1px solid var(--line); }
+.t-mx thead tr.t-grp th { padding: 10px 8px 2px; border-bottom: none; color: var(--fg-1); }
+.t-mx thead tr.t-grp th span { display: block; padding-bottom: 4px; border-bottom: 2px solid; }
+.t-mx thead tr.t-grp th.impl span { border-color: rgba(63,185,80,.55); }
+.t-mx thead tr.t-grp th.verif span { border-color: rgba(108,179,255,.55); }
+.t-mx td { padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; min-width: 0; overflow: hidden; }
+.t-row { cursor: pointer; }
+.t-row:hover td { background: var(--bg-1); }
+.t-row.sel td { background: var(--bg-2); }
+.t-row.sel td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+.t-row.dim td { opacity: .78; }
+.t-rq { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.t-top { display: flex; gap: 6px; align-items: center; min-width: 0; }
+.t-id { font-family: var(--mono); font-size: 12px; font-weight: 600; color: var(--accent); white-space: nowrap; }
+.t-id.fn { color: var(--fg); }
+.t-txt { font-size: 11.5px; color: var(--fg-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.t-tree { color: var(--line-2); font-family: var(--mono); box-sizing: content-box; }
+.t-cell { display: flex; align-items: center; gap: 4px 5px; flex-wrap: wrap; min-width: 0; }
+.t-arrow { color: var(--fg-2); flex: none; }
+/* the arrow stays beside what it points to; a long parent shortens instead */
+.t-cell.up { flex-wrap: nowrap; }
+.t-cell > .t-pill { min-width: 0; }
+.t-res { display: flex; flex-direction: column; gap: 3px; align-items: flex-start; min-width: 0; }
+.t-sect td { padding: 12px 8px 6px; font-size: 10.5px; text-transform: uppercase; letter-spacing: .5px; color: var(--fg-2); font-weight: 600; border-bottom: 1px solid var(--line); }
+.t-sect.quiet td { text-transform: none; letter-spacing: 0; font-weight: 400; font-size: 11.5px; }
+.t-expand td { background: var(--bg-2); padding: 4px 8px 10px 30px; border-bottom: 1px solid var(--line); }
+.t-items { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+.t-it { font-size: 12px; color: var(--fg-1); line-height: 1.45; padding: 6px 10px; border-left: 3px solid var(--line-2); background: var(--bg-1); border-radius: 4px; }
+.t-it.o-gap { border-left-color: var(--t-gap); } .t-it.o-nc { border-left-color: var(--t-nc); } .t-it.o-decl { border-left-color: var(--t-decl); }
+.t-it.o-ok { border-left-color: var(--t-ok); } .t-it.o-na { border-left-style: dashed; }
+.t-it b { color: var(--fg); }
+.t-fails { color: var(--t-gap); font-weight: 600; }
+.t-execs { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
+.t-exec { font-size: 11.5px; color: var(--fg-1); padding: 3px 10px; border-left: 2px solid var(--line-2); }
+.t-exec.o-ok { border-left-color: var(--t-ok); } .t-exec.o-gap { border-left-color: var(--t-gap); } .t-exec.o-decl { border-left-color: var(--t-decl); }
+.t-exec code { font-family: var(--mono); font-size: 11.5px; color: var(--fg); }
+.t-exec .t-small { white-space: normal; }
+.t-statement { margin-top: 8px; padding: 8px 10px; background: var(--bg-1); border-radius: 4px; font-size: 12px; line-height: 1.5; }
+.t-statement p { margin: 6px 0 0; }
+.t-acts { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+
+/* the requirements list in the sidebar */
+.t-ghead { padding: 10px 12px 4px; font-family: var(--mono); font-size: 11.5px; color: var(--fg-2); }
+.t-ghead.go { cursor: pointer; } .t-ghead.go:hover { color: var(--fg); }
+.t-srow { grid-template-rows: auto auto auto; }
+.t-srow .t-b { white-space: nowrap; }
+.badge.t-b.o-ok { color: var(--t-ok); border-color: var(--t-ok); }
+.badge.t-b.o-gap { color: var(--t-gap); border-color: var(--t-gap); }
+.badge.t-b.o-nc { color: var(--fg-1); border-color: var(--t-nc); }
+.badge.t-b.o-na { border-style: dashed; }
+.badge.t-b.o-decl { color: var(--t-decl); border-color: var(--t-decl); }
+.t-sub { grid-column: 1 / -1; display: flex; gap: 6px; align-items: center; min-width: 0; font-size: 11px; color: var(--fg-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.t-srow > .t-bar { grid-column: 1 / -1; }
+
+/* ---------- the trace page from the code ---------- */
+.t-note { padding: 14px 12px 12px; font-size: 11.5px; line-height: 1.5; }
+.t-req { font-family: var(--mono); font-size: 11px; padding: 1px 6px; border-radius: 4px; background: rgba(108,179,255,.12); color: var(--accent); border: 1px solid rgba(108,179,255,.3); white-space: nowrap; }
+.t-req.bad { color: var(--t-gap); background: var(--unc-bg); border: 1px dashed var(--t-gap); }
+.t-req.none { color: var(--fg-2); background: transparent; border: 1px dashed var(--line-2); }
+.t-sub .t-req { font-size: 10.5px; }
+.t-panes { min-height: 420px; grid-template-rows: minmax(0, 1fr); }
+/* each pane scrolls on its own, as in the function view */
+.t-panes > .pane { min-height: 0; overflow: hidden; }
+.t-gbar { display: inline-block; width: 3px; height: 12px; vertical-align: -2px; }
+.t-rdot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin: 0 1px; }
+.t-rdot.none { background: transparent; border: 1px dashed var(--fg-2); box-sizing: border-box; }
+/* the source, with what the trace says of each line */
+.t-src { font-family: var(--mono); font-size: 12.5px; line-height: 20px; border-collapse: collapse; width: 100%; }
+.t-src td { padding: 0; vertical-align: top; }
+.t-src .ln { width: 44px; min-width: 44px; box-sizing: border-box; text-align: right; padding-right: 8px; color: var(--fg-2); user-select: none; border-right: 1px solid var(--line); }
+.t-src .rc { width: 34px; min-width: 34px; text-align: center; white-space: nowrap; }
+.t-src .code { padding-left: 12px; white-space: pre; }
+.t-src .code .t-req { margin-left: 10px; font-family: var(--font); font-size: 10px; }
+.t-src tr[title] { cursor: pointer; }
+.t-src tr.impl .ln { box-shadow: inset -3px 0 0 var(--t-ok); color: var(--fg-1); }
+.t-src tr.implbad .ln { box-shadow: inset -3px 0 0 var(--t-gap); color: var(--fg-1); }
+.t-src tr.implnone .ln { box-shadow: inset -3px 0 0 var(--fg-2); color: var(--fg-1); }
+.t-src tr.sel .code { background: rgba(108,179,255,.09); box-shadow: inset 1px 0 0 var(--accent), inset -1px 0 0 var(--accent); }
+.t-src tr.sel.top .code { box-shadow: inset 1px 0 0 var(--accent), inset -1px 0 0 var(--accent), inset 0 1px 0 var(--accent); }
+.t-src tr.sel.bot .code { box-shadow: inset 1px 0 0 var(--accent), inset -1px 0 0 var(--accent), inset 0 -1px 0 var(--accent); }
+.t-src tr.sel.top.bot .code { box-shadow: inset 0 0 0 1px var(--accent); }
+/* the trace panel */
+.t-tp { padding: 12px 16px; display: flex; flex-direction: column; gap: 14px; }
+.t-tp h3 { margin: 0 0 8px; font-size: 11px; text-transform: uppercase; letter-spacing: .6px; color: var(--fg-1); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.t-tp h3 .muted { text-transform: none; letter-spacing: 0; font-weight: 400; }
+.t-chain { display: flex; flex-direction: column; }
+.t-node { display: grid; grid-template-columns: auto auto 1fr; gap: 2px 8px; align-items: center; padding: 8px 10px; border-radius: 6px; background: var(--bg-2); border: 1px solid var(--line); border-left: 3px dashed var(--line-2); }
+/* green only for a satisfied node: no outcome is never drawn as a pass */
+.t-node.o-ok { border-left: 3px solid var(--t-ok); }
+.t-node.o-gap { border-left: 3px solid var(--t-gap); }
+.t-node.o-nc { border-left: 3px solid var(--t-nc); }
+.t-node.o-decl { border-left: 3px solid var(--t-decl); }
+/* the function is the subject of the chain, not an outcome: its own badge says that */
+.t-node.fn { border-left: 3px solid var(--accent); background: rgba(108,179,255,.07); }
+.t-node.dim { opacity: .8; border-left-style: dashed; }
+.t-node > .t-st:nth-of-type(3) { justify-self: start; }
+.t-node .t-meta { justify-self: end; grid-column: -2 / -1; grid-row: 1; }
+.t-node .t-id.go { cursor: pointer; } .t-node .t-id.go:hover { text-decoration: underline; }
+.t-ntxt { grid-column: 1 / -1; color: var(--fg-1); font-size: 12px; line-height: 1.45; }
+.t-link { display: flex; align-items: center; gap: 6px; min-height: 24px; padding: 3px 0 3px 18px; font-size: 11px; color: var(--fg-2); flex-wrap: wrap; }
+.t-stem { width: 2px; align-self: stretch; background: var(--line-2); }
+.t-link b { color: var(--fg-1); font-weight: 600; font-family: var(--mono); font-size: 10.5px; }
+/* verification: case → procedure → execution → result */
+.t-flow { width: 100%; border-collapse: separate; border-spacing: 0 6px; table-layout: fixed; }
+.t-flow td { padding: 0; vertical-align: middle; }
+.t-flow td.t-arw { width: 18px; text-align: center; color: var(--fg-2); }
+.t-vcell { padding: 7px 9px; border-radius: 6px; background: var(--bg-2); border: 1px solid var(--line); border-left: 3px dashed var(--line-2); display: flex; flex-direction: column; gap: 3px; min-height: 30px; justify-content: center; overflow: hidden; }
+.t-vcell.o-ok { border-left: 3px solid var(--t-ok); }
+.t-vcell.o-gap { border-left: 3px solid var(--t-gap); background: linear-gradient(0deg, var(--unc-bg), var(--unc-bg)), var(--bg-2); }
+.t-vcell.o-nc { border-left: 3px solid var(--t-nc); }
+.t-vcell.o-decl { border-left: 3px solid var(--t-decl); }
+.t-vcell.o-na, .t-vcell.o-none { border-left-style: dashed; border-left-color: var(--line-2); }
+.t-vcell .t-id { font-family: var(--mono); font-size: 11.5px; color: var(--accent); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.t-vcell .t-m { font-size: 11px; color: var(--fg-2); }
+.t-vcell.res { align-items: flex-start; }
+.t-verdict { font-family: var(--mono); font-weight: 700; font-size: 12px; }
+.t-vcell.o-ok .t-verdict { color: var(--t-ok); } .t-vcell.o-gap .t-verdict { color: var(--t-gap); }
+.t-why { margin-top: 8px; padding: 8px 10px; border-radius: 6px; background: var(--bg-2); border-left: 3px solid var(--t-gap); font-size: 12px; line-height: 1.5; color: var(--fg-1); display: flex; flex-direction: column; gap: 4px; }
+.t-why.decl { border-left-color: var(--t-decl); }
+.t-why b { color: var(--fg); }
+.t-reach { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--fg-1); }
+.t-reach .t-r { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.t-reach code { font-family: var(--mono); font-size: 11.5px; color: var(--fg); }
+.t-reach .t-small { white-space: normal; }
+.t-reach .t-rhead { margin-top: 6px; color: var(--fg-1); font-size: 12px; }
+.t-reach .t-rhead:first-child { margin-top: 0; }
+.t-reach .t-in { padding-left: 14px; }
+.t-reach .t-ad { color: var(--fg-2); font-size: 11px; margin: 0 6px; }
+.t-reach .ok { color: var(--cov); } .t-reach .unc { color: var(--unc); }
+.t-lens { font-family: var(--mono); font-size: 11px; padding: 1px 7px; color: var(--accent); }
+.t-lens.on { background: rgba(108,179,255,.16); border-color: var(--accent); }
+.t-src tr.lens .code { background: rgba(108,179,255,.14); box-shadow: inset 2px 0 0 var(--accent); }
+.t-src tr.lens .ln { color: var(--accent); font-weight: 600; }
+.t-lensbox { display: inline-block; width: 10px; height: 10px; vertical-align: -1px; background: rgba(108,179,255,.3); border-left: 2px solid var(--accent); }
+.t-pad { padding: 12px 16px; }
+.t-obl { margin: 12px 16px; width: calc(100% - 32px); font-size: 12px; }
+.t-obl td { vertical-align: top; }

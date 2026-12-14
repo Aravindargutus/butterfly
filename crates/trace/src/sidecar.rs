@@ -213,6 +213,19 @@ fn short(digest: &str) -> &str {
     digest.get(..12).unwrap_or(digest)
 }
 
+/// A value as a reason repeats it, where the sidecar may be what gave it.
+/// The sidecar is a file anyone can edit, and a stale one is shown by its
+/// reasons alone, so what it says is quoted, kept to 80 characters and its
+/// control characters written out: it reads as a value, never as the
+/// reason's own words (a count, a verdict) on a page that promises none.
+fn from_sidecar(s: &str) -> String {
+    let mut t: String = s.chars().take(80).collect();
+    if t.len() < s.len() {
+        t.push('…');
+    }
+    format!("{t:?}")
+}
+
 /// §9.3: the one check every consumer makes before using `side`, against
 /// the evidence it is about to be used with (read from `evidence_path`:
 /// `evidence_text` as read, `ev` as parsed), the variant that evidence
@@ -237,14 +250,15 @@ pub fn currency(side: &Sidecar, cfg: &Config, profile: Profile, evidence_path: &
     // compared whatever the digest says: each is a field of the sidecar
     // anyone can edit
     if now.objects != then.evidence.objects {
-        reasons.push(format!("the analysed object differs (built for {}, given {})", then.evidence.objects.join(", "), now.objects.join(", ")));
+        let list = |o: &[String]| if o.is_empty() { "none".to_string() } else { o.iter().map(|x| from_sidecar(x)).collect::<Vec<_>>().join(", ") };
+        reasons.push(format!("the analysed object differs (built for {}, given {})", list(&then.evidence.objects), list(&now.objects)));
     }
     if now.revision != then.evidence.revision {
-        let show = |r: &Option<String>| r.clone().unwrap_or_else(|| "no revision".into());
+        let show = |r: &Option<String>| r.as_deref().map_or("no revision".to_string(), from_sidecar);
         reasons.push(format!("the source revision differs (built for {}, given {})", show(&then.evidence.revision), show(&now.revision)));
     }
     if now.variant != then.evidence.variant {
-        let show = |v: &Option<String>| v.as_deref().map_or("no variant".to_string(), |v| format!("variant {v}"));
+        let show = |v: &Option<String>| v.as_deref().map_or("no variant".to_string(), |v| format!("variant {}", from_sidecar(v)));
         reasons.push(format!("the trace was built for {}, and is used with {}", show(&then.evidence.variant), show(&now.variant)));
     }
 
@@ -258,13 +272,13 @@ pub fn currency(side: &Sidecar, cfg: &Config, profile: Profile, evidence_path: &
     let key = |g: &GlobBinding| (g.group.clone(), g.glob.clone());
     for g in &then.inputs {
         let Some(n) = inputs.iter().find(|n| key(n) == key(g)) else {
-            reasons.push(format!("[trace.files] {} no longer has the glob {:?}", g.group, g.glob));
+            reasons.push(format!("[trace.files] {} no longer has the glob {}", from_sidecar(&g.group), from_sidecar(&g.glob)));
             continue;
         };
         if n.error != g.error {
             match &n.error {
-                Some(e) => reasons.push(format!("[trace.files] {}: {e}", g.group)),
-                None => reasons.push(format!("[trace.files] {}: the glob {:?} can be read now, and could not before", g.group, g.glob)),
+                Some(e) => reasons.push(format!("[trace.files] {}: {e}", n.group)),
+                None => reasons.push(format!("[trace.files] {}: the glob {:?} can be read now, and could not before", n.group, n.glob)),
             }
         }
         for f in &n.files {
@@ -276,7 +290,7 @@ pub fn currency(side: &Sidecar, cfg: &Config, profile: Profile, evidence_path: &
         }
         for o in &g.files {
             if !n.files.iter().any(|f| f.path == o.path) {
-                reasons.push(format!("{} no longer matches {:?}", o.path, g.glob));
+                reasons.push(format!("{} no longer matches {:?}", from_sidecar(&o.path), n.glob));
             }
         }
     }
@@ -296,7 +310,7 @@ pub fn currency(side: &Sidecar, cfg: &Config, profile: Profile, evidence_path: &
     }
     for o in &then.results {
         if !results.iter().any(|f| f.path == o.path) {
-            reasons.push(format!("{} was read when the trace was built, and is not now", o.path));
+            reasons.push(format!("{} was read when the trace was built, and is not now", from_sidecar(&o.path)));
         }
     }
     if !reasons.is_empty() {
@@ -309,7 +323,7 @@ pub fn currency(side: &Sidecar, cfg: &Config, profile: Profile, evidence_path: &
         Ok(report) => {
             if recorded(&report) != side.report {
                 reasons.push(if side.tool != tool {
-                    format!("the recorded result is not what this Butterfly ({tool}) computes from the same inputs; it was recorded by {}", side.tool)
+                    format!("the recorded result is not what this Butterfly ({tool}) computes from the same inputs; it was recorded by {}", from_sidecar(&side.tool))
                 } else {
                     "the recorded result is not what its inputs give: the sidecar was edited, or an input changed while it was built".to_string()
                 });
