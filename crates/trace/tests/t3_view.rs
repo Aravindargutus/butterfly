@@ -453,3 +453,30 @@ fn each_requirement_claims_the_lines_its_crediting_links_place_and_no_others() {
     assert_eq!(fj["claims"]["LLR-S-03"], serde_json::json!({ "lines": [14], "how": { "kind": "tags", "tags": [{ "line": 13, "at": 14 }] } }));
     assert_eq!(fj["claims"]["LLR-S-02"]["how"], serde_json::json!({ "kind": "record" }));
 }
+
+#[test]
+fn a_row_lists_each_case_and_child_once_and_no_run_of_a_case_its_procedure_does_not_implement() {
+    let (_, mut r) = complete();
+    let rec = |r: &mut Report, id: &str| r.records.iter().position(|x| x.id == id).unwrap_or_else(|| panic!("no record {id}"));
+    // a case naming its requirement twice, a requirement its parent twice
+    let k = rec(&mut r, "TC-LIM-RATE-N");
+    let again = r.records[k].verifies[0].clone();
+    r.records[k].verifies.push(again);
+    let k = rec(&mut r, "LLR-LIM-002");
+    let again = r.records[k].parents[0].clone();
+    r.records[k].parents.push(again);
+    // the procedure no longer implements the robust case its execution runs
+    // (TR-L-07): that run is no run of the case (#35 review)
+    let k = rec(&mut r, "TP-LIM-RATE");
+    r.records[k].implements.retain(|c| c.id != "TC-LIM-RATE-R");
+    let v = view::build(&r);
+
+    let rate = row(&v, "LLR-LIM-002");
+    assert_eq!(ids(&r, &rate.cases), ["TC-LIM-RATE-N", "TC-LIM-RATE-R"]);
+    let tests: Vec<&str> = rate.executions.iter().map(|&x| r.executions[x].test.as_str()).collect();
+    assert_eq!(tests, ["limits::rate_normal"]);
+    let hlr = row(&v, "HLR-LIM-001");
+    let down = ids(&r, &hlr.down);
+    assert_eq!(down.iter().filter(|d| *d == "LLR-LIM-002").count(), 1, "{down:?}");
+    assert_eq!(rate.up.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(), ["HLR-LIM-001"], "each parent once");
+}

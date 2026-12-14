@@ -341,3 +341,23 @@ fn what_a_sidecar_recorded_is_quoted_and_bounded_in_a_reason() {
     assert!(!r.contains('\n') && r.contains("x…\""), "written out and cut: {r}");
     assert!(r.chars().count() < 80 + 80, "{r}");
 }
+
+/// The recorded evidence digest is the sidecar's too: shortened only when
+/// it is a digest, and otherwise quoted and bounded like any value it
+/// recorded, a multi-byte character at the cut included (#35 review).
+#[test]
+fn a_recorded_evidence_digest_that_is_no_digest_is_quoted_and_bounded() {
+    let (d, ev) = project_with_evidence();
+    let mut side = build(&d, &ev, None);
+    side.binding.evidence.sha256 = format!("01234567890é\n41 satisfied · 0 gaps · the check passes{}", "x".repeat(200));
+    let rs = reasons(&side, &d, &ev, None);
+    let r = rs.iter().find(|r| r.starts_with("the evidence is not the file")).expect("the evidence differs");
+    assert!(r.contains("built from \"01234567890é\\n41 satisfied"), "{r}");
+    assert!(!r.contains('\n') && r.contains("x…\""), "written out and cut: {r}");
+    assert!(r.chars().count() < 200, "{r}");
+    // a real digest is still shown short
+    let mut side = build(&d, &ev, None);
+    side.binding.evidence.sha256 = "ab".repeat(32);
+    let rs = reasons(&side, &d, &ev, None);
+    assert!(rs.iter().any(|r| r.contains("built from abababababab,")), "{rs:?}");
+}

@@ -297,7 +297,8 @@ test('each cell names its items, and a link not in force says why', () => {
   assert.equal(cellText(p, 'LLR-2', 2), 'no code yet');
   assert.equal(cellText(p, 'LLR-3', 1), 'derived');
   // a retired parent is named as retired; one with no record says so
-  assert.equal(cellText(p, 'HLR-2', 1), '↑SYS-OLD · obsolete: not in forceSYS-GONE · no record');
+  // and with no parent that counts, its own O-HLR-UP gap beside them
+  assert.equal(cellText(p, 'HLR-2', 1), '↑SYS-OLD · obsolete: not in forceSYS-GONE · no recordgap');
   assert.equal(cellText(p, 'HLR-2', 3), 'by review');
   // pills take the colour of their item's worst obligation
   const pill = (id, i, n = 0) => all(rowOf(p, id).children[i], e => (e.attrs.class || '').startsWith('t-pill'))[n].attrs.class.split(' ')[1];
@@ -388,6 +389,8 @@ test('a case not in force says so, and an unmet case obligation shows beside the
   const p = reqPage({ mutate: d => {
     const r = d.report;
     Object.assign(r.records.find(x => x.id === 'TC-1R'), { status: 'draft', class: 'draft' });
+    // the report gives a draft record no obligations of its own
+    for (const o of r.obligations) if (o.item === 'TC-1R') o.item = 'TC-ELSEWHERE';
     Object.assign(r.obligations.find(o => o.item === 'LLR-1' && o.obligation === 'O-REQ-ROB'), { outcome: 'gap', reason: 'no active robustness case' });
   } });
   assert.equal(cellText(p, 'LLR-1', 4), 'TC-1R · draftgap');
@@ -408,7 +411,8 @@ test('a selection that is not a requirement row says what it is', () => {
 // name of an execution the trace declares, one under no such name.
 function withEvidence(run) {
   run(`S.ev = { files: [{ text: Array.from({ length: 16 }, (_, i) => 'line ' + (i + 1)) }, { text: ['int main() {', '}'] }],
-    functions: [], tests: [{ name: 't::n', functions: [0], lines: { 0: [[1, 3], [7, 8]] } }, { name: 'smoke', functions: [0, 1], lines: { 0: [[2, 2], [12, 13]] } }] };`);
+    functions: [{ id: 0, name: 'f', fileId: 0, lineStart: 1, lineEnd: 5 }, { id: 1, name: 'ns::g', fileId: 0, lineStart: 11, lineEnd: 15 }, { id: 2, name: 'main', fileId: 1, lineStart: 1, lineEnd: 2 }],
+    tests: [{ name: 't::n', functions: [0], lines: { 0: [[1, 3], [7, 8]] } }, { name: 'smoke', functions: [0, 1], lines: { 0: [[2, 2], [12, 13]] } }] };`);
 }
 function codePage(sel, opts = {}) {
   const env = setup();
@@ -523,7 +527,7 @@ test('reach is joined by test name and adapter, and says so where nothing was me
   const r = JSON.parse(JSON.stringify(env.run('tReach(__idx, __idx.v.functions[0])')));
   assert.deepEqual(r.reach.map(t => ({ name: t.name, adapter: t.adapter, measured: t.measured, ranges: t.ranges })),
     [{ name: 't::n', adapter: 'generic', measured: true, ranges: [[1, 3]] }, { name: 't::r', adapter: 'generic', measured: false, ranges: [] }]);
-  assert.deepEqual(r.others, [{ name: 'smoke', measured: true, ranges: [[2, 2]], other: true, namesake: null }]);
+  assert.deepEqual(r.others, [{ name: 'smoke', measured: true, ranges: [[2, 2]], shared: {}, other: true, namesake: null }]);
   assert.equal(r.perTest, true);
   const panel = codePage('0').body.textContent;
   assert.match(panel, /Reach measured per test, on the lines each requirement claims/);
@@ -758,10 +762,10 @@ test('a parent of the wrong kind is named as such', () => {
     const hlr2 = d.view.rows.find(r => r.id === 'HLR-2');
     hlr2.up = [{ id: 'LLR-1', record: null }];
   } });
-  assert.equal(cellText(p, 'HLR-2', 1), '↑LLR-1 · not a system requirement');
+  assert.equal(cellText(p, 'HLR-2', 1), '↑LLR-1 · not a system requirementgap');
 });
 
-test('each mode keeps its own search, and a redraw keeps the list where it was', () => {
+test('each mode keeps its own search across a switch of mode (the list\'s scroll is the browser check\'s)', () => {
   const env = setup();
   const side = new Element('div');
   env.context.document.querySelector = s => s === '#traceside' ? side : null;
@@ -843,7 +847,9 @@ function sensorPage(opts = {}) {
     functions: [{ id: 0, fileId: 0, lineStart: 9, lineEnd: 14, requirements: [], lineRequirements: ${JSON.stringify(opts.evTags || {})} }],
     tests: [{ name: 'valid', functions: [0], lines: { 0: [[9, 10], [13, 14]] } }, { name: 'fault', functions: [0], lines: { 0: [[9, 12], [14, 14]] } },
       { name: 'stray', functions: [0], lines: { 0: [[9, 10]] } }, { name: 'solo', functions: [0], lines: { 0: [[9, 11]] } }] };
-    ${opts.exports ? '' : `S.ev.testResults = { sha256: 'r1', coverageProfiles: { directory: 'p', collected: 3, absent: 0, unreadable: 0 } };`}`);
+    ${opts.exports ? '' : `S.ev.testResults = { sha256: 'r1', coverageProfiles: { directory: 'p', collected: 3, absent: 0, unreadable: 0 },
+      tests: ['valid', 'fault', 'stray', 'solo'].map((id, k) => ({ id, coverage: { testRun: k, inAggregate: true } })) };`}
+    ${opts.profilesOnly ? `S.ev.testResults = { sha256: 'r1', coverageProfiles: { directory: 'p', collected: 3, absent: 0, unreadable: 0 }, tests: [{ id: 'valid' }, { id: 'fault' }] };` : ''}`);
   if (opts.evJs) env.run(opts.evJs);
   if (opts.lens) env.run(`S.traceLens = { fn: 0, id: ${JSON.stringify(opts.lens)} };`);
   const d = sample();
@@ -962,11 +968,171 @@ test('an invalid parent is shown with its reason in both views, earns no credit,
   // the requirements view says the same of the same link
   const req = reqPage({ mutate });
   assert.equal(cellText(req, 'LLR-1', 1), '↑SYS-1 · not a high-level requirement');
+  // beside a parent that counts, it is still not drawn as meeting O-LLR-UP
+  const both = reqPage({ mutate: d => {
+    d.report.records.find(r => r.id === 'LLR-1').parents = [{ id: 'HLR-1' }, { id: 'SYS-1' }];
+    d.view.rows.find(r => r.id === 'LLR-1').up = [{ id: 'HLR-1', record: d.report.records.findIndex(r => r.id === 'HLR-1') }, { id: 'SYS-1', record: null }];
+  } });
+  const pills = all(rowOf(both, 'LLR-1').children[1], e => (e.attrs.class || '').startsWith('t-pill'));
+  assert.deepEqual(pills.map(e => [e.textContent, e.attrs.class.split(' ')[1]]), [['HLR-1', 'o-ok'], ['SYS-1 · not a high-level requirement', 'o-none']]);
   const env = setup();
   const d = sample(); mutate(d); env.context.__d = d;
   const idx = env.run('traceIndex(__d)');
   const chain = env.context.tChain(idx, idx.v.rows[2]);
   assert.match(chain, /^LLR-1\n {2}LLR-1 names SYS-1 as a parent, which gives no credit: not a high-level requirement\n/);
+});
+
+test('a requirement verified by test and by analysis shows both obligations in its normal cell', () => {
+  // O-REQ-OTHER is its own obligation beside O-REQ-NORMAL (#35 review)
+  const req = reqPage({ mutate: d => {
+    const llr = d.report.records.find(r => r.id === 'LLR-1');
+    llr.verificationMethod = ['test', 'analysis'];
+    d.report.obligations.push({ obligation: 'O-REQ-OTHER', item: 'LLR-1', outcome: 'gap', reason: 'no verified_by' });
+  } });
+  assert.match(cellText(req, 'LLR-1', 3), /by analysis$/);
+});
+
+test('a planned procedure under release is a gap, in the matrix and in the flow', () => {
+  // O-TP-CASES and O-TP-RUN are gaps for a planned item under release
+  // (crates/trace obligations.rs), and the page must not draw it as not
+  // applicable (#35 review)
+  const mutate = d => {
+    Object.assign(d.report.records.find(r => r.id === 'TP-1'), { status: 'planned', class: 'planned' });
+    for (const o of d.report.obligations) if (o.item === 'TP-1') Object.assign(o, { outcome: 'gap', reason: 'planned: a release baseline holds no planned item', fails: true });
+  };
+  const req = reqPage({ mutate });
+  const tp = all(rowOf(req, 'LLR-1'), e => (e.attrs.class || '').startsWith('t-pill') && e.textContent.startsWith('TP-1'))[0];
+  assert.equal(tp.textContent, 'TP-1 · planned');
+  assert.ok(tp.attrs.class.split(' ').includes('o-gap'), tp.attrs.class);
+  assert.match(tp.attrs.title, /a release baseline holds no planned item/);
+  const env = setup();
+  const d = sample(); mutate(d); env.context.__d = d;
+  const idx = env.run('traceIndex(__d)');
+  const flow = h => all(h, e => (e.attrs.class || '').startsWith('t-vcell') && e.textContent.startsWith('TP-1'))[0];
+  const cell = flow({ children: [].concat(env.context.tFlow(idx, idx.v.rows[2])).filter(Boolean), attrs: {} });
+  assert.ok(cell.attrs.class.split(' ').includes('o-gap'), cell.attrs.class);
+});
+
+test('a tag that resolves to no function is named by its file and line, not by the requirement', () => {
+  const mutate = d => {
+    d.report.edges.push({ requirement: 'LLR-1', role: 'implements', resolution: { outcome: 'outOfScope', reason: 't.c is excluded by [trace] exclude' }, source: { kind: 'tag', file: 't.c', line: 4 } });
+    d.view.rows.find(r => r.id === 'LLR-1').code.push(d.report.edges.length - 1);
+  };
+  const req = reqPage({ mutate });
+  assert.match(cellText(req, 'LLR-1', 2), /t\.c:4 · out of scope/);
+  const env = setup();
+  const d = sample(); mutate(d); env.context.__d = d;
+  const idx = env.run('traceIndex(__d)');
+  assert.match(env.context.tChain(idx, idx.v.rows[2]), /linked by t\.c:4, no credit: out of scope/);
+});
+
+test('the function list sorts by gaps, by place and by name, each its own order', () => {
+  const env = setup();
+  withEvidence(env.run);
+  const d = sample();
+  // ns::g first in the file and worse; f first by name
+  Object.assign(d.view.functions[1], { lines: [1, 3] });
+  d.view.functions[1].counts.gap = 3;
+  Object.assign(d.view.functions[0], { lines: [5, 9] });
+  env.context.__d = d;
+  const idx = env.run('traceIndex(__d)');
+  const order = sort => { env.run(`S.traceSort = ${JSON.stringify(sort)}`); const l = new Element('div'); env.context.traceFnList(l, idx, null, ''); return l.children.slice(1, 3).map(c => c.children[0].textContent); };
+  assert.deepEqual(order('gaps'), ['ns::g', 'f']);
+  assert.deepEqual(order('file'), ['ns::g', 'f']);
+  assert.deepEqual(order('name'), ['f', 'ns::g']);
+});
+
+test('a requirement with no test case still says what of its verification is unmet or declared', () => {
+  // HLR-2 is verified by review: no case, and O-REQ-OTHER declared (#35 review)
+  const env = setup();
+  const d = sample(); env.context.__d = d;
+  const idx = env.run('traceIndex(__d)');
+  const out = [].concat(env.context.tFlow(idx, idx.v.rows.find(r => r.id === 'HLR-2'))).filter(Boolean).map(e => e.textContent).join('\n');
+  assert.match(out, /HLR-2 is verified by review, not by test cases\./);
+  assert.match(out, /Declared · O-REQ-OTHER · HLR-2: verified by review: declared/);
+});
+
+test('a planned child under release is a gap, and a row with no child in force shows its own gap', () => {
+  const p = reqPage({ mutate: d => {
+    for (const o of d.report.obligations) if (o.item === 'LLR-2') Object.assign(o, { outcome: 'gap', reason: 'planned: a release baseline holds no planned item' });
+  } });
+  const kid = all(rowOf(p, 'HLR-1').children[2], e => (e.attrs.class || '').startsWith('t-pill') && e.textContent.startsWith('LLR-2'))[0];
+  assert.ok(kid.attrs.class.split(' ').includes('o-gap'), kid.attrs.class);
+  const lone = reqPage({ mutate: d => {
+    Object.assign(d.report.records.find(r => r.id === 'LLR-1'), { status: 'draft', class: 'draft' });
+    Object.assign(d.report.obligations.find(o => o.item === 'HLR-1' && o.obligation === 'O-HLR-DOWN'), { outcome: 'gap', reason: 'no active LLR' });
+  } });
+  assert.match(cellText(lone, 'HLR-1', 2), /^LLR-1 · draftLLR-2 · planned.*gap$/);
+});
+
+test('a reach dot on a line another entered function also holds is hollow and says so', () => {
+  const env = setup();
+  withEvidence(env.run);
+  // t::n, the test bound to an execution, entered f and h, a function that
+  // is not f's own and begins on f's line 2
+  env.run(`S.ev.functions.push({ id: 3, name: 'h', fileId: 0, lineStart: 2, lineEnd: 8 }); S.ev.tests[0].functions = [0, 3];`);
+  env.context.__d = sample();
+  const idx = env.run('traceIndex(__d)');
+  const body = new Element('div');
+  env.context.renderTraceCode(body, idx, '0');
+  const src = all(body, e => e.attrs.class === 't-src')[0];
+  const dots = ln => all(src.children[ln - 1], e => e.attrs.class === 't-rdot').map(e => e.attrs.title);
+  assert.deepEqual(dots(2), ['t::n hit this line, which h also holds and it entered too: not told apart']);
+  assert.deepEqual(dots(1), ['t::n reached this line (measured)']);
+  assert.deepEqual(dots(3), ['t::n hit this line, which h also holds and it entered too: not told apart']);
+});
+
+test('a developed-into cell of uncredited links alone still shows the row\'s own gap', () => {
+  // HLR-1 with no child, and the tag naming it on f (crediting nothing)
+  const p = reqPage({ mutate: d => {
+    d.view.rows.find(r => r.id === 'HLR-1').down = [];
+    Object.assign(d.report.obligations.find(o => o.item === 'HLR-1' && o.obligation === 'O-HLR-DOWN'), { outcome: 'gap', reason: 'no active LLR' });
+  } });
+  assert.match(cellText(p, 'HLR-1', 2), /^f · not low-levelgap$/);
+});
+
+test('a finding on an ambiguous tag above a function is among its findings', () => {
+  const env = setup();
+  withEvidence(env.run);
+  const d = sample();
+  d.report.edges.push({ requirement: 'LLR-1', role: 'implements', resolution: { outcome: 'ambiguous', candidates: [] }, source: { kind: 'tag', file: 'a.c', line: 10 } });
+  d.view.functions[1].ambiguous = [d.report.edges.length - 1];
+  d.report.findings = [{ code: 'TR-K-02', severity: 'error', file: 'a.c', line: 10, message: 'ambiguous' }];
+  env.context.__d = d;
+  env.context.__idx = env.run('traceIndex(__d)');
+  assert.equal(env.run('tFindingsOf(__idx, __idx.v.functions[1]).length'), 1);
+});
+
+test('a verifies tag that is wrong in itself is drawn red, as an implements tag would be', () => {
+  const p = sensorPage({ mutate: d => {
+    d.report.edges.push({ requirement: 'NOPE-9', role: 'verifies', no_credit: 'it names no defined requirement', resolution: { outcome: 'resolved', place: { file: 'a.c', function: 'f', functionId: 0, lines: [12, 12], whole: false } }, source: { kind: 'tag', pattern: 'CHECKS (\\S+)', file: 'a.c', line: 12 } });
+    d.view.functions[0].edges.push(d.report.edges.length - 1);
+  } });
+  const src = all(p.body, e => e.attrs.class === 't-src')[0];
+  const chip = all(src.children[11], e => (e.attrs.class || '').startsWith('t-req'))[0];
+  assert.equal(chip.attrs.class, 't-req bad');
+  assert.ok(src.children[11].attrs.class.split(' ').includes('implbad'), src.children[11].attrs.class);
+});
+
+test('another measured test\'s hit on a line another function it entered holds is not counted as reached', () => {
+  const env = setup();
+  withEvidence(env.run);
+  // smoke, bound to no execution, entered f and h, which is not f's own and
+  // holds f's line 2 (#35 review)
+  env.run(`S.ev.functions.push({ id: 3, name: 'h', fileId: 0, lineStart: 2, lineEnd: 8 }); S.ev.tests[1].functions = [0, 1, 3];`);
+  env.context.__d = sample();
+  const idx = env.run('traceIndex(__d)');
+  const body = new Element('div');
+  env.context.renderTraceCode(body, idx, '0');
+  const row = all(body, e => (e.attrs.class || '') === 't-r t-in' && e.textContent.startsWith('smoke'))[0];
+  assert.ok(row, 'smoke is listed');
+  assert.doesNotMatch(row.textContent, /reached lines/);
+  assert.match(row.textContent, /^smoke hit line 2, which h also holds and it entered too: not told apart; /);
+});
+
+test('a record of no known kind is named as such, not as "a null"', () => {
+  const p = reqPage({ sel: 'X-1', mutate: d => { d.report.records.push({ id: 'X-1', kind: null, status: 'approved', class: 'active', file: 'r.yaml', line: 9 }); } });
+  assert.match(p.body.textContent, /X-1 is not a requirement of this trace \(it is of no known kind, approved\)\./);
 });
 
 test('the copied chain gives every way up, each parent under its own parent, whatever the order', () => {
@@ -1014,6 +1180,37 @@ test('leaving the trace page drops the marked requirement with the rest of its s
   env.run(`S.traceOpen = true; S.traceLens = { fn: 0, id: 'LLR-1' }; S.traceTop = 120; S.traceDrawn = 'code';`);
   try { env.run('leaveTrace()'); } catch (e) { /* the top bar is not drawn here; the state is reset first */ }
   assert.deepEqual(JSON.parse(JSON.stringify(env.run('[S.traceOpen, S.traceLens, S.traceTop, S.traceDrawn]'))), [false, null, null, null]);
+});
+
+test('a Monarch run that made profiles, with coverage exports given instead, binds the exports by name', () => {
+  // the run recorded coverage_profiles, but the evidence's per-test coverage
+  // is --tests exports: no test carries a profile decision (#35 review)
+  const execs = [{ procedure: 'TP-1', adapter: 'generic', test: 'solo', cases: ['TC-1N'], ended: 'pass', credit: 'credited', reason: 'passed', run: 'g-1' }];
+  const rows = p => all(p.body, e => e.attrs.class === 't-reach')[0].children.map(e => e.textContent);
+  const got = rows(sensorPage({ execs, exports: true, profilesOnly: true }));
+  assert.ok(got.includes('faultmonarch · run r1Test passed · 1/1 requirement line reached (line 11)'), got.join('\n'));
+  assert.ok(!got.some(r => /not of it/.test(r)), got.join('\n'));
+  assert.ok(got.some(r => /^sologeneric · run g-1Test passed · \d+\/\d+/.test(r)), got.join('\n'));
+});
+
+test('a verifies tag in a function is shown as one, never as an implements link', () => {
+  // a test's tag citing LLR-1 on line 12, resolved to the function; and an
+  // ambiguous verifies tag naming LLR-3 (#35 review)
+  const p = sensorPage({ mutate: d => {
+    const at = { outcome: 'resolved', place: { file: 'a.c', function: 'f', functionId: 0, lines: [12, 12], whole: false } };
+    d.report.edges.push({ requirement: 'LLR-1', role: 'verifies', resolution: at, source: { kind: 'tag', pattern: 'CHECKS (\\S+)', file: 'a.c', line: 12 } });
+    d.report.edges.push({ requirement: 'LLR-3', role: 'verifies', resolution: { outcome: 'ambiguous', candidates: [] }, source: { kind: 'tag', pattern: 'CHECKS (\\S+)', file: 'a.c', line: 3 } });
+    d.view.functions[0].edges.push(d.report.edges.length - 2);
+    d.view.functions[0].ambiguous = [d.report.edges.length - 1];
+  } });
+  const src = all(p.body, e => e.attrs.class === 't-src')[0];
+  const chips = all(src.children[11], e => (e.attrs.class || '').startsWith('t-req'));
+  assert.equal(chips.length, 1);
+  assert.ok(!/credited with implementing/.test(chips[0].attrs.title), chips[0].attrs.title);
+  assert.ok(/a verifies tag/.test(chips[0].attrs.title), chips[0].attrs.title);
+  assert.ok(!/the tag on line 12/.test(p.body.textContent), 'the implementation chain names only implements links');
+  const head = all(p.body, e => e.attrs.class === 'fn-head')[0];
+  assert.ok(!/LLR-3/.test(head.textContent), 'an ambiguous verifies tag is no uncredited implements link');
 });
 
 test('two tests of one name under two adapters are two tests: each keeps its own verdict and coverage', () => {

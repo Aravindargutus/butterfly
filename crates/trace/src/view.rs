@@ -388,11 +388,28 @@ pub fn build_with(r: &Report, ev: Option<&Evidence>) -> View {
         let rec = &r.records[i];
         let id = rec.id.as_str();
         let want = parent_kind(rec.kind);
-        let up = rec.parents.iter().map(|p| Up { id: p.id.clone(), record: live(&p.id).filter(|&j| want.is_some() && r.records[j].kind == want) }).collect();
-        let down = rev.children.get(id).map(Vec::as_slice).unwrap_or_default().iter().filter_map(|c| index.get(c.id.as_str()).copied()).collect();
+        let mut up: Vec<Up> = Vec::new();
+        for p in &rec.parents {
+            if !up.iter().any(|u| u.id == p.id) {
+                up.push(Up { id: p.id.clone(), record: live(&p.id).filter(|&j| want.is_some() && r.records[j].kind == want) });
+            }
+        }
+        // each once, though a record may name the same parent or the same
+        // requirement twice
+        let mut down: Vec<usize> = Vec::new();
+        for c in rev.children.get(id).map(Vec::as_slice).unwrap_or_default().iter().filter_map(|c| index.get(c.id.as_str()).copied()) {
+            if !down.contains(&c) {
+                down.push(c);
+            }
+        }
         let code = implementing.get(id).cloned().unwrap_or_default();
         let fns = credited.get(id).cloned().unwrap_or_default();
-        let cases: Vec<usize> = rev.verifiers.get(id).map(Vec::as_slice).unwrap_or_default().iter().filter_map(|c| index.get(c.id.as_str()).copied()).collect();
+        let mut cases: Vec<usize> = Vec::new();
+        for c in rev.verifiers.get(id).map(Vec::as_slice).unwrap_or_default().iter().filter_map(|c| index.get(c.id.as_str()).copied()) {
+            if !cases.contains(&c) {
+                cases.push(c);
+            }
+        }
         let mut procedures: Vec<usize> = Vec::new();
         for &c in &cases {
             for p in rev.implementers.get(r.records[c].id.as_str()).map(Vec::as_slice).unwrap_or_default() {
@@ -410,7 +427,12 @@ pub fn build_with(r: &Report, ev: Option<&Evidence>) -> View {
             .iter()
             .flat_map(|p| of_procedure.get(p).map(Vec::as_slice).unwrap_or_default())
             .copied()
-            .filter(|&k| r.executions[k].cases.iter().any(|c| case_ids.contains(c.as_str())))
+            // an execution of a case its procedure implements: one of a case
+            // it does not is TR-L-07, and runs nothing for that case
+            .filter(|&k| {
+                let x = &r.executions[k];
+                x.cases.iter().any(|c| case_ids.contains(c.as_str()) && rev.implementers.get(c.as_str()).is_some_and(|ps| ps.iter().any(|p| p.id == x.procedure)))
+            })
             .collect();
         executions.sort_unstable();
         let mut obligations: BTreeSet<usize> = BTreeSet::new();

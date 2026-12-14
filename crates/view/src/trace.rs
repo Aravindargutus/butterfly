@@ -86,8 +86,22 @@ pub(crate) fn answer(t: &Trace, path: &Path, text: &str, ev: &butterfly_model::E
     // that load resolved it: not resolved a second time, which could differ
     // or fail and leave it in the answer
     if let Some(dir) = root {
-        let given = t.opts.config.parent().filter(|p| !p.as_os_str().is_empty()).map(display).unwrap_or_default();
+        // the directory of the configuration as its path is shown: "" when
+        // that is the working directory, however the path was given
+        let shown = display(&t.opts.config);
+        let given = Path::new(&shown).parent().map(|p| p.display().to_string()).unwrap_or_default();
         unroot(&mut v, &dir.display().to_string(), &given);
+    }
+    // and the directories of the sidecar and the configuration as they were
+    // given, which a failure to read either names whatever the check
+    // resolved (a file deleted, cut short or replaced while served): each
+    // written as its path is shown
+    for p in [&t.opts.sidecar, &t.opts.config] {
+        if let (true, Some(dir)) = (p.is_absolute(), p.parent()) {
+            let shown = display(p);
+            let given = Path::new(&shown).parent().map(|d| d.display().to_string()).unwrap_or_default();
+            unroot(&mut v, &dir.display().to_string(), &given);
+        }
     }
     v
 }
@@ -178,6 +192,7 @@ fn unscrubbed(t: &Trace, path: &Path, text: &str, ev: &butterfly_model::Evidence
     let (Some(report), Some(binding)) = (cur.report(), cur.binding.as_ref()) else {
         let mut v = refused("stale", cur.reasons);
         v["profile"] = json!(profile.name());
+        v["rebuild"] = json!(rebuild(o, path, display));
         return (v, root);
     };
     let mut report_json = serde_json::to_value(report).unwrap_or_default();
@@ -202,6 +217,27 @@ fn unscrubbed(t: &Trace, path: &Path, text: &str, ev: &butterfly_model::Evidence
     });
     v.as_object_mut().expect("an object").extend(place.as_object().expect("an object").clone());
     (v, root)
+}
+
+/// The `trace build` that writes this sidecar again, from this evidence,
+/// against the configuration, profile and variant it is checked against:
+/// each given as the operator gave it, a default left out.
+fn rebuild(o: &TraceOptions, evidence: &Path, display: &dyn Fn(&Path) -> String) -> String {
+    let q = |p: &Path| crate::sh_quote(&display(p));
+    let mut cmd = format!("butterfly trace build --evidence {}", q(evidence));
+    if o.config != Path::new("butterfly.toml") {
+        cmd += &format!(" --config {}", q(&o.config));
+    }
+    if let Some(p) = &o.profile {
+        cmd += &format!(" --profile {}", crate::sh_quote(p));
+    }
+    if let Some(v) = &o.variant {
+        cmd += &format!(" --variant {}", crate::sh_quote(v));
+    }
+    if o.sidecar != Path::new("trace.json") {
+        cmd += &format!(" -o {}", q(&o.sidecar));
+    }
+    cmd
 }
 
 #[cfg(test)]

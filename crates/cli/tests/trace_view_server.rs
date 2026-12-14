@@ -160,6 +160,50 @@ fn the_profile_is_the_operators_and_a_sidecar_built_under_another_is_stale() {
     let t = json(&mut srv, "/api/trace");
     assert_eq!((t["state"].as_str(), t["profile"].as_str()), (Some("stale"), Some("release")), "{t}");
     assert!(t["reasons"][0].as_str().unwrap().contains("built under the development profile, and is used under release"), "{t}");
+    // the command that builds it again is the one it is checked as
+    assert_eq!(t["rebuild"], "butterfly trace build --evidence evidence.json --profile release", "{t}");
+}
+
+/// A configuration given by its absolute path in the working directory is
+/// shown as the file the working directory holds, and its directory, which
+/// is the working directory, is never served (#35 review).
+#[test]
+fn a_configuration_given_absolute_in_the_working_directory_is_never_served_by_its_path() {
+    let Some(d) = project(None) else { return };
+    let d = d.canonicalize().unwrap();
+    let cfg = d.join("butterfly.toml");
+    let mut srv = serve(&d, &["evidence.json", "--trace", "trace.json", "--trace-config", cfg.to_str().unwrap()]);
+    assert_eq!(json(&mut srv, "/api/trace")["state"], "current");
+    let toml = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, toml.replacen("level = \"C\"", "level = \"Z\"", 1)).unwrap();
+    std::thread::sleep(Duration::from_millis(5600));
+    let (_, body) = common::get(&mut srv, "/api/trace");
+    let t: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(t["state"], "unreadable", "{t}");
+    assert!(t["reasons"][0].as_str().unwrap().starts_with("butterfly.toml: "), "{t}");
+    assert!(!body.contains(&d.display().to_string()), "no absolute path of the project: {body}");
+}
+
+/// A sidecar or configuration given by its absolute path in the working
+/// directory and deleted while served is named as its path is shown, never
+/// by the path that was given (#35 review).
+#[test]
+fn a_sidecar_or_configuration_deleted_while_served_is_never_named_by_its_absolute_path() {
+    let Some(d) = project(None) else { return };
+    let d = d.canonicalize().unwrap();
+    let (side, cfg) = (d.join("trace.json"), d.join("butterfly.toml"));
+    let mut srv = serve(&d, &["evidence.json", "--trace", side.to_str().unwrap(), "--trace-config", cfg.to_str().unwrap()]);
+    assert_eq!(json(&mut srv, "/api/trace")["state"], "current");
+    for gone in [&side, &cfg] {
+        let kept = std::fs::read(gone).unwrap();
+        std::fs::remove_file(gone).unwrap();
+        std::thread::sleep(Duration::from_millis(5600));
+        let (_, body) = common::get(&mut srv, "/api/trace");
+        let t: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(t["state"], "unreadable", "{t}");
+        assert!(!body.contains(&d.display().to_string()), "no absolute path of the project: {body}");
+        std::fs::write(gone, kept).unwrap();
+    }
 }
 
 #[test]

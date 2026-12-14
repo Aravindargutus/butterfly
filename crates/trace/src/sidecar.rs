@@ -245,7 +245,9 @@ pub fn currency(side: &Sidecar, cfg: &Config, profile: Profile, evidence_path: &
 
     // the evidence, and what it was evidence of
     if now.sha256 != then.evidence.sha256 {
-        reasons.push(format!("the evidence is not the file the trace was built from (built from {}, given {})", short(&then.evidence.sha256), short(&now.sha256)));
+        // the recorded digest is the sidecar's: shortened only when it is one
+        let recorded = if crate::results::is_sha256(&then.evidence.sha256) { short(&then.evidence.sha256).to_string() } else { from_sidecar(&then.evidence.sha256) };
+        reasons.push(format!("the evidence is not the file the trace was built from (built from {recorded}, given {})", short(&now.sha256)));
     }
     // compared whatever the digest says: each is a field of the sidecar
     // anyone can edit
