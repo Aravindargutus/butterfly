@@ -83,4 +83,3 @@ test('a hit on a line another function shares is the requirement\'s only where i
   // g claims the line for R1 too: a hit by either is the requirement's
   assert.match(said([0, 1], true), /reached 1 of 1 line\(s\) this requirement claims$/);
 });
-

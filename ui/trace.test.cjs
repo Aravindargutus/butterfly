@@ -1129,4 +1129,3 @@ test('an execution that did not run, or that no run of this build decides, takes
   // and one that ran keeps its coverage
   assert.ok(rows.includes('validmonarch · run r1Test passed · 4/6 requirement lines reached (lines 9–10, 13–14)'), rows.join('\n'));
 });
-
