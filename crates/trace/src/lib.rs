@@ -43,4 +43,5 @@ pub mod obligations;
 pub mod records;
 pub mod results;
 pub mod sidecar;
+pub mod view;
 pub mod yaml;

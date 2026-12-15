@@ -86,6 +86,19 @@ const S = {
   copyCounts: (() => { try { return localStorage.getItem('sl-copy'); } catch { return null; } })() === 'all' ? 'all' : 'this',  // function source pane: counts of the selected compiled copy (default, so the source agrees with its object code), or the sum over every copy
   varMarks: readVarMarks(),   // source pane: mark a hovered variable's declaration and accesses (#53). On unless switched off.
   varMark: { hover: null, focus: null },  // which Variables row the pointer and the keyboard are on
+  traceInfo: null,   // `serve --trace`: { variant } the trace page is about, or null
+  trace: null,       // the trace page's answer: { variant, loading | data, error, idx, at }
+  traceOpen: false,  // whether the trace page is on screen
+  traceDrawn: null,  // the mode the trace page was last drawn in, while it is open
+  traceTop: null,    // where its body was scrolled to, kept through a reload
+  fnAway: null,      // the function the trace page was opened from, kept as it was
+  traceLens: null,   // the code view: { fn, id }, the requirement whose lines the source marks
+  traceFilters: {},  // the trace page's sidebar search, one per mode
+  traceShow: 'all',  // the requirements matrix: the outcome a row must hold to be shown
+  traceQuery: '',    // the requirements matrix: its search
+  traceSort: 'gaps', // the code view's function list: most gaps, file order or name
+  traceTab: 'trace', // the code view's side pane: trace, obligations or findings
+  traceOutside: false, // the code view's list: whether the functions outside the trace are unfolded
 };
 
 const $ = (sel, el = document) => el.querySelector(sel);
@@ -529,7 +542,9 @@ const PROFILE_REASON = {
 // The lines requirement `id` claims, as the requirements matrix scopes them
 // (crates/model/src/reqmatrix.rs, scoped_lines): a function-level tag claims
 // the function's instrumented lines, a line-level tag only its own lines in
-// the function; one source line shared by two functions counts once.
+// the function. Per file, and the functions claiming each line, so that one
+// source line shared by two functions counts once, and whose a hit on it is
+// can be asked of each.
 function reqScope(id) {
   const lines = new Map();
   for (const f of S.ev.functions) {
@@ -543,13 +558,59 @@ function reqScope(id) {
       const l = file.lines[ln - 1];
       return !!l && l.count !== null && l.count !== undefined;
     };
-    const set = lines.get(f.fileId) || new Set();
+    const at = lines.get(f.fileId) || new Map();
+    const add = ln => { const fs = at.get(ln) || []; if (!fs.includes(f.id)) fs.push(f.id); at.set(ln, fs); };
     const end = Math.min(f.lineEnd, file.text.length);
-    if (whole) { for (let ln = Math.max(1, f.lineStart); ln <= end; ln++) if (instrumented(ln)) set.add(ln); }
-    for (const ln of tagged) if (ln >= f.lineStart && ln <= f.lineEnd && instrumented(ln)) set.add(ln);
-    lines.set(f.fileId, set);
+    if (whole) { for (let ln = Math.max(1, f.lineStart); ln <= end; ln++) if (instrumented(ln)) add(ln); }
+    for (const ln of tagged) if (ln >= f.lineStart && ln <= f.lineEnd && instrumented(ln)) add(ln);
+    lines.set(f.fileId, at);
   }
   return lines;
+}
+
+// Whose code a line is, where more than one function holds it: the rule of
+// crates/model/src/nesting.rs, mirrored (keep the two alike). Line coverage
+// counts lines of a file; a hit is a function's own only where the other
+// code that ran on the line is its own text: the same function compiled
+// again, a copy written at the same place to the column, or code within it.
+const fnCols = f => f.colStart != null && f.colEnd != null;
+const fnColocated = (a, b) => a.fileId === b.fileId && a.lineStart === b.lineStart && a.lineEnd === b.lineEnd
+  && fnCols(a) && a.colStart === b.colStart && a.colEnd === b.colEnd;
+function fnWithin(inner, outer) {
+  const at = f => [f.fileId, f.lineStart, f.lineEnd, f.colStart ?? null, f.colEnd ?? null].join(',');
+  if (inner.fileId !== outer.fileId || at(inner) === at(outer)) return false;
+  if (!(outer.lineStart <= inner.lineStart && inner.lineEnd <= outer.lineEnd)) return false;
+  const strictly = outer.lineStart < inner.lineStart && inner.lineEnd < outer.lineEnd;
+  const before = (l1, c1, l2, c2) => l1 < l2 || (l1 === l2 && c1 <= c2);
+  const columns = fnCols(outer) && fnCols(inner) && before(outer.lineStart, outer.colStart, inner.lineStart, inner.colStart) && before(inner.lineEnd, inner.colEnd, outer.lineEnd, outer.colEnd);
+  const rest = (inner.name || '').startsWith(outer.name || '\u0000') ? inner.name.slice(outer.name.length) : '';
+  return strictly || columns || (rest.length > 2 && rest.startsWith('::'));
+}
+const fnSameDecl = (a, b) => a.fileId === b.fileId && a.lineStart === b.lineStart && a.lineEnd === b.lineEnd
+  && (a.colStart ?? null) === (b.colStart ?? null) && (a.colEnd ?? null) === (b.colEnd ?? null) && a.name === b.name;
+const fnPartOf = (o, f) => fnSameDecl(o, f) || fnColocated(o, f) || fnWithin(o, f);
+// Whose is a hit on line `ln` of evidence function `fid`, given the
+// functions that ran (`ran`)? 'its', 'notRun', or the other functions that
+// ran there whose code is not its own text.
+function hitOwner(ran, fid, ln) {
+  const f = S.ev.functions[fid];
+  if (!f || !(ran || []).includes(fid)) return 'notRun';
+  const others = ran.filter(g => g !== fid).map(g => S.ev.functions[g])
+    .filter(o => o && o.fileId === f.fileId && o.lineStart <= ln && ln <= o.lineEnd && !fnPartOf(o, f)).map(o => o.id);
+  return others.length ? others : 'its';
+}
+// Is a hit on line `ln`, by a test that entered `ran`, a hit on code that
+// claims it (`claiming`) for the requirement? Through a claimer that ran,
+// with every other code that ran there its own text or a claimer too. Of a
+// line hit that is not: the others whose hit it may be, for saying so.
+function claimedHit(ran, ln, claiming) {
+  let unclear = null;
+  for (const fid of claiming) {
+    const o = hitOwner(ran, fid, ln);
+    if (o === 'its' || (Array.isArray(o) && o.every(g => claiming.includes(g)))) return { hit: true };
+    if (Array.isArray(o)) unclear = (unclear || []).concat(o.filter(g => !claiming.includes(g)));
+  }
+  return { hit: false, unclear };
 }
 
 // A Monarch test's coverage beside its status: how many of the lines
@@ -564,14 +625,25 @@ function coverageTag(t, id) {
   }
   const run = S.ev.tests[c.testRun];
   const scope = reqScope(id);
+  // a line it hit counts where its code that claims the line ran there: a
+  // neighbour on the line that it entered instead, or as well, is not this
+  // requirement's code (crates/model/src/reqmatrix.rs, claimed_hit)
   let total = 0, reached = 0;
-  for (const [fid, set] of scope) {
-    const ranges = (run && run.lines && run.lines[fid]) || [];
-    for (const ln of set) { total++; if (ranges.some(([a, b]) => a <= ln && ln <= b)) reached++; }
+  const unclear = new Set();
+  for (const [fileId, at] of scope) {
+    const ranges = (run && run.lines && run.lines[fileId]) || [];
+    for (const [ln, claiming] of at) {
+      total++;
+      if (!ranges.some(([a, b]) => a <= ln && ln <= b)) continue;
+      const got = claimedHit(run.functions, ln, claiming);
+      if (got.hit) reached++;
+      else if (got.unclear) got.unclear.forEach(g => unclear.add(g));
+    }
   }
   if (!total) return h('span', { class: 'rp-tag' }, 'coverage attributed; no code here claims this requirement');
+  const apart = unclear.size ? `; lines it hit that ${[...unclear].map(g => (S.ev.functions[g] || {}).name || g).join(', ')} also hold${unclear.size === 1 ? 's' : ''}, which it entered too, are not told apart and not counted` : '';
   return h('span', { class: 'rp-tag ' + (reached === total ? 'ok' : ''), style: reached ? '' : 'color:var(--unc)' },
-    `its coverage reached ${reached} of ${total} line(s) this requirement claims`);
+    `its coverage reached ${reached} of ${total} line(s) this requirement claims${apart}`);
 }
 
 // Monarch's verdicts for one requirement (#16), from the results file the
@@ -1041,6 +1113,8 @@ async function init() {
   // `serve --min-mcdc`: the threshold the deciding MC/DC fraction is judged
   // against instead of the saved one, named wherever a verdict is shown.
   S.minMcdc = boot.minMcdc == null ? null : boot.minMcdc;
+  // `serve --trace`: the variant the trace page is about, or null
+  S.traceInfo = boot.trace || null;
   const wanted = localStorage.getItem('sl-variant');
   S.variant = (S.variants.find(v => v.name === wanted) || S.variants[0] || { name: null }).name;
   // At startup there is no prior view to keep, so a load failure is fatal:
@@ -1084,6 +1158,8 @@ async function init() {
     // identifier the click target rather than the line.
   }, { capture: true, ...on });
 
+  const tb = $('#traceBtn');
+  if (tb) { tb.classList.toggle('hidden', !S.traceInfo); tb.onclick = () => navigate('#/trace'); }
   $('#provBtn').onclick = () => { const p = $('#prov'); p.classList.toggle('hidden'); if (!p.classList.contains('hidden')) renderProvenance(p); };
   $('#sort').value = S.sort;
   $('#sort').onchange = e => { S.sort = e.target.value; renderSidebar(); };
@@ -1110,6 +1186,9 @@ function isEditable(el) {
 function viewerKeydown(e) {
   if (e.key === 'Escape') { closeModal(); const p = $('#prov'); if (p) p.classList.add('hidden'); }
   if (isEditable(e.target) || isEditable(document.activeElement)) return;
+  // On the trace page '/' finds in its own list, and the function view's
+  // keys stand down: they would leave the page.
+  if (S.traceOpen) { const q = $('#traceSearch'); if (e.key === '/' && q) { e.preventDefault(); q.focus(); } return; }
   const search = $('#search');
   if (e.key === '/' && search) { e.preventDefault(); search.focus(); return; }
   if (e.key === 'f') { if (S.fnId != null) navigate(`#/file/${fn(S.fnId).fileId}/L${fn(S.fnId).lineStart}`); else if (S.fileId != null && S.ev.files[S.fileId].functionIds.length) navigate(`#/fn/${S.ev.files[S.fileId].functionIds[0]}`); }
@@ -1170,6 +1249,8 @@ async function loadVariant(name, rerender = true) {
   // is actually in effect -- not before, so a failed load never wipes the cache
   // of the variant still on screen.
   resetReq();
+  // a function kept as it was is the last variant's, not this one's
+  S.fnAway = null;
   S.ev = ev; S.evCache.set(name, ev);
   S.res = new Map((res.entries || []).map(e => [e.key, e]));
   if (S.mode === 'measured' && !ev.measured) S.mode = 'plain';
@@ -1189,7 +1270,9 @@ async function loadVariant(name, rerender = true) {
     }
     S.defs = m;
     // Whatever is already on screen was rendered without links, so redraw it.
-    if (m.size) route();
+    // the trace page draws no definition links, and a redraw would take its
+    // search's focus and close what is open
+    if (m.size && !S.traceOpen) route();
   }).catch(() => {});
   if (rerender) { renderTop(); renderSidebar(); renderCaveat(); route(); }
   return true;
@@ -1233,12 +1316,20 @@ const TAB_ALIAS = { butterfly: 'calls' };
 const tabOf = t => TABS.includes(t) ? t : (TAB_ALIAS[t] || 'flow');
 
 function routeInner() {
+  // the trace page keeps the sidebar and the top bar for its own
+  if (traceRoute(location.hash)) { if (S.fnId != null) S.fnAway = S.fnId; S.fnId = null; renderTrace(); return; }
+  leaveTrace();
+  // only straight back from the trace page does a function keep its state
+  const away = S.fnAway;
+  S.fnAway = null;
   const m = location.hash.match(/^#\/fn\/(\d+)(?:\/(\w+))?/);
   if (location.hash.startsWith('#/compare')) { S.fnId = null; renderCompare(); renderSidebar(true); return; }
   const fm = location.hash.match(/^#\/file\/(\d+)(?:\/L(\d+))?/);
   if (fm && file(+fm[1])) { S.fnId = null; S.fileId = +fm[1]; renderFile(+fm[1], fm[2] ? +fm[2] : null); renderSidebar(true); return; }
   if (m && fn(+m[1])) {
-    if (S.fnId !== +m[1]) { S.selBlock = null; S.focusGap = null; S.zoom = 'fit'; }
+    // back from the trace page to the function it was opened from: as it was
+    const back = away === +m[1];
+    if (S.fnId !== +m[1] && !back) { S.selBlock = null; S.focusGap = null; S.zoom = 'fit'; }
     S.fnId = +m[1];
     if (m[2]) S.tab = tabOf(m[2]);
     renderFunction();
@@ -1262,6 +1353,7 @@ function renderTop() {
     vbar.append(seg, h('button', { class: 'ghost', onclick: () => navigate('#/compare') }, 'Compare'));
   }
   const chips = $('#chips'); chips.innerHTML = '';
+  if (S.traceOpen) { traceChips(chips); return; }
   const chip = (label, val, cls) => chips.append(h('span', { class: 'chip', title: label }, h('i', { class: 'dot', style: `background: var(--${cls})` }), h('span', { class: 'lbl' }, label), h('b', {}, val)));
   chip('Lines', fmtPct(pct(s.linesCovered, s.linesTotal)), 'cov');
   chip('Branches', fmtPct(pct(s.branchesCovered, s.branchesTotal)), 'cov');
@@ -1349,9 +1441,12 @@ function caveatParts(mode, measured, caveats) {
 // describing the overlay that was on screen a click ago.
 function setMode(mode) { S.mode = mode; localStorage.setItem('sl-mode', mode); renderCaveat(); }
 function renderCaveat() {
-  const parts = caveatParts(S.mode, S.ev.measured, S.ev.provenance.caveats);
-  // The object-code MC/DC trace is from an emulator (§9.3).
-  if (S.ev.objectMcdc) parts.push({ lead: 'Object-code MC/DC', text: 'traced under QEMU, an emulator, not the target computer.', serious: false });
+  // the trace page's own statement: what its outcomes are, and are not
+  const parts = S.traceOpen ? traceCaveatText() : caveatParts(S.mode, S.ev.measured, S.ev.provenance.caveats);
+  if (!S.traceOpen) {
+    // The object-code MC/DC trace is from an emulator (§9.3).
+    if (S.ev.objectMcdc) parts.push({ lead: 'Object-code MC/DC', text: 'traced under QEMU, an emulator, not the target computer.', serious: false });
+  }
   // `stmt`, not `t`: `.t` is the SYNTAX-TOKEN class (app.css `.t { color:
   // #82aaff }`), picked here as a layout hook without noticing it already
   // carried a colour, so the one sentence on the page whose job is to say
@@ -1359,7 +1454,7 @@ function renderCaveat() {
   // tool where blue is a token and also reads as an accent (#217). Its own
   // class inherits `#caveat`'s `var(--fg-2)` and cannot collide as the token
   // palette changes.
-  $('#caveat').innerHTML = parts.map(p => `<span class="w${p.serious ? ' bad' : ''}">${esc(p.lead)}</span><span class="stmt">${esc(p.text)}</span>`).join('');
+  $('#caveat').innerHTML = parts.map(p => `<span class="w${p.serious ? ' bad' : ''}${p.plain ? ' plain' : ''}">${esc(p.lead)}</span><span class="stmt">${esc(p.text)}</span>`).join('');
 }
 const stale = f => !!(S.ev.baseline && s2oOf(f) && (S.ev.baseline.functionsSourceChanged.includes(f.name) || S.ev.baseline.functionsObjectChanged.includes(f.name) || S.ev.baseline.status === 'changed'));
 const staleWhy = f => { const b = S.ev.baseline; if (!b) return ''; if (b.functionsSourceChanged.includes(f.name)) return 'source changed since the baseline'; if (b.functionsObjectChanged.includes(f.name)) return 'object code changed for unchanged source (compiler/options)'; return 'compiler, options or constructs changed since the baseline'; };
@@ -2758,7 +2853,9 @@ function renderSource(pane, f) {
   }, 0);
 }
 
-function highlight(src) {
+// `links` off draws identifiers as text: the trace page's source is read,
+// not navigated, and a definition link would leave the page.
+function highlight(src, links = true) {
   // Group 6 is a bare identifier. It is matched last, so a keyword, a type, a
   // number, a comment or a string is consumed first and never becomes a link
   // -- `int` in a comment is prose, not a definition.
@@ -2768,7 +2865,7 @@ function highlight(src) {
     out += esc(src.slice(last, m.index));
     if (m[6]) {
       // an identifier: a link only when the index actually knows it
-      out += defLink(m[6]);
+      out += links ? defLink(m[6]) : esc(m[6]);
     } else {
       const cls = m[1] ? 'c' : m[2] ? 's' : m[3] ? 'k' : m[4] ? 't' : 'n';
       out += `<span class="${cls}">${esc(m[0])}</span>`;
@@ -3388,7 +3485,7 @@ async function loadFreshness(name, gen, tries = 3) {
       if (gen !== variantGen) return;
       if (f) {
         S.fresh = f;
-        if (f.stale) { renderTop(); if (S.fnId == null || S.tab === 'changes') route(); }
+        if (f.stale) { renderTop(); if (!S.traceOpen && (S.fnId == null || S.tab === 'changes')) route(); }
         return;
       }
     }
@@ -3401,7 +3498,7 @@ async function loadFreshness(name, gen, tries = 3) {
   }
   S.fresh = { unknown: true, reasons: ['butterfly could not check whether the change history is still current: the server was busy or the check failed. Reload to try again.'] };
   renderTop();
-  if (S.fnId == null || S.tab === 'changes') route();
+  if (!S.traceOpen && (S.fnId == null || S.tab === 'changes')) route();
 }
 
 function freshnessBanner(container) {
@@ -5079,6 +5176,1333 @@ async function api(url, body, rerender = true, target = null) {
     if (S.ev && S.ev.changes) loadFreshness(targetVariant, targetGen);
   }
   return true;
+}
+
+/* ---------------- trace (T3) ---------------- */
+// The trace page (#/trace): the trace data of the sidecar `serve --trace`
+// was given, read from the requirements or from the code. Read-only: it
+// shows what /api/trace answers, and changes no record.
+//
+// The server checks the sidecar's currency each time the page asks, as
+// `trace export` does. A current sidecar comes with the check run afresh
+// (`report`) and the joins the server made of it (`view`: rows and
+// functions that name the report's records, links, executions and
+// obligation rows by index). A stale or unreadable one comes with its
+// reasons only, and the page shows no number and no verdict from it (trace
+// design §9.3). Every outcome drawn is an obligation row's: the page
+// decides nothing, and counts only what the view grouped.
+//
+// Routes: #/trace, #/trace/req[/<requirement ID>], #/trace/code[/<function id>].
+
+// worst first: the order a summary is read in
+const T_OUTCOMES = ['gap', 'notChecked', 'declared', 'notApplicable', 'satisfied'];
+const T_WORD = { satisfied: 'satisfied', declared: 'declared', gap: 'gap', notChecked: 'not checked', notApplicable: 'not applicable' };
+const T_PLURAL = { ...T_WORD, gap: 'gaps' };
+// Outcome classes carry an `o-` prefix: `.gap` is already the Gaps tab's card.
+const T_CLS = { satisfied: 'o-ok', declared: 'o-decl', gap: 'o-gap', notChecked: 'o-nc', notApplicable: 'o-na' };
+const T_KIND = { system: 'SYS', 'high-level': 'HLR', 'low-level': 'LLR', 'test-case': 'TC', 'test-procedure': 'TP' };
+let traceGen = 0;
+
+// The route's mode and selection, or null when the hash is not the trace
+// page's. A requirement ID is any text, so it travels percent-encoded.
+function traceRoute(hash) {
+  const m = String(hash || '').match(/^#\/trace(?:\/(req|code)(?:\/(.*))?)?$/);
+  if (!m) return null;
+  let sel = null;
+  if (m[2]) { try { sel = decodeURIComponent(m[2]); } catch (e) { sel = m[2]; } }
+  return { mode: m[1] || 'req', sel };
+}
+const traceHash = (mode, sel) => `#/trace/${mode}` + (sel != null && sel !== '' ? '/' + encodeURIComponent(sel) : '');
+
+// The lists the trace JSON leaves out when they are empty (serde
+// `skip_serializing_if` in crates/trace: check.rs Report, records.rs Record,
+// view.rs FnTrace), put back as empty lists, so that no reader of an answer
+// has to remember which ones can be missing.
+const T_OMITTED = {
+  report: ['edges', 'runs', 'executions', 'waivers', 'findings'],
+  record: ['verificationMethod', 'parents', 'verifies', 'implements', 'executes', 'codeClaims', 'testClaims'],
+  fn: ['ambiguous', 'edges', 'requirements', 'obligations'],
+};
+function traceFill(d) {
+  const r = d.report, v = d.view;
+  for (const k of T_OMITTED.report) if (!Array.isArray(r[k])) r[k] = [];
+  for (const x of r.records) for (const k of T_OMITTED.record) if (!Array.isArray(x[k])) x[k] = [];
+  for (const f of v.functions) for (const k of T_OMITTED.fn) if (!Array.isArray(f[k])) f[k] = [];
+  return d;
+}
+// Lookups over one current answer, made once per answer.
+function traceIndex(d) {
+  traceFill(d);
+  const r = d.report, v = d.view;
+  const rec = new Map(r.records.map((x, i) => [x.id, i]));
+  const row = new Map(v.rows.map((x, i) => [x.id, i]));
+  const fnOf = new Map(v.functions.map((x, i) => [x.functionId, i]));
+  const byItem = new Map();
+  r.obligations.forEach((o, i) => { if (!byItem.has(o.item)) byItem.set(o.item, []); byItem.get(o.item).push(i); });
+  const findings = new Map();
+  (r.findings || []).forEach((f, i) => { if (f.id) { if (!findings.has(f.id)) findings.set(f.id, []); findings.get(f.id).push(i); } });
+  return { d, r, v, rec, row, fnOf, byItem, findings };
+}
+
+const tTotal = c => c.satisfied + c.declared + c.gap + c.notChecked + c.notApplicable;
+// The words for a set of counts, worst first: what a badge says, and the
+// class that colours it. A count of what does not apply never reads as a
+// pass, and neither does one of what was not checked.
+function tSummary(c) {
+  const n = tTotal(c);
+  if (!n) return { text: 'no obligation', cls: 'o-na' };
+  if (c.gap) return { text: `${c.gap} ${c.gap === 1 ? 'gap' : 'gaps'}`, cls: 'o-gap' };
+  if (c.notChecked) return { text: `${c.notChecked} not checked`, cls: 'o-nc' };
+  const applicable = n - c.notApplicable;
+  if (!applicable) return { text: `${c.notApplicable} not applicable`, cls: 'o-na' };
+  if (c.declared) return { text: `${c.satisfied} of ${applicable} · ${c.declared} declared`, cls: 'o-decl' };
+  return { text: `${c.satisfied} of ${applicable}`, cls: 'o-ok' };
+}
+// Every outcome present, worst first, as "2 gaps · 9 satisfied".
+const tBreakdown = c => T_OUTCOMES.filter(k => c[k]).map(k => `${c[k]} ${c[k] === 1 ? T_WORD[k] : T_PLURAL[k]}`).join(' · ');
+// A stacked bar of the counts, in the order satisfied → declared → gap →
+// not checked → not applicable, each segment its share.
+function tBar(c) {
+  const n = tTotal(c);
+  const bar = h('div', { class: 't-bar', title: tBreakdown(c) || 'no obligation' });
+  if (!n) return bar;
+  for (const k of ['satisfied', 'declared', 'gap', 'notChecked', 'notApplicable']) if (c[k]) bar.append(h('i', { class: T_CLS[k], style: `width:${(100 * c[k] / n).toFixed(3)}%` }));
+  return bar;
+}
+
+// Ask the server for the trace of the variant on screen. A late answer --
+// one overtaken by a newer request or by a variant switch -- is dropped.
+async function traceLoad() {
+  const want = S.variant;
+  const gen = ++traceGen;
+  S.trace = { variant: want, loading: true };
+  drawTrace();
+  let data = null, error = null;
+  try { data = await authJson('/api/trace' + vq()); } catch (e) { error = e; }
+  // a newer request, or another variant, has taken over
+  if (gen !== traceGen || S.variant !== want) return;
+  if (error && error.needsToken) return;
+  S.trace = { variant: want, data, error, idx: data && data.state === 'current' ? traceIndex(data) : null, at: new Date() };
+  drawTrace();
+}
+
+// Entering the page asks the server again: a trace is shown as current only
+// as of the moment it was checked. Moving within the page does not.
+function renderTrace() {
+  const entering = !S.traceOpen;
+  S.traceOpen = true;
+  if (typeof document !== 'undefined' && document.body) document.body.classList.add('trace-mode');
+  if (entering || !S.trace || S.trace.variant !== S.variant) traceLoad();
+  else drawTrace();
+}
+function leaveTrace() {
+  if (!S.traceOpen) return;
+  S.traceOpen = false;
+  // entering again starts at the top
+  S.traceDrawn = null;
+  S.traceTop = null;
+  S.traceLens = null;
+  if (typeof document !== 'undefined' && document.body) document.body.classList.remove('trace-mode');
+  const bar = $('#modebar');
+  if (bar) { bar.innerHTML = ''; bar.classList.add('hidden'); }
+  renderTop();
+  renderCaveat();
+}
+
+// Drawn from a fetch as well as from route(), so it keeps route()'s promise:
+// a page that fails to draw says so, rather than stay blank.
+function drawTrace() {
+  try { drawTraceInner(); } catch (e) {
+    console.error(e);
+    const content = $('#content');
+    if (content) content.innerHTML = `<div class="empty" style="color:var(--unc);text-align:left"><b>The trace page failed to render</b><pre style="white-space:pre-wrap">${esc(e.stack || e)}</pre></div>`;
+  }
+}
+function drawTraceInner() {
+  const r = traceRoute(location.hash);
+  const content = $('#content');
+  if (!r || !content) return;
+  // a redraw within one mode keeps the reader's place, through a reload
+  // ("Check again") too: the place is the last one a drawn trace had
+  const was = content.querySelector && content.querySelector('.trace-body');
+  if (S.traceDrawn !== r.mode) S.traceTop = null;
+  else if (was && !(was.dataset && was.dataset.loading)) S.traceTop = was.scrollTop;
+  S.traceDrawn = r.mode;
+  content.innerHTML = '';
+  traceModeBar(r);
+  const body = h('div', { class: 'trace-body' });
+  content.append(h('div', { class: 'trace-page' }, body));
+  const t = S.trace || {};
+  const data = t.data;
+  if (t.loading) { body.dataset.loading = '1'; body.append(h('div', { class: 'empty' }, 'Checking trace.json against this evidence…')); }
+  else if (t.error) body.append(traceProblem('The trace could not be fetched', [String(t.error.message || t.error)], true));
+  else if (data && data.state === 'current') {
+    if (r.mode === 'code') renderTraceCode(body, t.idx, r.sel);
+    else renderTraceReq(body, t.idx, r.sel);
+  } else if (data) body.append(traceNotCurrent(data));
+  if (!t.loading && S.traceTop) body.scrollTop = S.traceTop;
+  const sel = body.querySelector && body.querySelector('.sel');
+  if (sel && sel.scrollIntoView) sel.scrollIntoView({ block: 'nearest' });
+  renderTraceSide(r);
+  renderTop();
+  renderCaveat();
+}
+
+function traceModeBar(r) {
+  const bar = $('#modebar');
+  if (!bar) return;
+  bar.innerHTML = '';
+  bar.classList.remove('hidden');
+  const t = S.trace || {};
+  const current = t.data && t.data.state === 'current';
+  const tab = (mode, label) => h('button', { class: r.mode === mode ? 'on' : '', 'aria-pressed': String(r.mode === mode), disabled: current ? null : 'disabled', onclick: () => navigate(traceHash(mode, null)) }, label);
+  bar.append(
+    h('span', { class: 'mono muted' }, '#trace'),
+    h('div', { class: 'seg' }, tab('code', 'From the code'), tab('req', 'From the requirements')),
+    h('span', { class: 'muted trace-note' }, r.mode === 'req'
+      ? 'Read-only: it shows trace.json, and changes no record. Click a row to open it; click a function to open it in the code view.'
+      : 'Read-only: it shows trace.json, and changes no record.'),
+    // a trace that is not current has its own button, beside its reasons
+    current ? h('button', { class: 'ghost', title: 'Ask the server to check trace.json again', onclick: () => traceLoad() }, 'Check again') : null,
+    h('button', { class: 'ghost', title: 'Open this page in a window of its own', onclick: () => window.open(location.href, '_blank') }, 'Open in its own window ↗'));
+}
+
+// A box of reasons: why there is nothing to show.
+function traceProblem(title, reasons, retry) {
+  return h('div', { class: 'trace-problem' },
+    h('h2', {}, title),
+    reasons.length ? h('ul', {}, reasons.map(x => h('li', {}, x))) : null,
+    retry ? h('button', { class: 'ghost', onclick: () => traceLoad() }, 'Try again') : null);
+}
+
+// What the page says when there is no current trace to show. Never a
+// number, never a verdict.
+function traceNotCurrent(d) {
+  if (d.state === 'off') {
+    return h('div', { class: 'trace-problem' }, h('h2', {}, 'No trace was given to this server'),
+      h('p', {}, 'The trace page shows a trace sidecar, and only one it is given: nothing is found by itself. Build one and serve it:'),
+      h('pre', { class: 'mono' }, 'butterfly trace build --evidence evidence.json\nbutterfly serve evidence.json --trace trace.json'));
+  }
+  if (d.state === 'other-variant') {
+    return h('div', { class: 'trace-problem' }, h('h2', {}, `The trace is about variant ${d.variant}`),
+      h('p', {}, `This server shows trace.json against variant ${d.variant} only; variant ${S.variant} is on screen.`),
+      h('button', { class: 'ghost', onclick: () => switchVariant(d.variant) }, `Switch to ${d.variant}`));
+  }
+  const stale = d.state === 'stale';
+  const ev = (S.variants.find(v => v.name === S.variant) || {}).path || 'evidence.json';
+  return h('div', { class: 'trace-problem' },
+    h('h2', {}, stale ? `${d.sidecar} is stale` : `${d.sidecar} cannot be used`),
+    h('p', {}, stale
+      ? `It no longer describes what it is checked against${d.profile ? ` (the ${d.profile} profile, ${d.config} and this evidence)` : ''}, so none of its numbers or verdicts is shown.`
+      : 'It could not be read now, so none of its numbers or verdicts is shown.'),
+    h('ul', {}, (d.reasons || []).map(x => h('li', {}, x))),
+    stale ? [h('p', {}, 'Build it again, then check again:'), h('pre', { class: 'mono' }, d.rebuild || `butterfly trace build --evidence ${ev}`)] : null,
+    h('button', { class: 'ghost', onclick: () => traceLoad() }, 'Check again'));
+}
+
+// The top bar on the trace page: whether trace.json is current, the
+// profile and the level it was checked under. A profile is shown, not
+// offered: it is part of what the sidecar is bound to.
+function traceChips(chips) {
+  const t = S.trace || {};
+  const d = t.data;
+  const chip = (label, val, cls, title) => chips.append(h('span', { class: 'chip', title: title || label }, cls ? h('i', { class: 'dot', style: `background: var(--${cls})` }) : null, h('span', { class: 'lbl' }, label), h('b', {}, val)));
+  if (t.loading) { chip('trace.json', 'checking…', 'unk'); return; }
+  if (!d || t.error) { chip('trace.json', 'not fetched', 'unc'); return; }
+  const state = { current: 'current', stale: 'stale', unreadable: 'unreadable', off: 'not given', 'other-variant': `variant ${d.variant}` }[d.state] || d.state;
+  chip(d.sidecar || 'trace.json', state, d.state === 'current' ? 'cov' : d.state === 'off' || d.state === 'other-variant' ? 'unk' : 'unc',
+    d.state === 'current' ? `bound to this evidence, ${d.config} and the ${d.profile} profile, and the files it read; checked ${t.at ? t.at.toLocaleTimeString() : ''}` : 'see the page for why');
+  if (d.profile) chip('profile', d.profile, null, 'the profile it is checked under (serve --trace-profile, else [trace] default_profile)');
+  if (d.level) chip('level', d.level, null, 'the software level [trace] level assigns');
+}
+
+function traceCaveatText() {
+  const d = S.trace && S.trace.data;
+  const lead = d && d.state === 'current' ? `Trace from ${d.sidecar}` : 'Trace';
+  const what = d && d.state === 'current'
+    ? `, current: bound to this evidence, ${d.config} and the ${d.profile} profile, and the files it read, checked when the page opened. `
+    : ': a trace sidecar is shown only while it is current, and nothing is shown from one that is not. ';
+  return [{ lead, plain: true, text: what + 'Only resolved links give credit; an ambiguous or unresolved one is shown and gives none. A test\'s reach is drawn only where per-test coverage measured it. Butterfly reports what the records and the evidence show; it is not a qualification or a certification.' }];
+}
+
+// The sidebar on the trace page: the list each mode reads from.
+function renderTraceSide(r) {
+  const side = $('#traceside');
+  if (!side) return;
+  const idx = S.trace && S.trace.idx;
+  const req = r.mode === 'req';
+  // a redraw keeps the list where the reader left it, and the search its focus
+  const old = side.querySelector && side.querySelector('#tracelist');
+  const keepTop = old && side.dataset.mode === r.mode ? old.scrollTop : 0;
+  const hadFocus = !!(document.activeElement && document.activeElement.id === 'traceSearch');
+  side.dataset.mode = r.mode;
+  side.innerHTML = '';
+  const q = h('input', { id: 'traceSearch', type: 'search', placeholder: req ? 'Find requirement…  ( / )' : 'Find function…  ( / )', 'aria-label': req ? 'Find a requirement by ID or text' : 'Find a function by name or file', autocomplete: 'off', spellcheck: 'false', value: S.traceFilters[r.mode] || '' });
+  const list = h('div', { id: 'tracelist', class: 'fnlist' });
+  const sort = req ? null : h('select', { 'aria-label': 'order the functions by', onchange: e => { S.traceSort = e.target.value; drawTrace(); } },
+    Object.entries(T_SORTS).map(([k, label]) => h('option', { value: k, selected: S.traceSort === k || null }, label)));
+  side.append(h('div', { class: 'side-head' }, h('span', {}, req ? 'Requirements' : 'Functions'), sort), h('div', { class: 'side-search' }, q), list);
+  const fill = () => { list.innerHTML = ''; if (!idx) { list.append(h('div', { class: 'empty' }, 'Nothing to list until the trace is current.')); return; } (req ? traceReqList : traceFnList)(list, idx, r.sel, (S.traceFilters[r.mode] || '').trim().toLowerCase()); };
+  q.oninput = e => { S.traceFilters[r.mode] = e.target.value; fill(); };
+  fill();
+  if (keepTop) list.scrollTop = keepTop;
+  const active = list.querySelector && list.querySelector('.active');
+  if (active && active.scrollIntoView) active.scrollIntoView({ block: 'nearest' });
+  if (hadFocus && q.focus) { q.focus(); if (q.setSelectionRange) q.setSelectionRange(q.value.length, q.value.length); }
+}
+
+// ---- shared by both modes ----
+
+// The class of the worst outcome among obligations `ois`: what a pill for
+// an item says at a glance. Nothing but not applicable is `na`; nothing at
+// all is null.
+const T_RANK = { gap: 4, notChecked: 3, declared: 2, satisfied: 1, notApplicable: 0 };
+function tWorst(idx, ois) {
+  let worst = null;
+  for (const i of ois || []) { const o = idx.r.obligations[i].outcome; if (worst == null || T_RANK[o] > T_RANK[worst]) worst = o; }
+  return worst;
+}
+// A function's name without its file: the item is `<file>::<name>`, and a
+// name can hold `::` of its own.
+const tFnName = f => f.file && f.item.startsWith(f.file + '::') ? f.item.slice(f.file.length + 2) : f.item;
+const tClsOf = outcome => outcome == null ? 'o-none' : T_CLS[outcome];
+// The obligations an item carries, by obligation code.
+const tOf = (idx, item, code) => (idx.byItem.get(item) || []).filter(i => !code || idx.r.obligations[i].obligation === code);
+// Why an item's obligations came out as they did, one line each, worst first.
+function tWhy(idx, ois) {
+  return [...ois].sort((a, b) => T_RANK[idx.r.obligations[b].outcome] - T_RANK[idx.r.obligations[a].outcome])
+    .map(i => { const o = idx.r.obligations[i]; return `${o.obligation}: ${T_WORD[o.outcome]} — ${o.reason}`; }).join('\n');
+}
+// A pill: an item with its outcome's colour. `go` makes it a link.
+function tPill(text, outcome, title, go) {
+  return h('span', { class: `t-pill ${tClsOf(outcome)}${go ? ' go' : ''}`, title: title || null, ...(go ? activatable(e => { e.stopPropagation(); go(); }) : {}) }, h('i', {}), text);
+}
+const tNone = text => h('span', { class: 't-none' }, text);
+function tCopy(text, btn) {
+  const done = ok => { if (btn) { const was = btn.textContent; btn.textContent = ok ? 'Copied' : 'Could not copy'; setTimeout(() => { btn.textContent = was; }, 1400); } };
+  try { navigator.clipboard.writeText(text).then(() => done(true), () => done(false)); } catch (e) { done(false); }
+}
+
+// What the executions of a row came to: "2 of 2 pass", "1 pass · 1 fail",
+// "2 not checked". The colour is what they give their procedure (credit),
+// not how the test ended: a pass of another build gives none.
+const T_ENDED = ['fail', 'conflict', 'flaky', 'notRun', 'notChecked', 'passAfterRetry', 'pass'];
+const T_ENDED_WORD = { pass: 'pass', passAfterRetry: 'pass after a retry', fail: 'fail', flaky: 'flaky', conflict: 'conflict', notRun: 'not run', notChecked: 'not checked' };
+const T_ENDED_PAST = { pass: 'passed', passAfterRetry: 'passed after a retry', fail: 'failed', flaky: 'flaky', conflict: 'in conflict', notRun: 'not run', notChecked: 'not checked' };
+const T_ENDED_TEST = { pass: 'Test passed', passAfterRetry: 'Test passed after a retry', fail: 'Test failed', flaky: 'Test flaky', conflict: 'Results in conflict', notRun: 'Test not run', notChecked: 'Result not checked' };
+// How an execution ended and what it gives, apart, with why where it gives
+// none: "passed · no credit · <why>" is never read as "passed · credited".
+function tCredited(e) {
+  const word = { credited: 'credited', waived: 'waived', notChecked: 'not checked', gap: 'no credit' }[e.credit] || e.credit;
+  const waivers = [...new Set(Object.values(e.waived || {}))];
+  const why = e.credit === 'credited' ? '' : e.noCredit || (e.credit === 'waived' && waivers.length ? `by ${waivers.join(', ')}` : '')
+    || (e.reason && !Object.values(T_ENDED_PAST).includes(e.reason) && e.reason !== 'skipped' ? e.reason : '');
+  return `${T_ENDED_PAST[e.ended] || e.ended} · ${word}${why ? ` · ${why}` : ''}`;
+}
+function tResults(execs) {
+  if (!execs.length) return null;
+  const by = {};
+  for (const e of execs) by[e.ended] = (by[e.ended] || 0) + 1;
+  const credit = execs.some(e => e.credit === 'gap') ? 'gap' : execs.some(e => e.credit === 'notChecked') ? 'notChecked' : execs.some(e => e.credit === 'waived') ? 'declared' : 'satisfied';
+  const text = by.pass === execs.length ? `${execs.length} of ${execs.length} pass`
+    : T_ENDED.filter(k => by[k]).map(k => `${by[k]} ${T_ENDED_WORD[k]}`).join(' · ');
+  const reasons = [...new Set(execs.filter(e => e.credit !== 'credited').map(e => e.noCredit || e.reason))];
+  return { text, credit, reasons };
+}
+
+// ---- from the requirements ----
+
+const T_FILTERS = [['all', 'All'], ['gap', 'Gaps'], ['notChecked', 'Not checked'], ['notApplicable', 'Not applicable'], ['declared', 'Declared']];
+// The statuses a reader is told about on the row: what is not simply in force.
+const tStatus = rec => rec.status || rec.class;
+// A test case's category, which a case written without one lacks (TR-I-03).
+const tCat = c => c.category || 'no category';
+// How an edge resolved, in words.
+const T_RES = { resolved: 'resolved', ambiguous: 'ambiguous', unresolved: 'unresolved', outOfScope: 'out of scope' };
+// Why a link gives no credit, or null where it gives some. An implements
+// link credits only as O-CODE-REQ credits it (and the view joins it):
+// resolved, able to credit, to an active low-level requirement. `short`
+// is for a pill or a chip, `long` for its title.
+function tNoCredit(idx, e) {
+  if (e.no_credit) return { short: e.no_credit, long: e.no_credit, red: true };
+  const out = e.resolution ? e.resolution.outcome : 'unresolved';
+  if (out !== 'resolved') return { short: T_RES[out] || out, long: `${T_RES[out] || out}${e.resolution && e.resolution.reason ? `: ${e.resolution.reason}` : ''}`, red: true };
+  if (e.role !== 'implements') return null;
+  const i = idx.rec.get(e.requirement);
+  const rec = i == null ? null : idx.r.records[i];
+  if (!rec) return { short: 'not defined', long: `${e.requirement} is not defined`, red: true };
+  if (rec.kind !== 'low-level') return { short: `not low-level`, long: `${e.requirement} is ${rec.kind === 'high-level' ? 'a high-level' : rec.kind === 'system' ? 'a system' : 'not a'} requirement: the code obligation asks for an active low-level one` };
+  if (rec.class !== 'active') return { short: tStatus(rec), long: `${e.requirement} is ${tStatus(rec)}: it is not in force` };
+  return null;
+}
+// The kind of a requirement's parents: one level up.
+const T_PARENT = { 'high-level': 'system', 'low-level': 'high-level' };
+// Why a parent requirement `child` names is not one that counts, or null
+// where it does. The view gives such a parent no record (O-HLR-UP and
+// O-LLR-UP take it the same way): retired, not defined, or not of the kind
+// one level up. A chain never climbs through one.
+function tParentWhy(idx, child, u) {
+  if (u.record != null) return null;
+  const p = idx.rec.has(u.id) ? idx.r.records[idx.rec.get(u.id)] : null;
+  if (!p) return 'no record';
+  if (p.class === 'retired') return `${tStatus(p)}: not in force`;
+  const kind = T_PARENT[child && child.kind];
+  return kind ? `not a ${kind} requirement` : `a ${(child && child.kind) || 'requirement'} requirement takes no parent`;
+}
+// Every way up from `row` through parents that count, each from the top
+// down to `row` (at most `limit`, the rest counted), and each parent named
+// that does not count, with why.
+function tPaths(idx, row, limit = 50) {
+  const paths = [], loose = [], named = new Set();
+  let more = 0;
+  const walk = (r, below, onPath) => {
+    const rec = idx.r.records[r.record];
+    for (const u of r.up) {
+      const why = tParentWhy(idx, rec, u);
+      if (why && !named.has(`${r.id}>${u.id}`)) { named.add(`${r.id}>${u.id}`); loose.push({ child: r.id, parent: u.id, why }); }
+    }
+    const here = [r, ...below];
+    const ups = r.up.filter(u => u.record != null && idx.row.has(u.id) && !onPath.has(u.id));
+    if (!ups.length) { if (paths.length < limit) paths.push(here); else more++; return; }
+    for (const u of ups) walk(idx.v.rows[idx.row.get(u.id)], here, new Set([...onPath, u.id]));
+  };
+  walk(row, [], new Set([row.id]));
+  return { paths, more, loose };
+}
+
+// The cells of one requirement row, from the view's joins and the report.
+function tReqCells(idx, row) {
+  const R = idx.r, rec = R.records[row.record];
+  const ownUp = tOf(idx, row.id, rec.kind === 'high-level' ? 'O-HLR-UP' : 'O-LLR-UP');
+  const ownDown = tOf(idx, row.id, rec.kind === 'system' ? 'O-SYS-DOWN' : 'O-HLR-DOWN');
+  const ownCode = tOf(idx, row.id, 'O-LLR-CODE');
+  const goReq = id => idx.row.has(id) ? () => navigate(traceHash('req', id)) : null;
+  // a case or a procedure: its own obligations' colour; one not in force
+  // says what it is, and carries none unless its profile gives it some (a
+  // planned item under release is a gap)
+  const tItemPill = (x, more = '') => {
+    const ois = idx.byItem.get(x.id) || [];
+    if (x.class !== 'active') return tPill(`${x.id}${more} · ${tStatus(x)}`, ois.length ? tWorst(idx, ois) : 'notApplicable', `${x.id} is ${tStatus(x)}: it is not in force, and gives no credit${ois.length ? `\n${tWhy(idx, ois)}` : ''}`);
+    return tPill(x.id + more, tWorst(idx, ois), tWhy(idx, ois));
+  };
+  // a parent or child not in force: what it is, coloured by its own
+  // obligations (none for a draft or retired one; a gap for a planned one
+  // under release)
+  const tNotInForce = (id, x) => {
+    const ois = idx.byItem.get(id) || [];
+    return tPill(`${id} · ${tStatus(x)}`, ois.length ? tWorst(idx, ois) : 'notApplicable', `${id} is ${tStatus(x)}: it is not in force, and gives no credit${ois.length ? `\n${tWhy(idx, ois)}` : ''}`, goReq(id));
+  };
+  // an obligation of the row's own that is unmet, as its own pill
+  const tUnmet = ois => { const w = tWorst(idx, ois); return w === 'gap' || w === 'notChecked' || w === 'declared' ? tPill(T_WORD[w], w, tWhy(idx, ois)) : null; };
+  // traces up
+  let up;
+  if (rec.kind === 'system') up = tNone('system level');
+  else if (rec.derived) up = tPill('derived', tWorst(idx, ownUp), tWhy(idx, ownUp));
+  else if (!row.up.length) up = tPill('no parent', tWorst(idx, ownUp), tWhy(idx, ownUp));
+  else up = h('span', { class: 't-cell up' }, h('span', { class: 't-arrow' }, '↑'), row.up.map(u => {
+    // `record` is null for a parent that does not count: retired, of another
+    // kind than one level up, or no record at all (the code view's rule)
+    const p = u.record != null ? R.records[u.record] : null;
+    const why = tParentWhy(idx, rec, u);
+    // each parent its own colour: the obligation is met by any parent that
+    // counts, and one that does not is never drawn as meeting it
+    if (why) return tPill(`${u.id} · ${why}`, null, `${u.id}: ${why}; it gives no credit`, goReq(u.id));
+    if (p.class !== 'active') return tNotInForce(u.id, p);
+    return tPill(u.id, tWorst(idx, ownUp), tWhy(idx, ownUp), goReq(u.id));
+  }), row.up.some(u => u.record != null && R.records[u.record].class === 'active') ? null : tUnmet(ownUp));
+  // developed into: its children, and the code credited with implementing
+  // it -- a claim can name a requirement at any level
+  const kids = row.down.map(ci => { const c = R.records[ci]; return c.class !== 'active' ? tNotInForce(c.id, c) : tPill(c.id, tWorst(idx, ownDown), tWhy(idx, ownDown), goReq(c.id)); });
+  // the row's own obligations down, where nothing in force carries their
+  // colour: no child in force, no code credited
+  const unmetDown = [];
+  if (!row.down.some(ci => R.records[ci].class === 'active')) unmetDown.push(tUnmet(ownDown));
+  if (rec.kind === 'low-level' && !row.functions.length) unmetDown.push(tUnmet(ownCode));
+  const fns = row.functions.map(fi => {
+    const f = idx.v.functions[fi];
+    const ois = rec.kind === 'low-level' ? ownCode : f.obligation == null ? [] : [f.obligation];
+    return tPill(tFnName(f), tWorst(idx, ois), `${f.item}\n${tWhy(idx, ois)}`, () => navigate(traceHash('code', f.functionId)));
+  });
+  // a link that gives no credit is shown, and says why: red where the link
+  // itself is wrong, neutral where it lands on code and the requirement is
+  // not one code can be credited with (high-level, planned, draft)
+  const loose = row.code.map(ei => R.edges[ei]).map(e => [e, tNoCredit(idx, e)]).filter(([, w]) => w)
+    .map(([e, w]) => {
+      const at = e.source.claim || (e.resolution && e.resolution.place && e.resolution.place.function) || (e.source.kind === 'tag' ? `${e.source.file}:${e.source.line}` : e.requirement);
+      const fn = e.resolution && e.resolution.place && idx.fnOf.has(e.resolution.place.functionId) ? idx.v.functions[idx.fnOf.get(e.resolution.place.functionId)] : null;
+      return tPill(`${fn ? tFnName(fn) : at} · ${w.short}`, w.red ? 'gap' : null, `${at}: ${w.long}; it gives no credit`, fn ? () => navigate(traceHash('code', fn.functionId)) : null);
+    });
+  let down;
+  if (kids.length || fns.length || loose.length) down = h('span', { class: 't-cell' }, kids, fns, loose, unmetDown.filter(Boolean));
+  else if (rec.kind === 'low-level') down = tPill(rec.class === 'planned' ? 'no code yet' : 'no code', tWorst(idx, ownCode), tWhy(idx, ownCode));
+  else down = ownDown.length ? tPill('none', tWorst(idx, ownDown), tWhy(idx, ownDown)) : tNone('—');
+  // cases, by category; a requirement verified otherwise says how
+  const caseCell = category => {
+    const own = tOf(idx, row.id, category === 'normal' ? 'O-REQ-NORMAL' : 'O-REQ-ROB');
+    const cs = row.cases.map(ci => R.records[ci]).filter(c => c.category === category);
+    // a method beside test (analysis, review, inspection) has an obligation
+    // of its own, shown whatever the test cases are
+    const other = category === 'normal' ? tOf(idx, row.id, 'O-REQ-OTHER') : [];
+    const by = other.length ? tPill(`by ${(rec.verificationMethod || []).filter(m => m !== 'test').join(', ') || 'other means'}`, tWorst(idx, other), tWhy(idx, other)) : null;
+    if (cs.length) {
+      // the requirement's own obligation, where its cases do not meet it
+      const ow = tWorst(idx, own);
+      const unmet = ow === 'gap' || ow === 'notChecked' || ow === 'declared';
+      return h('span', { class: 't-cell' }, cs.map(c => tItemPill(c)), unmet ? tPill(T_WORD[ow], ow, tWhy(idx, own)) : null, by);
+    }
+    if (own.length) return by ? h('span', { class: 't-cell' }, tPill('no case', tWorst(idx, own), tWhy(idx, own)), by) : tPill('no case', tWorst(idx, own), tWhy(idx, own));
+    if (by) return by;
+    return tNone(category === 'normal' && rec.kind === 'system' ? 'no test method' : '—');
+  };
+  const others = row.cases.map(ci => R.records[ci]).filter(c => c.category !== 'normal' && c.category !== 'robustness');
+  const normal = caseCell('normal');
+  const procs = row.procedures.length ? h('span', { class: 't-cell' }, row.procedures.map(pi => tItemPill(R.records[pi]))) : tNone('—');
+  const res = tResults(row.executions.map(i => R.executions[i]));
+  const results = !res ? tNone('—') : h('span', { class: 't-res' },
+    h('span', { class: 't-out ' + T_CLS[res.credit], title: row.executions.map(i => { const e = R.executions[i]; return `${e.test} (${e.procedure}): ${T_ENDED_WORD[e.ended]} — ${e.noCredit || e.reason}`; }).join('\n') }, res.text),
+    res.reasons.length === 1 && res.credit !== 'satisfied' ? h('span', { class: 't-small', title: res.reasons[0] }, res.reasons[0]) : null);
+  return { up, down, normal: others.length ? h('span', { class: 't-cell' }, normal, others.map(c => tItemPill(c, ` · ${tCat(c)}`))) : normal, robust: caseCell('robustness'), procs, results };
+}
+
+// The outcome cell: the worst outcome in words, then the rest.
+function tOutcome(c) {
+  const n = tTotal(c);
+  if (!n) return tNone('—');
+  const first = c.gap ? 'gap' : c.notChecked ? 'notChecked' : c.declared ? 'declared' : c.satisfied ? 'satisfied' : 'notApplicable';
+  const head = first === 'satisfied'
+    ? (c.notApplicable ? `✓ ${c.satisfied} satisfied` : `✓ ${c.satisfied} of ${c.satisfied}`)
+    : `${first === 'gap' ? '✗ ' : ''}${c[first]} ${c[first] === 1 ? T_WORD[first] : T_PLURAL[first]}`;
+  const rest = tBreakdown({ ...c, [first]: 0 });
+  return h('span', { class: 't-res' }, h('span', { class: 't-out ' + T_CLS[first], title: tBreakdown(c) }, head), rest ? h('span', { class: 't-small' }, rest) : null);
+}
+
+// Rows that hold an obligation with this outcome; every row for `all`.
+const tHas = (c, f) => f === 'all' || c[f] > 0;
+// Whether a row matches the search: its ID, its text, its cases,
+// procedures, tests and functions.
+function tReqMatches(idx, row, q) {
+  if (!q) return true;
+  const R = idx.r, rec = R.records[row.record];
+  const words = [row.id, rec.text || '', ...row.cases.map(i => R.records[i].id), ...row.procedures.map(i => R.records[i].id),
+    ...row.executions.map(i => R.executions[i].test), ...row.functions.map(i => idx.v.functions[i].item),
+    // and every function a link of it lands on, credited or not
+    ...row.code.map(i => R.edges[i].resolution).filter(x => x && x.place && idx.fnOf.has(x.place.functionId)).map(x => idx.v.functions[idx.fnOf.get(x.place.functionId)].item)].join('\n').toLowerCase();
+  return q.split(/\s+/).filter(Boolean).every(w => words.includes(w));
+}
+// What DO-178C asks of a derived requirement, and no more: the reason it
+// exists is defined (5.1.2.h, 5.2.2.b), and it is provided to the system
+// processes, the safety assessment included (5.1.1.b, 5.2.1.b). The trace
+// holds the first; whether the second was done is not in it.
+const T_DERIVED = 'DO-178C 5.1.2.h and 5.2.2.b: a derived requirement and the reason it exists are defined. 5.1.1.b and 5.2.1.b: derived requirements are provided to the system processes, including the system safety assessment process; the trace does not record that.';
+// Analysed functions in the trace that implement no requirement (TR-U-03):
+// those whose own O-CODE-REQ is a gap, as the check counts them. That asks
+// for a link to an active low-level requirement, so a function credited only
+// with a high-level or a planned one is among them, its link shown.
+const tCodeOutcome = (idx, f) => f.obligation == null ? null : idx.r.obligations[f.obligation].outcome;
+const tOrphans = idx => idx.v.functions.filter(f => f.scope === 'in' && tCodeOutcome(idx, f) === 'gap');
+const tOutside = idx => idx.v.functions.filter(f => f.scope !== 'in');
+
+function renderTraceReq(body, idx, sel) {
+  const R = idx.r, c = R.counts;
+  const filter = S.traceShow || 'all';
+  // toolbar: what to show
+  const chipsEl = h('div', { class: 't-filters', role: 'group', 'aria-label': 'Show the rows that hold' },
+    T_FILTERS.map(([k, label]) => h('button', { class: `t-fchip ${k === 'all' ? '' : T_CLS[k]}${filter === k ? ' on' : ''}`, 'aria-pressed': String(filter === k), onclick: () => { S.traceShow = k; drawTrace(); } }, label, h('b', {}, k === 'all' ? tTotal(c) : c[k]))));
+  const search = h('input', { id: 'traceQuery', type: 'search', class: 't-search', placeholder: 'Find a requirement, case, procedure or test…', 'aria-label': 'Find a requirement, case, procedure or test', autocomplete: 'off', spellcheck: 'false', value: S.traceQuery || '' });
+  search.oninput = e => { S.traceQuery = e.target.value; fillRows(); };
+  body.append(h('div', { class: 't-toolbar' }, chipsEl, h('span', { class: 'spacer' }), search));
+  if (sel && !idx.row.has(sel)) body.append(h('div', { class: 't-missing' }, `${sel} is not a requirement of this trace${idx.rec.has(sel) ? ` (it is ${R.records[idx.rec.get(sel)].kind ? `a ${R.records[idx.rec.get(sel)].kind}` : 'of no known kind'}, ${tStatus(R.records[idx.rec.get(sel)])})` : ''}.`));
+  // summary: every obligation of the check, as the report counts them
+  const fails = R.failedObligations;
+  body.append(h('div', { class: 't-summary' },
+    h('b', {}, `${tTotal(c)} obligations`), tBar(c),
+    h('span', { class: 't-legend' }, ['satisfied', 'gap', 'notChecked', 'notApplicable', 'declared'].map(k => h('span', { class: 't-out ' + T_CLS[k] }, `${c[k]} ${c[k] === 1 ? T_WORD[k] : T_PLURAL[k]}`))),
+    h('span', { class: 'muted t-sumtext' }, `Under ${R.settings.profile}, ${fails === 0 ? 'no obligation fails' : fails === 1 ? '1 obligation fails' : `${fails} obligations fail`} the check` +
+      (R.errors ? `, and ${R.errors === 1 ? '1 finding is an error' : `${R.errors} findings are errors`}` : '') + `: trace check exits ${R.exit}.`)));
+  // the matrix
+  const table = h('table', { class: 't-mx' },
+    h('colgroup', {}, ['t-c-req', 't-c-up', 't-c-down', 't-c-tc', 't-c-tc', 't-c-tp', 't-c-res', 't-c-out'].map(cl => h('col', { class: cl }))),
+    h('thead', {},
+      h('tr', { class: 't-grp' }, h('th', {}), h('th', { colspan: '2', class: 'impl' }, h('span', {}, 'Implementation')), h('th', { colspan: '4', class: 'verif' }, h('span', {}, 'Verification')), h('th', {})),
+      h('tr', {}, ['Requirement', 'Traces up', 'Developed into', 'Normal-range case', 'Robustness case', 'Procedure', 'Results', 'Outcome'].map(t => h('th', {}, t)))));
+  const tbody = h('tbody', {});
+  table.append(tbody);
+  body.append(h('div', { class: 't-mx-wrap' }, table));
+  // the rows, drawn again on each keystroke: the words are read here, as
+  // they stand now, never from when the page was drawn
+  function fillRows() {
+    const q = (S.traceQuery || '').trim().toLowerCase();
+    tbody.innerHTML = '';
+    let shown = 0, lastGroup = 'hierarchy';
+    const sect = (text, title) => tbody.append(h('tr', { class: 't-sect' }, h('td', { colspan: '8', ...(title ? { title } : {}) }, text)));
+    for (const row of idx.v.rows) {
+      // the open row is shown whatever the filter or the search, and says so:
+      // a link to it must lead somewhere
+      const hidden = !tHas(row.counts, filter) || !tReqMatches(idx, row, q);
+      if (hidden && row.id !== sel) continue;
+      if (row.group !== lastGroup) { lastGroup = row.group; row.group === 'derived' ? sect('Derived: no parent, each with the reason it exists', T_DERIVED) : sect('Unparented: no parent in force, and not derived'); }
+      const rec = R.records[row.record];
+      const open = sel === row.id;
+      const cells = tReqCells(idx, row);
+      const tags = [h('span', { class: 't-st' + (rec.class !== 'active' ? ' ' + rec.class : '') }, tStatus(rec)), rec.derived ? h('span', { class: 't-st' }, 'derived') : null,
+        hidden ? h('span', { class: 't-st', title: 'opened by a link; the filter or the search would hide it' }, 'outside the filter') : null];
+      const tr = h('tr', { class: 't-row' + (open ? ' sel' : '') + (rec.class !== 'active' ? ' dim' : ''), 'data-id': row.id, tabindex: '0', 'aria-expanded': String(open),
+        onclick: () => navigate(traceHash('req', open ? null : row.id)),
+        onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); navigate(traceHash('req', open ? null : row.id)); } } },
+        h('td', {}, h('div', { class: 't-rq' },
+          h('div', { class: 't-top' }, row.depth ? h('span', { class: 't-tree', style: `padding-left:${(row.depth - 1) * 12}px` }, '└') : null, h('span', { class: 't-id' }, row.id), tags),
+          h('div', { class: 't-txt', title: rec.text || '' }, rec.text || ''))),
+        h('td', {}, cells.up), h('td', {}, cells.down), h('td', {}, cells.normal), h('td', {}, cells.robust), h('td', {}, cells.procs), h('td', {}, cells.results), h('td', {}, tOutcome(row.counts)));
+      tbody.append(tr);
+      if (open) tbody.append(tReqDetail(idx, row));
+      shown++;
+    }
+    // the analysed functions no requirement claims, and those left out
+    const orphans = tOrphans(idx).filter(f => tHas(f.counts, filter) && (!q || q.split(/\s+/).filter(Boolean).every(w => f.item.toLowerCase().includes(w))));
+    if (orphans.length) {
+      sect('Analysed functions that implement no requirement (TR-U-03)');
+      for (const f of orphans) {
+        const ois = f.obligation == null ? [] : [f.obligation];
+        // a link wrong in itself is red and says why; one to a requirement
+        // code is not credited with is neutral, and leads to its row
+        const loose = tFnLinks(idx, f).map(l => l.red
+          ? tPill(`${l.id} · ${l.why}`, 'gap', `${l.id} · ${l.why}: gives no credit`)
+          : tPill(l.id, null, `${l.why}; it gives no credit`, idx.row.has(l.id) ? () => navigate(traceHash('req', l.id)) : null));
+        tbody.append(h('tr', { class: 't-row', tabindex: '0', onclick: () => navigate(traceHash('code', f.functionId)), onkeydown: e => { if (e.key === 'Enter') navigate(traceHash('code', f.functionId)); } },
+          h('td', {}, h('div', { class: 't-rq' }, h('div', { class: 't-top' }, h('span', { class: 't-id fn' }, tFnName(f)), h('span', { class: 't-st' }, 'function')),
+            h('div', { class: 't-txt', title: ois.length ? R.obligations[ois[0]].reason : '' }, `${f.file || '?'}:${f.lines[0]}` + (ois.length ? ` · ${R.obligations[ois[0]].reason}` : '')))),
+          h('td', { colspan: '2' }, loose.length ? h('span', { class: 't-cell' }, loose) : tNone('none')),
+          h('td', {}, tNone('—')), h('td', {}, tNone('—')), h('td', {}, tNone('—')), h('td', {}, tNone('—')), h('td', {}, tOutcome(f.counts))));
+        shown++;
+      }
+    }
+    const outside = tOutside(idx);
+    if (outside.length && (filter === 'all' || filter === 'notApplicable') && !q) {
+      const excluded = outside.filter(f => f.scope === 'excluded').length;
+      tbody.append(h('tr', { class: 't-sect quiet' }, h('td', { colspan: '8' },
+        `${outside.length} analysed ${outside.length === 1 ? 'function is' : 'functions are'} outside the trace` +
+        (excluded ? ` (${excluded === outside.length ? 'all' : excluded} by [trace] exclude)` : '') + ': each has its code obligation, not applicable. Open them from the code view.')));
+    }
+    if (!shown) tbody.append(h('tr', {}, h('td', { colspan: '8', class: 'empty' }, 'No row matches.')));
+  }
+  fillRows();
+}
+
+// The opened row: what is not satisfied and why, the executions, and the
+// ways out of it.
+function tReqDetail(idx, row) {
+  const R = idx.r, rec = R.records[row.record];
+  const all = row.obligations.map(i => [i, R.obligations[i]]).sort((a, b) => T_RANK[b[1].outcome] - T_RANK[a[1].outcome]);
+  const notSat = all.filter(([, o]) => o.outcome !== 'satisfied');
+  const item = ([, o]) => h('div', { class: 't-it ' + T_CLS[o.outcome] }, h('b', {}, `${T_WORD[o.outcome][0].toUpperCase() + T_WORD[o.outcome].slice(1)} · ${o.obligation}`), ` · ${o.item}: ${o.reason}`, o.fails ? h('span', { class: 't-fails' }, ' fails the check') : null);
+  const list = h('div', { class: 't-items' }, notSat.length ? notSat.map(item)
+    : !all.length ? h('div', { class: 't-it o-na' }, h('b', {}, 'No obligation'), rec.class !== 'active' ? ` · ${row.id} is ${tStatus(rec)}: it is not in force, and carries none` : ` · none applies to ${row.id}`)
+    : h('div', { class: 't-it o-ok' }, h('b', {}, 'Satisfied'), ` · all ${all.length} obligations of this row`));
+  const more = h('div', { class: 't-items hidden' }, all.filter(([, o]) => o.outcome === 'satisfied').map(item));
+  const execs = row.executions.map(i => R.executions[i]);
+  const statement = h('div', { class: 't-statement hidden' },
+    h('div', {}, h('b', {}, row.id), ` · ${rec.kind} · ${tStatus(rec)} · ${rec.file}:${rec.line}`),
+    h('p', {}, rec.text || 'This record has no statement.'),
+    rec.rationale ? h('p', { class: 'muted' }, h('b', {}, 'Rationale: '), rec.rationale) : null);
+  const fns = row.functions.map(fi => idx.v.functions[fi]);
+  const copyBtn = h('button', { class: 't-btn', onclick: e => { e.stopPropagation(); tCopy(tChain(idx, row), copyBtn); } }, 'Copy the chain');
+  return h('tr', { class: 't-expand' }, h('td', { colspan: '8' },
+    list,
+    execs.length ? h('div', { class: 't-execs' }, execs.map(e => h('div', { class: 't-exec ' + ({ credited: 'o-ok', waived: 'o-decl', notChecked: 'o-nc', gap: 'o-gap' }[e.credit] || 'o-nc') },
+      h('code', {}, e.test), ` (${e.adapter}, ${e.procedure}; ${e.cases.join(', ')}): ${T_ENDED_WORD[e.ended]}`,
+      e.run ? ` in run ${e.run}` : '', ` — ${e.noCredit || e.reason}`,
+      e.attempts && e.attempts.length > 1 ? ` · attempts ${e.attempts.map(a => a.verdict).join(', ')}` : '',
+      e.disposition ? h('div', { class: 't-small' }, `Disposition by ${e.disposition.reviewer}, ${e.disposition.date}${e.disposition.problemReport ? `, ${e.disposition.problemReport}` : ''}: ${e.disposition.explanation}. The execution stays ${T_ENDED_WORD[e.ended]}.`) : null,
+      Object.keys(e.waived || {}).length ? h('div', { class: 't-small' }, `Waived: ${Object.entries(e.waived).map(([c, w]) => `${c} by ${w}`).join(', ')}`) : null))) : null,
+    more, statement,
+    h('div', { class: 't-acts' },
+      fns.map(f => h('button', { class: 't-btn', onclick: e => { e.stopPropagation(); navigate(traceHash('code', f.functionId)); } }, `Open ${tFnName(f)} in the code view →`)),
+      h('button', { class: 't-btn', onclick: e => { e.stopPropagation(); statement.classList.toggle('hidden'); } }, 'Show the statement'),
+      all.length > notSat.length && notSat.length ? h('button', { class: 't-btn', onclick: e => { e.stopPropagation(); more.classList.toggle('hidden'); } }, `Show the ${all.length - notSat.length} satisfied`) : null,
+      copyBtn)));
+}
+
+// The chain of a row as text: up to the system level, down to the code,
+// and its verification, each link with the outcome the report gives it.
+function tChain(idx, row) {
+  const R = idx.r;
+  // each way up on a line of its own, so that every parent stays with its
+  // own parent when the text is pasted into a review record
+  const { paths, more, loose } = tPaths(idx, row);
+  const name = r => r.id + (R.records[r.record].derived ? ' (derived)' : '');
+  const lines = paths.map(p => p.map(name).join(' → '));
+  if (more) lines.push(`… and ${more} more way${more === 1 ? '' : 's'} up, not listed`);
+  for (const l of loose) lines.push(`  ${l.child} names ${l.parent} as a parent, which gives no credit: ${l.why}`);
+  for (const fi of row.functions) lines.push(`  implemented by ${idx.v.functions[fi].item}`);
+  for (const ei of row.code) { const e = R.edges[ei], w = tNoCredit(idx, e); if (w) lines.push(`  linked by ${e.source.claim || (e.resolution && e.resolution.place && e.resolution.place.function) || (e.source.kind === 'tag' ? `${e.source.file}:${e.source.line}` : e.requirement)}, no credit: ${w.long}`); }
+  for (const ci of row.cases) {
+    const c = R.records[ci];
+    const procs = row.procedures.map(pi => R.records[pi]).filter(p => (p.implements || []).some(x => x.id === c.id));
+    const ex = row.executions.map(i => R.executions[i]).filter(e => e.cases.includes(c.id) && procs.some(p => p.id === e.procedure));
+    lines.push(`  verified by ${c.id} (${tCat(c)}) → ${procs.map(p => p.id).join(', ') || 'no procedure'}${ex.length ? '' : ' → no execution'}`);
+    for (const e of ex) lines.push(`    ${e.test} (${e.adapter}${e.run ? `, run ${e.run}` : ''}): ${tCredited(e)}`);
+  }
+  lines.push(`  outcome: ${tBreakdown(row.counts) || 'no obligation'}`);
+  return lines.join('\n');
+}
+
+// The requirements in the sidebar: by hierarchy, derived, unparented, then
+// the functions no requirement claims.
+function traceReqList(list, idx, sel, q) {
+  const R = idx.r;
+  let group = null;
+  const head = text => list.append(h('div', { class: 't-ghead' }, text));
+  const heads = { hierarchy: 'system → high level → low level', derived: 'derived', unparented: 'unparented' };
+  for (const row of idx.v.rows) {
+    const rec = R.records[row.record];
+    if (q && row.id !== sel && !(row.id.toLowerCase().includes(q) || (rec.text || '').toLowerCase().includes(q))) continue;
+    if (row.group !== group) { group = row.group; head(heads[group]); }
+    const s = tSummary(row.counts);
+    list.append(h('div', { class: 'fn-row t-srow' + (row.id === sel ? ' active' : ''), style: `padding-left:${12 + row.depth * 12}px`, 'data-id': row.id, ...activatable(() => navigate(traceHash('req', row.id === sel ? null : row.id))) },
+      h('span', { class: 'name' }, row.id), h('span', { class: 'badges' }, h('span', { class: 'badge t-b ' + s.cls }, s.text)),
+      h('span', { class: 't-sub' }, rec.class !== 'active' ? h('span', { class: 't-st ' + rec.class }, tStatus(rec)) : null, rec.text || ''),
+      tBar(row.counts)));
+  }
+  const orphans = tOrphans(idx).filter(f => !q || f.item.toLowerCase().includes(q));
+  if (orphans.length) {
+    head('functions with no requirement');
+    for (const f of orphans) {
+      const s = tSummary(f.counts);
+      list.append(h('div', { class: 'fn-row t-srow', ...activatable(() => navigate(traceHash('code', f.functionId))) },
+        h('span', { class: 'name' }, tFnName(f)), h('span', { class: 'badges' }, h('span', { class: 'badge t-b ' + s.cls }, s.cls === 'o-gap' ? 'gap' : s.text)), tBar(f.counts)));
+    }
+  }
+  if (!list.children.length) list.append(h('div', { class: 'empty' }, 'Nothing matches.'));
+}
+
+// ---- from the code ----
+
+const T_SORTS = { gaps: 'most gaps', file: 'file order', name: 'name' };
+// The functions the code view lists: those in the trace by file, sorted;
+// then those outside it.
+function tFnOrder(idx, sort) {
+  const worst = f => [f.counts.gap, f.counts.notChecked, f.counts.declared];
+  const cmp = {
+    gaps: (a, b) => { const x = worst(a), y = worst(b); return y[0] - x[0] || y[1] - x[1] || y[2] - x[2] || a.lines[0] - b.lines[0]; },
+    file: (a, b) => a.lines[0] - b.lines[0],
+    name: (a, b) => tFnName(a).localeCompare(tFnName(b)),
+  }[sort] || ((a, b) => a.lines[0] - b.lines[0]);
+  const files = new Map();
+  for (const f of idx.v.functions.filter(f => f.scope === 'in')) {
+    const k = f.file || '';
+    if (!files.has(k)) files.set(k, []);
+    files.get(k).push(f);
+  }
+  const groups = [...files.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([file, fns]) => ({ file, fns: fns.sort(cmp) }));
+  return { groups, outside: tOutside(idx).sort((a, b) => (a.file || '').localeCompare(b.file || '') || a.lines[0] - b.lines[0]) };
+}
+// The function the code view opens on: the one asked for, else the first listed.
+function tFnSelected(idx, sel) {
+  if (sel != null && sel !== '') { const i = idx.fnOf.get(+sel); return i == null || !/^\d+$/.test(sel) ? null : idx.v.functions[i]; }
+  const { groups, outside } = tFnOrder(idx, S.traceSort);
+  return (groups[0] && groups[0].fns[0]) || outside[0] || null;
+}
+// The requirement IDs a function's links name, credited or not, with why
+// one gives no credit.
+function tFnLinks(idx, f) {
+  const R = idx.r;
+  const credited = f.requirements.map(id => ({ id, ok: true }));
+  const loose = [];
+  for (const ei of f.edges) {
+    const e = R.edges[ei];
+    if (e.role !== 'implements' || f.requirements.includes(e.requirement)) continue;
+    const w = tNoCredit(idx, e) || { long: 'it gives no credit here', red: true };
+    if (!loose.some(x => x.id === e.requirement)) loose.push({ id: e.requirement, ok: false, why: w.long, red: !!w.red });
+  }
+  for (const ei of f.ambiguous) { const e = R.edges[ei]; if (e.role !== 'implements' || f.requirements.includes(e.requirement)) continue; if (!loose.some(x => x.id === e.requirement)) loose.push({ id: e.requirement, ok: false, why: 'ambiguous: it may name this function or another', red: true }); }
+  return [...credited, ...loose];
+}
+// Whether a function's links name a requirement the records define, though
+// none credits it: "no low-level requirement" rather than "no requirement".
+const tNamesOne = (idx, f) => tFnLinks(idx, f).some(l => idx.rec.has(l.id));
+// A requirement ID as a chip: blue when the function is credited with it;
+// dashed where the link gives none, red where the link is wrong in itself
+// and grey where it names a requirement code is not credited with.
+function tReqChip(l) {
+  return h('span', { class: 't-req' + (l.ok ? '' : l.red ? ' bad' : ' none'), title: l.ok ? `credited with implementing ${l.id}` : `${l.red ? `${l.id}: ` : ''}${l.why}; it gives no credit` }, l.id);
+}
+
+function traceFnList(list, idx, sel, q) {
+  const cur = tFnSelected(idx, sel);
+  const match = f => !q || q.split(/\s+/).filter(Boolean).every(w => f.item.toLowerCase().includes(w));
+  const { groups, outside } = tFnOrder(idx, S.traceSort);
+  const row = f => {
+    const links = tFnLinks(idx, f);
+    const s = tSummary(f.counts);
+    const orphan = f.scope === 'in' && tCodeOutcome(idx, f) === 'gap';
+    const derived = f.requirements.some(id => idx.rec.has(id) && idx.r.records[idx.rec.get(id)].derived);
+    return h('div', { class: 'fn-row t-srow' + (cur && f.functionId === cur.functionId ? ' active' : ''), 'data-fn': f.functionId, ...activatable(() => navigate(traceHash('code', f.functionId))) },
+      h('span', { class: 'name', title: f.item }, tFnName(f)),
+      h('span', { class: 'badges' }, f.scope !== 'in'
+        ? h('span', { class: 'badge t-b o-na' }, f.scope === 'excluded' ? 'excluded' : 'outside')
+        : h('span', { class: 'badge t-b ' + (orphan ? 'o-gap' : s.cls), title: orphan ? idx.r.obligations[f.obligation].reason : tBreakdown(f.counts) }, orphan ? (tNamesOne(idx, f) ? 'no low-level requirement' : 'no requirement') : s.text)),
+      links.length || derived ? h('span', { class: 't-sub' }, links.map(tReqChip), derived ? h('span', { class: 't-st' }, 'derived') : null)
+        : orphan ? h('span', { class: 't-sub' }, 'no tag, and no record names it') : null,
+      tBar(f.counts));
+  };
+  for (const g of groups) {
+    const fns = g.fns.filter(f => match(f) || (cur && f.functionId === cur.functionId));
+    if (!fns.length) continue;
+    list.append(h('div', { class: 't-ghead' }, `▾ ${g.file || '(no file)'} `, h('span', { class: 'muted' }, `· ${g.fns.length} analysed`)));
+    fns.forEach(f => list.append(row(f)));
+  }
+  // those the configuration leaves out: folded until asked for, or searched
+  const out = outside.filter(f => match(f) || (cur && f.functionId === cur.functionId));
+  if (out.length) {
+    const open = S.traceOutside || !!q || (cur && cur.scope !== 'in');
+    list.append(h('div', { class: 't-ghead go', 'aria-expanded': String(open), ...activatable(() => { S.traceOutside = !open; drawTrace(); }) }, `${open ? '▾' : '▸'} outside the trace `, h('span', { class: 'muted' }, `· ${outside.length}`)));
+    if (open) out.forEach(f => list.append(row(f)));
+  }
+  if (!list.children.length) list.append(h('div', { class: 'empty' }, 'Nothing matches.'));
+  const inFns = groups.flatMap(g => g.fns), inScope = inFns.length;
+  // Where the code obligation does not apply (level D: DO-178C Table A-5
+  // asks no trace from Source Code to low-level requirements there, or a
+  // project that turned it off), no function is checked for one, and the
+  // check raises no TR-U-03: "0 of N implement no requirement" would be false.
+  const na = inFns.filter(f => tCodeOutcome(idx, f) === 'notApplicable');
+  if (inScope && na.length === inScope) {
+    list.append(h('div', { class: 't-note muted' },
+      'The code obligation (', h('span', { class: 'mono' }, 'O-CODE-REQ'),
+      `) is not applicable to the ${inScope} analysed ${inScope === 1 ? 'function' : 'functions'}: ${idx.r.obligations[na[0].obligation].reason}. None is checked for a requirement.`));
+    return;
+  }
+  const orphans = tOrphans(idx).length;
+  list.append(h('div', { class: 't-note muted' },
+    `${orphans} of ${inScope} analysed ${inScope === 1 ? 'function implements' : 'functions implement'} no requirement (`, h('span', { class: 'mono' }, 'TR-U-03'),
+    '). Counted over the functions in this evidence, not every function in the build.'));
+}
+
+function renderTraceCode(body, idx, sel) {
+  const f = tFnSelected(idx, sel);
+  if (!f) {
+    body.append(h('div', { class: 't-missing' }, sel != null && sel !== '' ? `Function ${sel} is not one this trace analysed.` : 'This trace analysed no function.'));
+    return;
+  }
+  const R = idx.r, c = f.counts, links = tFnLinks(idx, f);
+  const metric = (n, label, cls) => h('div', { class: 'metric' + (cls ? ' ' + cls : '') }, h('b', {}, n), h('span', {}, label));
+  body.append(h('div', { class: 'fn-head' },
+    h('h1', {}, tFnName(f)),
+    h('span', { class: 'loc' }, `${f.file || '?'}:${f.lines[0]}–${f.lines[1]}`),
+    links.map(tReqChip),
+    h('div', { class: 'metrics' },
+      metric(tTotal(c), 'obligations'), metric(c.satisfied, 'satisfied', 'cov'), metric(c.gap, c.gap === 1 ? 'gap' : 'gaps', c.gap ? 'unc' : ''),
+      metric(c.notChecked, 'not checked'), c.declared ? metric(c.declared, 'declared') : null, c.notApplicable ? metric(c.notApplicable, 'not applicable') : null)));
+  const panes = h('div', { class: 'panes t-panes' });
+  body.append(panes);
+  panes.append(tSourcePane(idx, f), tSidePane(idx, f));
+}
+
+// The tests the trace says verify what this function implements, each with
+// the coverage measured for a run of that name in this evidence: never
+// inferred from the links, and none where no run carries the name.
+// The per-test coverage of execution `e`, or why it has none. An evidence
+// file holds one source of it (the ingest refuses two): a Monarch run's own
+// profiles, which are that run's and bind only to a Monarch execution of
+// it; or coverage exports, which name a test and no adapter or run, and so
+// bind by name only where one adapter alone runs a test of that name. Two
+// executions are one test only where adapter and test are both the same.
+function tCoverage(idx, e) {
+  const runs = (S.ev && S.ev.tests) || [];
+  if (!runs.length) return { why: 'this evidence has no per-test coverage', plain: true };
+  // only a test that ran, in the one run of this build that decides it
+  // (the engine sets `run` for that alone), has coverage of its own: an
+  // absent or skipped one has none, whatever an export of its name holds
+  if (e.ended === 'notRun') return { why: 'it did not run', plain: true };
+  if (!e.run) return { why: 'no run of the analysed build decides it' };
+  const m = runs.find(r => r.name === e.test);
+  const tr = S.ev.testResults;
+  // the coverage is the Monarch run's profiles where its tests carry the
+  // decisions (as the evidence's own check reads it), not merely where the
+  // run made profiles: coverage exports may be given beside such a run
+  if (tr && (tr.tests || []).some(t => t.coverage)) {
+    if (e.adapter === 'monarch' && e.run === tr.sha256) {
+      const t = tr.tests.find(t => t.id === e.test);
+      const k = t && t.coverage ? t.coverage.testRun : null;
+      return k != null && runs[k] ? { run: runs[k], how: 'its own profile in this run' } : { why: 'Monarch attributed no profile of this run to it', plain: true };
+    }
+    return m ? { why: `this evidence's per-test coverage is Monarch run ${String(tr.sha256).slice(0, 12)}'s, and this ${e.adapter} execution is not of it` } : { why: 'no per-test coverage recorded for it', plain: true };
+  }
+  if (!m) return { why: 'no per-test coverage recorded for it', plain: true };
+  if (!idx.adaptersOf) {
+    idx.adaptersOf = new Map();
+    for (const x of idx.r.executions) { const a = idx.adaptersOf.get(x.test) || new Set(); a.add(x.adapter); idx.adaptersOf.set(x.test, a); }
+  }
+  const adapters = [...(idx.adaptersOf.get(e.test) || [])];
+  if (adapters.length > 1) return { why: `${adapters.join(' and ')} each run a test named ${e.test}, and a coverage export names no adapter` };
+  return { run: m, how: 'a coverage export under its test name' };
+}
+// One line per execution the trace runs for what `f` implements, as the
+// engine tells them apart (adapter, test and run), never merged by name.
+const tExecKey = e => `${e.adapter}\u0000${e.test}\u0000${e.run || ''}`;
+function tReach(idx, f) {
+  const R = idx.r;
+  const seen = new Map();
+  for (const id of f.requirements) {
+    const row = idx.row.has(id) ? idx.v.rows[idx.row.get(id)] : null;
+    for (const i of row ? row.executions : []) {
+      const e = R.executions[i], k = tExecKey(e);
+      const t = seen.get(k) || { key: k, name: e.test, adapter: e.adapter, run: e.run || null, ended: e.ended, verifies: [], cov: tCoverage(idx, e) };
+      if (T_ENDED.indexOf(e.ended) < T_ENDED.indexOf(t.ended)) t.ended = e.ended;
+      if (!t.verifies.includes(id)) t.verifies.push(id);
+      seen.set(k, t);
+    }
+  }
+  const runs = (S.ev && S.ev.tests) || [];
+  const reach = [...seen.values()].map(t => ({ ...t, measured: !!t.cov.run, ranges: t.cov.run ? tLinesIn(t.cov.run, f) : [] }));
+  // coverage measured on this function that is bound to none of them: an
+  // export of a listed test's name says why it is not that test's
+  const bound = new Set(reach.filter(t => t.measured).map(t => t.cov.run));
+  // each line its hit is surely f's, apart from those another function it
+  // entered also holds, which line coverage cannot tell apart (nesting.rs)
+  const others = runs.filter(r => !bound.has(r) && tLinesIn(r, f).length).map(r => {
+    const own = [], shared = new Map();
+    for (const [a, b] of tLinesIn(r, f)) for (let ln = a; ln <= b; ln++) {
+      const o = hitOwner(r.functions, f.functionId, ln);
+      if (Array.isArray(o)) shared.set(ln, o.map(g => (S.ev.functions[g] || {}).name || String(g)));
+      else if (o === 'its') own.push(ln);
+    }
+    return { name: r.name, measured: true, ranges: tRangesOf(own), shared, other: true, namesake: reach.find(t => t.name === r.name) || null };
+  }).filter(r => r.ranges.length || r.shared.size);
+  return { reach, others, perTest: runs.length > 0 };
+}
+// The ranges of function `f`'s lines a measured test hit, where its own
+// export says it entered `f`: a line range of the file says nothing of which
+// function on a shared line ran.
+function tLinesIn(run, f) {
+  if (!(run.functions || []).includes(f.functionId)) return [];
+  const within = ([a, b]) => a <= f.lines[1] && b >= f.lines[0];
+  return ((run.lines || {})[f.fileId] || []).filter(within).map(([a, b]) => [Math.max(a, f.lines[0]), Math.min(b, f.lines[1])]);
+}
+// Of `lines` of `f` that requirement `id` claims and a measured test hit:
+// those surely its code's (hitOwner, the rule of crates/model/src/nesting.rs),
+// and those another function it also entered holds, whose code is neither
+// `f`'s own text nor claiming the line for `id` too: line coverage cannot
+// tell those apart (two functions on one line). A closure inside `f`, or a
+// copy written at the same place, is `f`'s own.
+function tHitIn(idx, run, f, id, lines) {
+  const ranges = tLinesIn(run, f);
+  const hit = lines.filter(ln => ranges.some(([a, b]) => a <= ln && ln <= b));
+  // the functions that claim a line for `id` too, as the view gives them
+  const claiming = ln => idx.v.functions.filter(g => g.fileId === f.fileId && g.claims && g.claims[id] && g.claims[id].lines.includes(ln)).map(g => g.functionId);
+  const shared = new Map(), reached = [];
+  for (const ln of hit) {
+    const o = hitOwner(run.functions, f.functionId, ln);
+    // a hit no function of the evidence can own is not counted
+    if (o === 'notRun') continue;
+    const others = Array.isArray(o) ? o.filter(g => !claiming(ln).includes(g)) : [];
+    if (others.length) shared.set(ln, others.map(g => (S.ev.functions[g] || {}).name || String(g)));
+    else reached.push(ln);
+  }
+  return { reached, shared, entered: (run.functions || []).includes(f.functionId) };
+}
+// Sorted line numbers as ranges: [1, 2, 3, 7] -> [[1, 3], [7, 7]].
+const tRangesOf = lines => lines.reduce((rs, ln) => { const l = rs[rs.length - 1]; if (l && ln === l[1] + 1) l[1] = ln; else rs.push([ln, ln]); return rs; }, []);
+const tRanges = rs => rs.map(([a, b]) => a === b ? `${a}` : `${a}–${b}`).join(', ');
+// Sorted line numbers as ranges.
+const tRun = lns => lns.reduce((rs, ln) => { const l = rs[rs.length - 1]; if (l && ln === l[1] + 1) l[1] = ln; else rs.push([ln, ln]); return rs; }, []);
+const tLines = lns => `${lns.length === 1 ? 'line' : 'lines'} ${tRanges(tRun(lns))}`;
+// The lines of function `f` that requirement `id` claims, as the view gives
+// them (`claims`, built from the evidence the trace was checked against):
+// placed only by the links that credit it there -- a tag in the body on the
+// line it is about, a tag on the function or a record no tag places on all
+// of it -- and counted where the compiler emitted code, as the
+// requirements panel counts. The page works out none of it.
+function tClaimed(f, id) {
+  const c = f.claims && f.claims[id];
+  if (!c) return { lines: [], how: 'the trace gives no lines for it here' };
+  const tags = c.how.kind === 'tags' ? c.how.tags : [];
+  const how = c.how.kind === 'function' ? 'its tag on the function'
+    : c.how.kind === 'record' ? 'its record names the function, and no tag places it'
+      : tags.every(t => t.at === t.line) ? (tags.length === 1 ? `its tag on line ${tags[0].line}` : `its tags on lines ${tRanges(tRun(tags.map(t => t.line)))}`)
+        : tags.map(t => t.at === t.line ? `its tag on line ${t.line}` : `its tag on line ${t.line}, about line ${t.at}`).join('; ');
+  return { lines: c.lines, how };
+}
+// For each requirement `f` is credited with: the lines it claims, and each
+// test the trace runs for what `f` implements, with how it ended (the worst
+// of its executions) and how many of those lines its own per-test coverage
+// reached. A test that verifies another of f's requirements is listed too
+// where it was measured: whether it reaches this requirement's lines is the
+// question. Joined by test name only, never inferred.
+function tReqReach(idx, f, reach) {
+  const groups = f.requirements.map(id => {
+    const scope = tClaimed(f, id);
+    const list = reach.filter(t => t.verifies.includes(id) || t.measured)
+      .sort((a, b) => b.verifies.includes(id) - a.verifies.includes(id))
+      .map(t => {
+        const hit = t.measured ? tHitIn(idx, t.cov.run, f, id, scope.lines) : null;
+        return { ...t, own: t.verifies.includes(id), reached: hit ? hit.reached : null, shared: hit ? hit.shared : new Map(), entered: hit ? hit.entered : null, total: scope.lines.length };
+      });
+    return { id, scope, tests: list };
+  });
+  return { groups };
+}
+const T_DOTS = ['var(--accent)', 'var(--accent-2)', 'var(--cov)', 'var(--jus)', '#f78c6c', '#89ddff'];
+// A colour for each of the first few measurements bound to an execution and
+// reaching the function: one per measurement, however many executions it
+// is bound to.
+const tDots = reach => [...new Set(reach.filter(r => r.measured && r.ranges.length).map(r => r.cov.run))].slice(0, T_DOTS.length).map((run, i) => [run, T_DOTS[i]]);
+
+function tSourcePane(idx, f) {
+  const R = idx.r;
+  const evFile = S.ev && S.ev.files && S.ev.files[f.fileId];
+  const pane = h('div', { class: 'pane' });
+  pane.append(h('div', { class: 'tabs' },
+    h('span', { class: 'tab active' }, 'Source'),
+    h('span', { class: 'tab', ...activatable(() => navigate(`#/fn/${f.functionId}/flow`)), title: 'open this function\'s coverage in the function view' }, 'Coverage →'),
+    h('span', { class: 'tab', ...activatable(() => navigate(`#/fn/${f.functionId}/mcdc`)), title: 'open this function\'s MC/DC in the function view' }, 'MC/DC →')));
+  const { reach } = tReach(idx, f);
+  const dots = tDots(reach).map(([run, colour]) => ({ run, name: run.name, ranges: reach.find(r => r.cov.run === run).ranges, colour }));
+  // a dot where the test's hit is this function's; hollow, and saying so,
+  // where another function it entered also holds the line (nesting.rs)
+  const dot = (d, ln) => {
+    const o = hitOwner(d.run.functions, f.functionId, ln);
+    if (o === 'notRun') return null;
+    if (Array.isArray(o)) {
+      const names = o.map(g => (S.ev.functions[g] || {}).name || String(g));
+      return h('span', { class: 't-rdot', style: `background:transparent;border:1px solid ${d.colour};box-sizing:border-box`, title: `${d.name} hit this line, which ${names.join(', ')} also hold${names.length === 1 ? 's' : ''} and it entered too: not told apart` });
+    }
+    return h('span', { class: 't-rdot', style: `background:${d.colour}`, title: `${d.name} reached this line (measured)` });
+  };
+  // what the trace says of each line of this file
+  const credit = new Map(); // line -> 'ok' | 'bad' | 'none'
+  const tags = new Map();   // line -> [{ id, ok, red, why }]
+  const inFile = idx.v.functions.filter(g => g.fileId === f.fileId);
+  // a function's lines are green where its code obligation is met
+  for (const g of inFile) if (tCodeOutcome(idx, g) === 'satisfied') for (let ln = g.lines[0]; ln <= g.lines[1]; ln++) credit.set(ln, 'ok');
+  // a tag's line: red where the tag is wrong in itself, grey where it names
+  // a requirement code is not credited with, the worse of a line's tags
+  const RANK = { ok: 0, none: 1, bad: 2 };
+  for (const e of R.edges) {
+    if (e.source.kind !== 'tag' || e.source.file !== f.file) continue;
+    if (!tags.has(e.source.line)) tags.set(e.source.line, []);
+    const line = tags.get(e.source.line);
+    // a tag resolved to two functions (a closure and the code around it) is
+    // one tag on its line, shown once
+    const add = tg => { if (!line.some(x => x.id === tg.id && x.ok === tg.ok && x.why === tg.why)) line.push(tg); };
+    // a verifies tag cites what a test verifies: it implements nothing, and
+    // its line is not marked as code that does
+    if (e.role !== 'implements') {
+      // one that is wrong in itself (unresolved, ambiguous, naming nothing)
+      // is red as an implements tag would be
+      const bad = tNoCredit(idx, e);
+      if (bad) { if (credit.get(e.source.line) !== 'bad') credit.set(e.source.line, 'bad'); add({ id: e.requirement, ok: false, red: true, why: `a verifies tag: ${bad.long}` }); }
+      else add({ id: e.requirement, ok: false, red: false, why: `a verifies tag: it cites ${e.requirement} as verified here, and implements nothing` });
+      continue;
+    }
+    const w = tNoCredit(idx, e), mark = !w ? 'ok' : w.red ? 'bad' : 'none';
+    const had = credit.get(e.source.line);
+    if (had == null || (mark !== 'ok' && RANK[mark] > RANK[had])) credit.set(e.source.line, mark);
+    add({ id: e.requirement, ok: !w, red: !!(w && w.red), why: w ? w.long : '' });
+  }
+  const marks = new Set(credit.values());
+  const lensId = S.traceLens && S.traceLens.fn === f.functionId ? S.traceLens.id : null;
+  const lensLines = lensId ? new Set(tClaimed(f, lensId).lines) : null;
+  const bar = colour => h('span', { class: 't-gbar', style: `background:${colour}` });
+  pane.append(h('div', { class: 'pane-tools' },
+    h('span', {}, bar('var(--t-ok)'), ' implements a requirement'), h('span', {}, bar('var(--t-gap)'), ' a tag that gives no credit'),
+    marks.has('none') ? h('span', {}, bar('var(--fg-2)'), ' a tag naming a requirement code is not credited with') : null,
+    lensId ? h('span', { class: 't-lenskey' }, h('span', { class: 't-lensbox' }), ` lines ${lensId} claims`) : null,
+    dots.length ? h('span', {}, dots.map(d => [h('span', { class: 't-rdot', style: `background:${d.colour}` }), ` ${d.name} `]), 'reached the line (measured)') : null));
+  const bodyEl = h('div', { class: 'pane-body' });
+  pane.append(bodyEl);
+  if (!evFile || !evFile.text) { bodyEl.append(h('div', { class: 'empty' }, 'This evidence carries no source text for this file.')); return pane; }
+  // the innermost function at a line, the one open on a tie: a click opens
+  // the closure inside it, never the code around the one open
+  const fnAt = ln => {
+    let best = null;
+    for (const g of inFile) {
+      if (g.lines[0] > ln || ln > g.lines[1]) continue;
+      const w = g.lines[1] - g.lines[0], bw = best ? best.lines[1] - best.lines[0] : Infinity;
+      if (w < bw || (w === bw && g.functionId === f.functionId)) best = g;
+    }
+    return best;
+  };
+  const text = evFile.text;
+  // a long file is shown around the function, not whole
+  const from = text.length > 4000 ? Math.max(1, f.lines[0] - 400) : 1;
+  const to = text.length > 4000 ? Math.min(text.length, f.lines[1] + 400) : text.length;
+  const t = h('table', { class: 't-src' });
+  for (let ln = from; ln <= to; ln++) {
+    const sel = ln >= f.lines[0] && ln <= f.lines[1];
+    const owner = fnAt(ln);
+    const cls = ['l', credit.get(ln) === 'ok' ? 'impl' : credit.get(ln) === 'bad' ? 'implbad' : credit.get(ln) === 'none' ? 'implnone' : '', sel ? 'sel' : '', sel && ln === f.lines[0] ? 'top' : '', sel && ln === f.lines[1] ? 'bot' : '', lensLines && lensLines.has(ln) ? 'lens' : ''].filter(Boolean).join(' ');
+    const code = h('td', { class: 'code', html: highlight(text[ln - 1] || '', false) });
+    for (const tg of tags.get(ln) || []) code.append(tReqChip(tg));
+    t.append(h('tr', { class: cls, 'data-line': ln, title: owner && owner.functionId !== f.functionId ? `${tFnName(owner)}: click to open it` : null,
+      onclick: owner && owner.functionId !== f.functionId ? () => navigate(traceHash('code', owner.functionId)) : null },
+      h('td', { class: 'ln' }, ln),
+      h('td', { class: 'rc' }, dots.filter(d => d.ranges.some(([a, b]) => a <= ln && ln <= b)).map(d => dot(d, ln))),
+      code));
+  }
+  bodyEl.append(t);
+  // open at the function, with its own tags above it in view
+  const ownTags = [...f.edges, ...(f.ambiguous || [])].map(i => R.edges[i]).filter(e => e.source.kind === 'tag' && e.source.file === f.file).map(e => e.source.line);
+  const first = Math.max(from, Math.min(f.lines[0], ...ownTags.filter(l => l < f.lines[0] && l >= f.lines[0] - 12)) - 2);
+  setTimeout(() => { const r = t.querySelector && t.querySelector(`tr[data-line="${first}"]`); if (r && bodyEl.isConnected) bodyEl.scrollTop = r.offsetTop; }, 0);
+  return pane;
+}
+
+function tSidePane(idx, f) {
+  const R = idx.r;
+  const tab = S.traceTab || 'trace';
+  const finds = tFindingsOf(idx, f);
+  const pane = h('div', { class: 'pane' });
+  const tabEl = (k, label, n, red) => h('span', { class: 'tab' + (tab === k ? ' active' : ''), ...activatable(() => { S.traceTab = k; drawTrace(); }) }, label, n != null ? h('span', { class: 'n' + (red ? ' red' : '') }, n) : null);
+  pane.append(h('div', { class: 'tabs' }, tabEl('trace', 'Trace'), tabEl('obligations', 'Obligations', f.obligations.length), tabEl('findings', 'Findings', finds.length, finds.some(x => x.severity === 'error'))));
+  const bodyEl = h('div', { class: 'pane-body' });
+  pane.append(bodyEl);
+  if (tab === 'obligations') bodyEl.append(tObligationList(idx, f.obligations));
+  else if (tab === 'findings') bodyEl.append(finds.length ? h('div', { class: 't-items t-pad' }, finds.map(x => h('div', { class: 't-it ' + (x.severity === 'error' ? 'o-gap' : 'o-nc') },
+    h('b', {}, `${x.severity} ${x.code}`), x.file ? ` (${x.file}${x.line ? ':' + x.line : ''})` : '', `: ${x.message}`))) : h('div', { class: 'empty' }, 'No finding is about this function, its requirements, or their cases and procedures.'));
+  else bodyEl.append(tTracePanel(idx, f));
+  return pane;
+}
+
+// The findings about this function: on its lines or its tags, or about a
+// requirement it is credited with, or a case or procedure of one.
+function tFindingsOf(idx, f) {
+  const R = idx.r;
+  const ids = new Set(f.requirements);
+  for (const id of f.requirements) {
+    const row = idx.row.has(id) ? idx.v.rows[idx.row.get(id)] : null;
+    if (row) { row.cases.forEach(i => ids.add(R.records[i].id)); row.procedures.forEach(i => ids.add(R.records[i].id)); }
+  }
+  const tagLines = new Set([...f.edges, ...(f.ambiguous || [])].map(i => R.edges[i]).filter(e => e.source.kind === 'tag' && e.source.file === f.file).map(e => e.source.line));
+  return (R.findings || []).filter(x => (x.id && ids.has(x.id)) || (x.file && x.file === f.file && x.line != null && ((x.line >= f.lines[0] && x.line <= f.lines[1]) || tagLines.has(x.line))));
+}
+
+// Obligations as a list: item, obligation, outcome, and why.
+function tObligationList(idx, ois) {
+  const R = idx.r;
+  const sorted = [...ois].sort((a, b) => T_RANK[R.obligations[b].outcome] - T_RANK[R.obligations[a].outcome] || a - b);
+  return h('table', { class: 'tbl t-obl' },
+    h('thead', {}, h('tr', {}, ['Item', 'Obligation', 'Outcome', 'Why'].map(x => h('th', {}, x)))),
+    h('tbody', {}, sorted.map(i => { const o = R.obligations[i]; return h('tr', {},
+      h('td', { class: 'mono' }, o.item), h('td', { class: 'mono' }, o.obligation),
+      h('td', {}, h('span', { class: 't-out ' + T_CLS[o.outcome] }, T_WORD[o.outcome]), o.fails ? h('div', { class: 't-fails' }, 'fails the check') : null),
+      h('td', {}, o.reason, o.setting && o.setting !== 'required' ? h('span', { class: 'muted' }, ` (${o.setting} under ${R.settings.profile})`) : null)); })));
+}
+
+// A record in the chain: its ID, status, own outcome and statement.
+function tNode(idx, id, extra, invalid) {
+  const R = idx.r;
+  const i = idx.rec.get(id);
+  const rec = i == null ? null : R.records[i];
+  const go = idx.row.has(id) ? () => navigate(traceHash('req', id)) : null;
+  // named as a parent and not one that counts: never its own colour, which
+  // would read as an established link
+  if (invalid) return h('div', { class: 't-node o-none' },
+    h('span', { class: 't-id' + (go ? ' go' : ''), ...(go ? activatable(go) : {}) }, id),
+    rec ? h('span', { class: 't-st' + (rec.class !== 'active' ? ' ' + rec.class : '') }, tStatus(rec)) : h('span', { class: 't-st' }, 'no record'),
+    h('span', { class: 't-meta' }, h('span', { class: 't-out o-na' }, 'no credit')),
+    h('span', { class: 't-ntxt' }, `Named as a parent, which it is not: ${invalid}.`));
+  const own = idx.byItem.get(id) || [];
+  const s = tSummary(tCounts(idx, own));
+  // the node takes the colour of its own worst obligation; one with none
+  // (not in force, or no record) is dashed, never green
+  const cls = own.length ? tClsOf(tWorst(idx, own)) : rec ? 'o-na' : 'o-none';
+  return h('div', { class: `t-node ${cls}` + (rec && rec.class !== 'active' ? ' dim' : '') },
+    h('span', { class: 't-id' + (go ? ' go' : ''), ...(go ? activatable(go) : {}), title: go ? 'open it in the requirements view' : null }, id),
+    rec ? h('span', { class: 't-st' + (rec.class !== 'active' ? ' ' + rec.class : '') }, tStatus(rec)) : h('span', { class: 't-st' }, 'no record'),
+    rec && rec.derived ? h('span', { class: 't-st' }, 'derived') : null,
+    h('span', { class: 't-meta' }, own.length ? h('span', { class: 't-out ' + s.cls, title: tWhy(idx, own) }, (s.cls === 'o-ok' ? '✓ ' : s.cls === 'o-gap' ? '✗ ' : '') + s.text) : null),
+    rec && rec.text ? h('span', { class: 't-ntxt' }, rec.text) : null,
+    extra || null);
+}
+function tCounts(idx, ois) { const c = { satisfied: 0, declared: 0, gap: 0, notChecked: 0, notApplicable: 0 }; for (const i of ois) c[idx.r.obligations[i].outcome]++; return c; }
+const tLink = (verb, more) => h('div', { class: 't-link' }, h('span', { class: 't-stem' }), '↑ ', h('b', {}, verb), more ? [' ', more] : null);
+
+// How a function is linked to a requirement, in words: the tags and claims
+// that make the link.
+function tHow(idx, f, id) {
+  const R = idx.r;
+  const parts = [];
+  for (const i of f.edges) {
+    const e = R.edges[i];
+    if (e.role !== 'implements' || e.requirement !== id || e.no_credit) continue;
+    if (e.source.kind === 'tag') parts.push(`the tag on line ${e.source.line}`);
+    else if (e.source.kind === 'yaml') parts.push(`${id}'s traceability.code (${e.source.file}:${e.source.line})`);
+    else parts.push(`${e.source.kind} ${e.source.file || ''}`.trim());
+  }
+  return parts.length ? [...new Set(parts)].join(', and ') : null;
+}
+
+function tTracePanel(idx, f) {
+  const R = idx.r;
+  const out = h('div', { class: 't-tp' });
+  // ---- implementation: up to the system level ----
+  const own = f.obligation == null ? null : R.obligations[f.obligation];
+  const fnNode = h('div', { class: 't-node fn' },
+    h('span', { class: 't-id' }, tFnName(f)), h('span', { class: 't-st' }, 'function'),
+    h('span', { class: 't-meta' }, own ? h('span', { class: 't-out ' + T_CLS[own.outcome], title: own.reason },
+      own.outcome === 'satisfied' ? '✓ implements a requirement' : own.outcome === 'gap' ? (tNamesOne(idx, f) ? '✗ implements no low-level requirement' : '✗ implements no requirement') : T_WORD[own.outcome]) : null),
+    h('span', { class: 't-ntxt' }, `${f.file || '?'}:${f.lines[0]}–${f.lines[1]}, in this build's evidence` + (own && own.outcome !== 'satisfied' ? ` · ${own.reason}` : '')));
+  const chain = h('div', { class: 't-chain' }, fnNode);
+  // up the levels as a tree: each requirement's parents under it, through
+  // the links the view checked, so a parent stays with its own parents; one
+  // that does not count is shown, gives no credit, and is not climbed
+  const LIMIT = 60;
+  let drawn = 0, cut = 0;
+  const lvl = (depth, ...kids) => h('div', { class: 't-lvl', 'data-depth': String(depth), style: `margin-left:${depth * 14}px` }, ...kids);
+  const climb = (id, depth, path) => {
+    const row = idx.row.has(id) ? idx.v.rows[idx.row.get(id)] : null;
+    const i = idx.rec.get(id);
+    const rec = i == null ? null : R.records[i];
+    if (rec && rec.derived) chain.append(lvl(depth, tLink('derived', rec.rationale ? `: ${rec.rationale}` : ': no parent, and no reason given for it (TR-I-05)')));
+    for (const u of row ? row.up : []) {
+      if (drawn >= LIMIT) { cut++; continue; }
+      drawn++;
+      const why = tParentWhy(idx, rec, u);
+      if (why) { chain.append(lvl(depth + 1, tLink('names as its parent', `${u.id}, which gives no credit: ${why}`), tNode(idx, u.id, null, why))); continue; }
+      if (path.includes(u.id)) { chain.append(lvl(depth + 1, tLink('decomposes', `${u.id} again: a cycle (TR-L-03)`))); continue; }
+      chain.append(lvl(depth + 1, tLink('decomposes'), tNode(idx, u.id)));
+      climb(u.id, depth + 1, [...path, u.id]);
+    }
+  };
+  for (const id of f.requirements) {
+    chain.append(lvl(0, tLink('implements', tHow(idx, f, id)), tNode(idx, id)));
+    climb(id, 0, [id]);
+  }
+  if (cut) chain.append(h('div', { class: 't-small' }, `${cut} more parent link${cut === 1 ? '' : 's'} not drawn here; the requirements view gives each row's parents.`));
+  // a link that gives no credit: red where the link is wrong in itself,
+  // neutral where it names a requirement code is not credited with
+  for (const l of tFnLinks(idx, f).filter(l => !l.ok)) {
+    const go = idx.row.has(l.id) ? () => navigate(traceHash('req', l.id)) : null;
+    chain.append(h('div', { class: 't-node ' + (l.red ? 'o-gap' : 'o-none') },
+      h('span', { class: 't-id' + (go ? ' go' : ''), ...(go ? activatable(go) : {}) }, l.id),
+      h('span', { class: 't-meta' }, h('span', { class: 't-out ' + (l.red ? 'o-gap' : 'o-na') }, 'no credit')), h('span', { class: 't-ntxt' }, l.why)));
+  }
+  out.append(h('section', {}, h('h3', {}, 'Implementation ', h('span', { class: 'muted' }, 'this function, up to the system level')), chain));
+  // ---- verification: case → procedure → execution → result ----
+  for (const id of f.requirements) {
+    const row = idx.row.has(id) ? idx.v.rows[idx.row.get(id)] : null;
+    if (!row) continue;
+    out.append(h('section', {}, h('h3', {}, 'Verification ', h('span', { class: 'muted' }, `${id} → test case → procedure → execution → result`)), tFlow(idx, row)));
+  }
+  // ---- reach: measured, never inferred ----
+  // the question a reviewer asks of a test: did it reach the lines this
+  // requirement claims, not merely the function
+  const { reach, others, perTest } = tReach(idx, f);
+  const { groups } = tReqReach(idx, f, reach);
+  // the source draws the first few measurements' dots, each its colour
+  const colourOf = new Map(tDots(reach));
+  const lens = S.traceLens && S.traceLens.fn === f.functionId ? S.traceLens.id : null;
+  const rs = h('div', { class: 't-reach' });
+  if (!perTest) rs.append(h('div', { class: 't-small' }, 'This evidence has no per-test coverage, so no test\'s reach can be shown. Ingest with --tests to measure it.'));
+  if (!groups.length) rs.append(h('div', { class: 't-small' }, 'This function is credited with no requirement, so no requirement\'s lines can be reached.'));
+  for (const g of groups) {
+    const on = lens === g.id;
+    rs.append(h('div', { class: 't-rhead' },
+      h('button', { class: 'ghost t-lens' + (on ? ' on' : ''), 'aria-pressed': String(on), title: on ? 'stop marking its lines in the source' : 'mark its lines in the source',
+        onclick: () => { S.traceLens = on ? null : { fn: f.functionId, id: g.id }; drawTrace(); } }, g.id),
+      g.scope.lines.length ? ` claims ${tLines(g.scope.lines)} here: ${g.scope.how}` : ` claims no instrumented line here: ${g.scope.how}`));
+    if (!g.tests.length) rs.append(h('div', { class: 't-r t-in' }, h('span', { class: 't-small' }, 'No test the trace runs verifies it.')));
+    for (const t of g.tests) {
+      const colour = t.measured ? colourOf.get(t.cov.run) : null;
+      // green where a test that verifies it reached every line it claims, red
+      // where it reached none of them; partial reach is no fault in itself
+      const mark = !t.measured || !t.own || !t.total ? '' : t.reached.length === t.total ? 'ok' : !t.reached.length && !t.shared.size ? 'unc' : '';
+      const sharedText = [...t.shared].map(([ln, gs]) => `line ${ln} is also ${gs.join(', ')}'s, which it entered too`).join('; ');
+      const reachText = !t.measured ? 'reach not measured'
+        : !t.total ? 'no line of it here to reach'
+          : `${t.reached.length}/${t.total} requirement line${t.total === 1 ? '' : 's'} reached` + (t.reached.length ? ` (${tLines(t.reached)})` : '')
+            + (!t.entered ? `; it never entered ${tFnName(f)}` : '') + (t.shared.size ? `; not told apart: ${sharedText}` : '');
+      rs.append(h('div', { class: 't-r t-in', title: t.measured ? `measured by ${t.cov.how}` : t.cov.why }, colour ? h('span', { class: 't-rdot', style: `background:${colour}` }) : h('span', { class: 't-rdot none' }), h('code', {}, t.name),
+        h('span', { class: 't-ad' }, `${t.adapter}${t.run ? ` · run ${String(t.run).slice(0, 12)}` : ''}`),
+        h('span', {}, `${T_ENDED_TEST[t.ended] || t.ended} · `, h('span', { class: mark }, reachText),
+          !t.measured && !t.cov.plain ? `: ${t.cov.why}` : '',
+          !t.own ? ` · verifies ${t.verifies.join(', ')}` : '',
+          t.measured && !colour && t.reached.length ? `; not drawn in the source, which draws the first ${T_DOTS.length}` : '')));
+    }
+  }
+  if (others.length) rs.append(h('div', { class: 't-rhead' }, 'Other measured tests that reached this function'));
+  for (const r of others) rs.append(h('div', { class: 't-r t-in' }, h('span', { class: 't-rdot none' }), h('code', {}, r.name), (r.ranges.length ? ` reached lines ${tRanges(r.ranges)}; ` : ' ')
+    + (r.shared.size ? `hit ${r.shared.size === 1 ? 'line' : 'lines'} ${tRanges(tRangesOf([...r.shared.keys()]))}, which ${[...new Set([...r.shared.values()].flat())].join(', ')} also hold${new Set([...r.shared.values()].flat()).size === 1 ? 's' : ''} and it entered too: not told apart; ` : '')
+    + (r.namesake ? `the ${r.namesake.adapter} execution of that name is not bound to it: ${r.namesake.cov.why}` : 'it verifies nothing this function is credited with')));
+  rs.append(h('div', { class: 't-small' }, 'Drawn only where a per-test measurement is bound to the execution: a Monarch run\'s own profile, or a coverage export under a test name one adapter alone runs. Never inferred from the links above.'));
+  const measured = groups.some(g => g.tests.some(t => t.measured)) || others.length > 0;
+  out.append(h('section', {}, h('h3', {}, 'Reach ', h('span', { class: measured ? 'badge blue' : 'badge' }, measured ? 'measured' : 'not measured'), ' ',
+    h('span', { class: 'muted' }, measured ? 'per test, on the lines each requirement claims' : perTest ? 'no test listed here has per-test coverage in this evidence' : 'this evidence has no per-test coverage')), rs));
+  return out;
+}
+
+// The obligations of verification: a requirement's cases, theirs, their procedures'.
+const T_VERIFY = new Set(['O-REQ-NORMAL', 'O-REQ-ROB', 'O-REQ-OTHER', 'O-TC-TP', 'O-TC-RUN', 'O-TP-CASES', 'O-TP-RUN']);
+// A requirement's verification as rows of case → procedure → execution →
+// result, a procedure spanning the rows of its cases; then why anything in
+// it is not satisfied.
+function tFlow(idx, row) {
+  const R = idx.r;
+  const lines = [];
+  for (const ci of row.cases) {
+    const c = R.records[ci];
+    const procs = row.procedures.map(pi => R.records[pi]).filter(p => (p.implements || []).some(x => x.id === c.id));
+    if (!procs.length) { lines.push([c, null, null]); continue; }
+    for (const p of procs) {
+      const ex = row.executions.map(i => R.executions[i]).filter(e => e.procedure === p.id && e.cases.includes(c.id));
+      if (!ex.length) lines.push([c, p, null]);
+      else ex.forEach(e => lines.push([c, p, e]));
+    }
+  }
+  // what of its verification is unmet or only declared, with why: shown
+  // with its cases, or without any
+  const unmet = row.obligations.map(i => R.obligations[i]).filter(o => T_VERIFY.has(o.obligation) && o.outcome !== 'satisfied' && o.outcome !== 'notApplicable');
+  const why = unmet.length ? h('div', { class: 't-why' }, unmet.map(o => h('div', {}, h('b', {}, `${T_WORD[o.outcome][0].toUpperCase() + T_WORD[o.outcome].slice(1)} · ${o.obligation}`), ` · ${o.item}: ${o.reason}`))) : null;
+  if (!lines.length) {
+    const rec = R.records[row.record], methods = (rec.verificationMethod || []).filter(m => m !== 'test');
+    const none = methods.length && !(rec.verificationMethod || []).includes('test') ? `${row.id} is verified by ${methods.join(', ')}, not by test cases.` : `${row.id} has no test case.`;
+    return [h('div', { class: 't-small' }, none), why];
+  }
+  const cell = (id, ois, ...meta) => { const w = tWorst(idx, ois); return h('div', { class: 't-vcell ' + tClsOf(w), title: tWhy(idx, ois) }, h('span', { class: 't-id' }, id), meta.filter(Boolean).map(m => h('span', { class: 't-m' }, m))); };
+  // a case or a procedure that is not in force carries no obligation: it
+  // says what it is, and is drawn as not applicable
+  const status = x => x.class !== 'active' ? `${tStatus(x)}: not in force` : null;
+  // what the report asks of it: nothing of a draft or retired one, and of a
+  // planned one what its profile asks (a gap under release)
+  const own = x => idx.byItem.get(x.id) || [];
+  // where a step is missing, the colour of the obligation it leaves unmet
+  const missing = (text, ois) => h('div', { class: 't-vcell ' + (ois.length ? tClsOf(tWorst(idx, ois)) : 'o-na'), title: ois.length ? tWhy(idx, ois) : 'not in force: no obligation asks for it' }, h('span', { class: 't-m' }, text));
+  const tb = h('tbody', {});
+  lines.forEach(([c, p, e], i) => {
+    const tr = h('tr', {});
+    if (i === 0 || lines[i - 1][0] !== c) tr.append(h('td', { rowspan: String(lines.filter(x => x[0] === c).length) }, cell(c.id, own(c), c.category === 'robustness' ? 'robustness' : c.category === 'normal' ? 'normal range' : tCat(c), status(c))), h('td', { class: 't-arw', rowspan: String(lines.filter(x => x[0] === c).length) }, '→'));
+    if (!p) tr.append(h('td', { colspan: '5' }, missing('no procedure implements it', tOf(idx, c.id, 'O-TC-TP'))));
+    else {
+      // a procedure spans its consecutive rows
+      const firstOfP = i === 0 || lines[i - 1][1] !== p;
+      if (firstOfP) {
+        let n = 0; for (let j = i; j < lines.length && lines[j][1] === p; j++) n++;
+        const pex = row.executions.map(k => R.executions[k]).filter(x => x.procedure === p.id);
+        // how the executions ended, worst first, apart from the credit they
+        // give: a test that did not run did not fail
+        const ended = T_ENDED.map(k => [k, pex.filter(x => x.ended === k).length]).filter(([, m]) => m);
+        const allPassed = ended.length === 1 && ended[0][0] === 'pass';
+        const endedText = !pex.length || allPassed ? null : ended.map(([k, m]) => `${m} ${T_ENDED_PAST[k]}`).join(', ');
+        tr.append(h('td', { rowspan: String(n) }, cell(p.id, own(p), `${pex.length} execution${pex.length === 1 ? '' : 's'}`, endedText, status(p))), h('td', { class: 't-arw', rowspan: String(n) }, '→'));
+      }
+      // the case's run obligation; beside a procedure not in force, only
+      // where it is unmet (another procedure may meet it)
+      const run = tOf(idx, c.id, 'O-TC-RUN');
+      if (!e) tr.append(h('td', { colspan: '3' }, missing('no execution covers this case', p.class === 'active' ? run : run.filter(k => R.obligations[k].outcome !== 'satisfied'))));
+      else {
+        const cls = { credited: 'o-ok', waived: 'o-decl', notChecked: 'o-nc', gap: 'o-gap' }[e.credit] || 'o-nc';
+        tr.append(h('td', {}, h('div', { class: 't-vcell ' + cls }, h('span', { class: 't-id' }, e.test), h('span', { class: 't-m' }, `${e.adapter}${e.run ? ` · run ${e.run}` : ''}`))),
+          h('td', { class: 't-arw' }, '→'),
+          h('td', {}, h('div', { class: 't-vcell res ' + cls, title: e.noCredit || e.reason },
+            h('span', { class: 't-verdict' }, T_ENDED_WORD[e.ended].toUpperCase()),
+            h('span', { class: 't-out ' + cls }, { credited: '✓ credited', waived: 'waived', notChecked: 'not checked', gap: '✗ gap' }[e.credit] || e.credit))));
+      }
+    }
+    tb.append(tr);
+  });
+  const disp = row.executions.map(i => R.executions[i]).filter(e => e.disposition);
+  return [h('table', { class: 't-flow' }, tb), why,
+    disp.length ? h('div', { class: 't-why decl' }, disp.map(e => h('div', {}, h('b', {}, 'Disposition'), ` · ${e.test}: ${e.disposition.explanation} (${e.disposition.reviewer}, ${e.disposition.date}${e.disposition.problemReport ? `, ${e.disposition.problemReport}` : ''}). The execution stays ${T_ENDED_WORD[e.ended]}.`))) : null];
 }
 
 init().catch(e => {

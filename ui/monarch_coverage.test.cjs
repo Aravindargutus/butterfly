@@ -69,3 +69,17 @@ test('a profile not attributed says why, in what Monarch established', () => {
   assert.match(t, /did not establish that no fork occurred/);
   assert.doesNotMatch(t, /forked/);
 });
+
+test('a hit on a line another function shares is the requirement\'s only where its own code ran there', () => {
+  // f (claims R1) and g written on one line, without columns
+  const one = (entered, gReq) => setup({ files: [{ text: ['int f(void){return 1;} int g(void){return 2;}'], lines: [{ count: 1 }] }],
+    functions: [{ id: 0, name: 'f', fileId: 0, lineStart: 1, lineEnd: 1, requirements: ['R1'], lineRequirements: {} },
+      { id: 1, name: 'g', fileId: 0, lineStart: 1, lineEnd: 1, requirements: gReq ? ['R1'] : [], lineRequirements: {} }],
+    tests: [{ id: 0, name: 't', functions: entered, lines: { 0: [[1, 1]] } }] });
+  const said = (entered, gReq) => tag(one(entered, gReq), 'R1', { eligible: true, inAggregate: true, testRun: 0 }).textContent;
+  assert.match(said([1]), /reached 0 of 1 line\(s\) this requirement claims$/, 'only g ran: the hit is g\'s');
+  assert.match(said([0, 1]), /reached 0 of 1 line\(s\) this requirement claims; lines it hit that g also holds, which it entered too, are not told apart and not counted$/);
+  assert.match(said([0]), /reached 1 of 1 line/);
+  // g claims the line for R1 too: a hit by either is the requirement's
+  assert.match(said([0, 1], true), /reached 1 of 1 line\(s\) this requirement claims$/);
+});

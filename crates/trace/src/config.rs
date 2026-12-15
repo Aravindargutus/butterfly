@@ -410,6 +410,14 @@ pub fn load(path: &Path) -> Result<Option<Config>, String> {
     parse(&text, path)
 }
 
+/// The `[trace]` configuration at `path`, read from its canonical location
+/// -- so a result recorded through one spelling of the path compares equal
+/// to one recomputed through another -- or why there is none to use.
+pub fn load_canonical(path: &Path) -> Result<Config, String> {
+    let canonical = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
+    load(&canonical)?.ok_or_else(|| format!("{}: no [trace] section. Trace is opt-in: add [trace] with a level and [trace.files] to use it", path.display()))
+}
+
 /// Parse `text`, the contents of the `butterfly.toml` at `path`.
 pub fn parse(text: &str, path: &Path) -> Result<Option<Config>, String> {
     let shown = path.display();

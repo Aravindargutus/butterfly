@@ -26,6 +26,10 @@ const SUITES = {
   // are properties of the rendered page, so neither is visible to
   // ui/callgraph.test.cjs, which drives the model with no layout.
   calls: require('./checks/calls.cjs'),
+  // The trace page (T3): agreeing with the check the server ran, its two
+  // modes leading to each other, panes that scroll on their own, and a
+  // sidecar that goes stale while served.
+  trace: require('./checks/trace.cjs'),
   // The showcase capture's screenshot assertion (#154). It needs a real
   // layout engine and nothing else -- no fixture, no binary.
   showcase: require('./checks/showcase.cjs'),

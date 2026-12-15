@@ -873,7 +873,10 @@ fn check_fields(r: &Record, k: Kind, item: &Node, f: &mut dyn FnMut(&'static str
                 f("TR-I-03", format!("{id}: `verified_by` is required when a method other than test is named: the document and version that verify it"), at("verified_by"));
             }
             if r.derived && r.rationale.is_none() {
-                f("TR-I-05", format!("{id}: a derived requirement needs a `rationale` (DO-178C 5.1.2.h, 5.2.2.g)"), line);
+                // the reason for its existence: 5.1.2.h of a high-level
+                // requirement, 5.2.2.b of a low-level one
+                let clause = if k == Kind::HighLevel { "5.1.2.h" } else { "5.2.2.b" };
+                f("TR-I-05", format!("{id}: a derived requirement needs a `rationale`, the reason it exists (DO-178C {clause})"), line);
             }
             if r.derived && !r.parents.is_empty() {
                 f("TR-I-05", format!("{id}: a derived requirement has no parents; drop them, or drop `derived`"), r.parents[0].line);

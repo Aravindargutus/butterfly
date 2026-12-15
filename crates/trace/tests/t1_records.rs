@@ -56,7 +56,10 @@ fn fixture_1_the_shipped_llr_file_gives_exactly_its_expected_diagnostics() {
     }
     let dangling: Vec<(&str, bool)> = r.findings.iter().filter(|f| f.code == "TR-L-01").map(|f| (f.id.as_deref().unwrap(), f.message.contains("HLR-LIM-002"))).collect();
     assert_eq!(dangling, vec![("LLR-LIM-001", false), ("LLR-LIM-002", false), ("LLR-LIM-004", true)]);
-    assert!(r.findings.iter().any(|f| f.code == "TR-I-05" && f.message.contains("rationale")));
+    // LLR-LIM-003 is a derived low-level requirement: DO-178C 5.2.2.b asks
+    // the reason it exists (5.1.2.h is the high-level requirement's clause)
+    let tr_i_05: Vec<&str> = r.findings.iter().filter(|f| f.code == "TR-I-05").map(|f| f.message.as_str()).collect();
+    assert_eq!(tr_i_05, ["LLR-LIM-003: a derived requirement needs a `rationale`, the reason it exists (DO-178C 5.2.2.b)"]);
 
     // the claims are kept as claims; T1 does not resolve them
     let one = r.records.iter().find(|x| x.id == "LLR-LIM-001").unwrap();
@@ -192,6 +195,42 @@ fn both_spellings_of_derived_mean_the_same_thing() {
     let got: Vec<(&str, Option<Kind>, bool)> = r.records.iter().map(|x| (x.id.as_str(), x.kind, x.derived)).collect();
     assert_eq!(got, vec![("LLR-A", Some(Kind::LowLevel), true), ("LLR-B", Some(Kind::LowLevel), true), ("HLR-C", Some(Kind::HighLevel), true)]);
     assert!(r.findings.is_empty(), "{}", check::render(&r));
+}
+
+/// A derived requirement without its reason is TR-I-05, citing the clause
+/// of its own level: DO-178C 5.1.2.h for a high-level requirement, 5.2.2.b
+/// for a low-level one.
+#[test]
+fn a_derived_requirement_without_its_reason_cites_the_clause_of_its_level() {
+    let d = project(
+        &toml("C"),
+        &[(
+            "r.yaml",
+            "requirements:
+  - id: HLR-D
+    type: high-level
+    derived: true
+    status: approved
+    verification_method: [test]
+    text: The software shall d.
+  - id: LLR-D
+    type: low-level
+    derived: true
+    status: approved
+    verification_method: [test]
+    text: The function shall d.
+",
+        )],
+    );
+    let r = run(&d, Profile::Development);
+    let got: Vec<(&str, &str)> = r.findings.iter().filter(|f| f.code == "TR-I-05").map(|f| (f.id.as_deref().unwrap(), f.message.as_str())).collect();
+    assert_eq!(
+        got,
+        [
+            ("HLR-D", "HLR-D: a derived requirement needs a `rationale`, the reason it exists (DO-178C 5.1.2.h)"),
+            ("LLR-D", "LLR-D: a derived requirement needs a `rationale`, the reason it exists (DO-178C 5.2.2.b)"),
+        ]
+    );
 }
 
 /// One file `r.yaml` holding `body`; the error findings of a development check.

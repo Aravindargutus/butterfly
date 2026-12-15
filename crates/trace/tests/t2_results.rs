@@ -2133,7 +2133,7 @@ fn a_sidecar_is_stale_when_a_result_a_manifest_or_an_implicit_script_changes() {
     // and one it no longer names
     std::fs::write(d.join("butterfly.toml"), toml_with("", "")).unwrap();
     let why = reasons(&side, &d, &ev);
-    assert!(why.contains(&"out/results.jsonl was read when the trace was built, and is not now".to_string()), "{why:?}");
+    assert!(why.contains(&"\"out/results.jsonl\" was read when the trace was built, and is not now".to_string()), "{why:?}");
     std::fs::write(d.join("butterfly.toml"), toml_with("", "[trace.results]\ngeneric = [\"out/results.jsonl\", \"out/more.jsonl\"]\n")).unwrap();
     // a sidecar round-trips with its result binding
     let back: sidecar::Sidecar = serde_json::from_str(&serde_json::to_string(&built(&d, &ev)).unwrap()).unwrap();

@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 pub mod claimcheck;
 pub mod limits;
 pub mod monarch;
+pub mod nesting;
 pub mod object_mcdc;
 pub mod reqmatrix;
 pub mod reqtext;

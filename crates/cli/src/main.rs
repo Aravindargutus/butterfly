@@ -140,6 +140,27 @@ enum Cmd {
         /// of the saved [mcdc] threshold; the viewer and report say so.
         #[arg(long, value_name = "PERCENT", value_parser = parse_pct)]
         min_mcdc: Option<f64>,
+        /// A trace sidecar (`butterfly trace build`) to show on the trace
+        /// page (#/trace), from the requirements and from the code. Opt-in:
+        /// no sidecar is ever found by itself. Each time the page is opened
+        /// the sidecar is checked against the evidence, --trace-config and
+        /// --trace-profile as `trace export` checks it, and a stale one shows
+        /// its reasons and no result
+        #[arg(long, value_name = "TRACE_JSON")]
+        trace: Option<PathBuf>,
+        /// The variant the evidence stands for, compared with the one the
+        /// sidecar was built for. With several evidence files it also names
+        /// the one the trace is about, and is required
+        #[arg(long, requires = "trace")]
+        trace_variant: Option<String>,
+        /// The butterfly.toml holding the `[trace]` section the sidecar is
+        /// checked against. Default: butterfly.toml
+        #[arg(long, requires = "trace")]
+        trace_config: Option<PathBuf>,
+        /// The profile the sidecar is checked under: development or release.
+        /// Default: `[trace] default_profile`, else development
+        #[arg(long, requires = "trace")]
+        trace_profile: Option<String>,
         #[command(flatten)]
         net: ServeFlags,
     },
@@ -756,6 +777,7 @@ fn serve_options(f: ServeFlags) -> Result<butterfly_view::ServeOptions> {
         source_root: f.source_root,
         repo: f.repo,
         min_mcdc: None,
+        trace: None,
     };
     opts.check()?;
     Ok(opts)
@@ -817,10 +839,7 @@ fn expand_test_exports(given: &[PathBuf]) -> Result<Vec<PathBuf>> {
 /// to one recomputed through another -- and the profile to use: `profile`
 /// when given, else the configuration's `default_profile`.
 fn trace_config_at(path: &std::path::Path, profile: Option<&str>) -> Result<(butterfly_trace::config::Config, butterfly_trace::model::Profile)> {
-    let canonical = path.canonicalize().map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-    let cfg = butterfly_trace::config::load(&canonical)
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .ok_or_else(|| anyhow::anyhow!("{}: no [trace] section. Trace is opt-in: add [trace] with a level and [trace.files] to use it", path.display()))?;
+    let cfg = butterfly_trace::config::load_canonical(path).map_err(|e| anyhow::anyhow!("{e}"))?;
     let profile = match profile {
         None => cfg.profile,
         Some(p) => butterfly_trace::model::Profile::parse(p).ok_or_else(|| anyhow::anyhow!("--profile {p:?} is not a profile; the profiles are development and release"))?,
@@ -1169,9 +1188,16 @@ fn main() -> Result<()> {
                 Ok(())
             }
         }
-        Cmd::Serve { evidence, resolutions, min_mcdc, net } => {
+        Cmd::Serve { evidence, resolutions, min_mcdc, trace, trace_variant, trace_config, trace_profile, net } => {
             let mut opts = serve_options(net)?;
             opts.min_mcdc = min_mcdc;
+            opts.trace = trace.map(|sidecar| butterfly_view::TraceOptions {
+                sidecar,
+                config: trace_config.unwrap_or_else(|| PathBuf::from("butterfly.toml")),
+                profile: trace_profile,
+                variant: trace_variant,
+                tool: trace_tool(),
+            });
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(butterfly_view::serve(evidence, resolutions, opts))
         }

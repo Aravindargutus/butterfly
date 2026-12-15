@@ -134,7 +134,7 @@ fn a_sidecar_built_for_one_variant_is_stale_beside_another() {
     let (c, _, e) = bf(&d, &["check", "evidence.json", "--trace", "trace.json", "--trace-variant", "O0"]);
     assert_eq!(c, Some(0), "{e}");
     let (_, _, e) = bf(&d, &["check", "evidence.json", "--trace", "trace.json", "--trace-variant", "O2"]);
-    assert!(e.contains("built for variant O0, and is used with variant O2"), "{e}");
+    assert!(e.contains("built for variant \"O0\", and is used with variant \"O2\""), "{e}");
     let (c, _, e) = bf(&d, &["trace", "export", "--trace", "trace.json", "--evidence", "evidence.json", "--format", "csv"]);
     assert_eq!(c, Some(3), "no variant given is not variant O0: {e}");
 }

@@ -280,6 +280,7 @@ fn serve_min_mcdc_reaches_the_viewer_and_the_served_report() {
             source_root: Some(dir.path().to_path_buf()),
             repo: None,
             min_mcdc: min,
+            trace: None,
         };
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let task = rt.spawn(butterfly_view::serve(vec![ev.clone()], dir.path().join("resolutions.json"), o));

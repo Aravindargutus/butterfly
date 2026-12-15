@@ -32,7 +32,17 @@
 //! real thing. And a requirement nobody tagged is only knowable from a
 //! supplied universe (`ingest --requirements`); without one, the no-code
 //! orphan list is empty because absence cannot be inferred from tags alone.
+//!
+//! **A hit on a line is a function's only where its code ran there.** Line
+//! coverage counts lines of a file, so a test that entered only `g` covers
+//! the line `f` shares with it. A test covers a claimed line of `f` only
+//! where it entered `f` and no other function it entered holds the line,
+//! unless that one's code is `f`'s own text ([`nesting::owner`]) or also
+//! claims the line for the requirement (a generic's copies): a line that
+//! cannot be told apart is not counted. The aggregate fallback asks the same
+//! of the functions that ran at all.
 
+use crate::nesting::{self, Owner};
 use crate::Evidence;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -124,7 +134,7 @@ fn index(ev: &Evidence) -> BTreeMap<String, Verdicts> {
 
 /// What a requirement claims inside one function.
 #[derive(Debug, Clone)]
-enum Scope {
+pub enum Scope {
     /// A function-level tag: the whole function.
     Whole,
     /// A line-level tag: only these lines.
@@ -144,7 +154,7 @@ impl Scope {
 /// not sit in a denominator. When a function carries `own_lines` (a
 /// monomorphised instantiation sharing its source range with another), its own
 /// instrumentation is consulted rather than the file's aggregate (#167).
-fn scoped_lines(ev: &Evidence, f: usize, scope: &Scope) -> Vec<u32> {
+pub fn scoped_lines(ev: &Evidence, f: usize, scope: &Scope) -> Vec<u32> {
     let func = &ev.functions[f];
     let file = &ev.files[func.file_id];
     let instrumented = |ln: u32| {
@@ -167,13 +177,26 @@ fn scoped_lines(ev: &Evidence, f: usize, scope: &Scope) -> Vec<u32> {
 }
 
 /// Whether `ln` is covered in `func`'s aggregate counts: from `own_lines` when
-/// the function carries per-instantiation counts, else from the file's lines.
-fn aggregate_line_covered(ev: &Evidence, f: usize, ln: u32) -> bool {
+/// the function carries per-instantiation counts, else from the file's lines,
+/// where the hit is the requirement's (`ran`: the functions whose count is
+/// above zero; `claiming`: those claiming the line for it).
+fn aggregate_line_covered(ev: &Evidence, f: usize, ln: u32, ran: &[usize], claiming: &[usize]) -> bool {
     let func = &ev.functions[f];
     if let Some(own) = &func.own_lines {
         return ln >= func.line_start && own.get((ln - func.line_start) as usize).and_then(|c| *c).unwrap_or(0) > 0;
     }
-    ev.files[func.file_id].lines.get(ln as usize - 1).and_then(|l| l.count).unwrap_or(0) > 0
+    ev.files[func.file_id].lines.get(ln as usize - 1).and_then(|l| l.count).unwrap_or(0) > 0 && claimed_hit(ev, ran, f, ln, claiming)
+}
+
+/// Is a hit on line `ln`, by the functions in `ran`, a hit on code claiming
+/// it for the requirement, through `f`? `f` ran, and every other function
+/// that ran and holds the line is `f`'s own text or claims it too.
+fn claimed_hit(ev: &Evidence, ran: &[usize], f: usize, ln: u32, claiming: &[usize]) -> bool {
+    match nesting::owner(ev, ran, f, ln) {
+        Owner::Its => true,
+        Owner::Unclear(others) => others.iter().all(|g| claiming.contains(g)),
+        Owner::NotRun => false,
+    }
 }
 
 /// Build the matrix.
@@ -203,6 +226,9 @@ pub fn compute(ev: &Evidence) -> Matrix {
 
     let mut rows = Vec::new();
     let mut without_tests = Vec::new();
+    // the functions that ran at all, for the aggregate's question of whose a
+    // hit is
+    let ran: Vec<usize> = ev.functions.iter().filter(|f| f.count > 0).map(|f| f.id).collect();
     for (req, per_fn) in &impls {
         // A test verifies this requirement only if it covered a line the
         // requirement actually claims. Entering the function elsewhere is
@@ -213,22 +239,33 @@ pub fn compute(ev: &Evidence) -> Matrix {
         // do not double-count the same source lines. In aggregate mode a
         // shared line is covered only when every claiming instantiation
         // covered it (fail closed when one copy missed a branch).
-        let mut line_covered: BTreeMap<(usize, u32), bool> = BTreeMap::new();
+        // the functions claiming each line, first: whose a hit is depends on
+        // them all
+        let mut claimers: BTreeMap<(usize, u32), Vec<usize>> = BTreeMap::new();
         for (&f, scope) in per_fn {
             let file_id = ev.functions[f].file_id;
             for ln in scoped_lines(ev, f, scope) {
-                let cov = aggregate_line_covered(ev, f, ln);
-                line_covered.entry((file_id, ln)).and_modify(|all| *all &= cov).or_insert(cov);
+                claimers.entry((file_id, ln)).or_default().push(f);
             }
         }
+        let line_covered: BTreeMap<(usize, u32), bool> =
+            claimers.iter().map(|(&(file_id, ln), fs)| ((file_id, ln), fs.iter().all(|&f| aggregate_line_covered(ev, f, ln, &ran, fs)))).collect();
         let mut tests: BTreeSet<usize> = BTreeSet::new();
         let mut test_reach: BTreeMap<usize, usize> = BTreeMap::new();
         let (mut lines_total, mut lines_covered) = (0usize, 0usize);
         for (&(file_id, ln), &agg_cov) in &line_covered {
             lines_total += 1;
             if per_test_data {
-                let hitters: Vec<usize> =
-                    ev.tests.iter().filter(|t| t.lines.get(&file_id).map(|rs| rs.iter().any(|&(a, b)| a <= ln && ln <= b)).unwrap_or(false)).map(|t| t.id).collect();
+                // a test that hit the line, in a function claiming it that it
+                // entered, with no other code it ran holding the line
+                let claiming = &claimers[&(file_id, ln)];
+                let hitters: Vec<usize> = ev
+                    .tests
+                    .iter()
+                    .filter(|t| t.lines.get(&file_id).map(|rs| rs.iter().any(|&(a, b)| a <= ln && ln <= b)).unwrap_or(false))
+                    .filter(|t| claiming.iter().any(|&f| claimed_hit(ev, &t.functions, f, ln, claiming)))
+                    .map(|t| t.id)
+                    .collect();
                 if !hitters.is_empty() {
                     lines_covered += 1;
                     for &t in &hitters {

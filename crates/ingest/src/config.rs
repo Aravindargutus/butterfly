@@ -309,7 +309,6 @@ impl TagFinder {
         if start > end {
             return m;
         }
-        let code_of = |n: u32| code.line(n as usize);
         for l in start..=end {
             if let Some(s) = text.get((l - 1) as usize) {
                 let mut tags = Vec::new();
@@ -317,15 +316,7 @@ impl TagFinder {
                 if tags.is_empty() {
                     continue;
                 }
-                let at = if code_of(l).is_empty() {
-                    match (l + 1..=end).find(|&n| !code_of(n).is_empty()) {
-                        Some(n) if has_code(n) && !code_of(n).starts_with(['}', '#']) => n,
-                        _ => l,
-                    }
-                } else {
-                    l
-                };
-                let on = m.entry(at).or_default();
+                let on = m.entry(tag_line(code, l, end, &has_code)).or_default();
                 for t in tags {
                     if !on.contains(&t) {
                         on.push(t);
@@ -532,6 +523,24 @@ impl SourceCode {
     /// one the file does not have.
     fn line(&self, n: usize) -> &str {
         n.checked_sub(1).and_then(|i| self.0.get(i)).map_or("", |c| c.0.as_str())
+    }
+}
+
+/// The line an in-body requirement tag on line `l` is about: its own where
+/// it holds code; on a comment line of its own, the next line with code up to
+/// `end`, where the compiler emitted code for it (`has_code`) and it neither
+/// closes a block nor is a preprocessor line; else its own. One rule for the
+/// ingest's line tags and the trace view's (T3), so that the two never
+/// place one tag on two lines.
+pub fn tag_line(code: &SourceCode, l: u32, end: u32, has_code: impl Fn(u32) -> bool) -> u32 {
+    let code_of = |n: u32| code.line(n as usize);
+    if !code_of(l).is_empty() {
+        return l;
+    }
+    let Some(next) = l.checked_add(1) else { return l };
+    match (next..=end).find(|&n| !code_of(n).is_empty()) {
+        Some(n) if has_code(n) && !code_of(n).starts_with(['}', '#']) => n,
+        _ => l,
     }
 }
 
