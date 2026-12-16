@@ -79,6 +79,9 @@ use std::path::Path;
 /// here is what lets an entry carry a `line` a reader can be sent to.
 struct Row {
     cells: Vec<String>,
+    /// Per cell: it was written in quotes, so every character of it is the
+    /// cell's, white space at its edges too.
+    quoted: Vec<bool>,
     line: u32,
 }
 
@@ -87,19 +90,22 @@ struct Row {
 /// A blank line is nothing, not a record of one empty field. A line of bare
 /// commas *is* a record of empty fields, and is refused further down for
 /// having no ID -- which is right, because someone wrote it.
-fn end_row(cells: &mut Vec<String>, cell: &mut String, row_line: u32, any_quoted: bool, rows: &mut Vec<Row>) {
+fn end_row(cells: &mut Vec<String>, quoted: &mut Vec<bool>, cell: &mut String, cell_quoted: bool, row_line: u32, any_quoted: bool, rows: &mut Vec<Row>) {
     cells.push(std::mem::take(cell));
+    quoted.push(cell_quoted);
     if !any_quoted && cells.len() == 1 && cells[0].trim().is_empty() {
         cells.clear();
+        quoted.clear();
         return;
     }
-    rows.push(Row { cells: std::mem::take(cells), line: row_line });
+    rows.push(Row { cells: std::mem::take(cells), quoted: std::mem::take(quoted), line: row_line });
 }
 
 /// RFC 4180, as a state machine over the characters.
 fn parse(text: &str, what: &str) -> Result<Vec<Row>, String> {
     let mut rows: Vec<Row> = Vec::new();
     let mut cells: Vec<String> = Vec::new();
+    let mut cells_quoted: Vec<bool> = Vec::new();
     let mut cell = String::new();
     let (mut line, mut row_line, mut quote_line) = (1u32, 1u32, 1u32);
     // `in_record` distinguishes "between records" from "at the start of an
@@ -154,13 +160,14 @@ fn parse(text: &str, what: &str) -> Result<Vec<Row>, String> {
             }
             ',' => {
                 cells.push(std::mem::take(&mut cell));
+                cells_quoted.push(quoted);
                 quoted = false;
             }
             '\r' | '\n' => {
                 if c == '\r' && it.peek() == Some(&'\n') {
                     it.next();
                 }
-                end_row(&mut cells, &mut cell, row_line, any_quoted, &mut rows);
+                end_row(&mut cells, &mut cells_quoted, &mut cell, quoted, row_line, any_quoted, &mut rows);
                 line += 1;
                 (in_record, quoted) = (false, false);
             }
@@ -182,7 +189,7 @@ fn parse(text: &str, what: &str) -> Result<Vec<Row>, String> {
         return Err(format!("{what}: the quoted field beginning on line {quote_line} is never closed. Everything after it was read as part of that one value."));
     }
     if in_record {
-        end_row(&mut cells, &mut cell, row_line, any_quoted, &mut rows);
+        end_row(&mut cells, &mut cells_quoted, &mut cell, quoted, row_line, any_quoted, &mut rows);
     }
     Ok(rows)
 }
@@ -196,6 +203,45 @@ fn list_cell(v: Option<&str>, sep: &str) -> Vec<String> {
         return vec![v.to_string()];
     }
     v.split(sep).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
+}
+
+/// A `code` cell's claims, each as written: a file's name may begin or end
+/// with white space, and one trimmed away is another file's (the tag review
+/// of 5c91c6e). In a quoted cell every character is the cell's, so the
+/// white space at the cell's own start and end stands as written. White
+/// space anywhere else at a claim's edge -- beside the separator, or at the
+/// edge of an unquoted cell, as a hand-written `a, b` has it -- may be
+/// layout or part of the name, and the cell does not say which: it is
+/// refused rather than read either way.
+fn code_cell(v: &str, quoted: bool, sep: &str, at: &str) -> Result<Vec<String>, String> {
+    if v.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let items: Vec<&str> = if sep.is_empty() { vec![v] } else { v.split(sep).collect() };
+    let last = items.len() - 1;
+    let mut out = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        if item.trim().is_empty() {
+            continue;
+        }
+        let lead = item.len() != item.trim_start().len();
+        let trail = item.len() != item.trim_end().len();
+        let edge = match (lead && !(quoted && i == 0), trail && !(quoted && i == last)) {
+            (true, _) if i > 0 => Some(format!("after the separator `{sep}`")),
+            (true, _) => Some("at the start of a cell written without quotes".to_string()),
+            (_, true) if i < last => Some(format!("before the separator `{sep}`")),
+            (_, true) => Some("at the end of a cell written without quotes".to_string()),
+            _ => None,
+        };
+        if let Some(edge) = edge {
+            return Err(format!(
+                "{at}: the claim `{item}` has white space {edge}. Whether it is layout or part of the file's name, the cell does not say, and either reading may credit another file. \
+                 Write the claims without it; a name that begins or ends with white space goes first or last in a quoted cell, where every character is kept, or in YAML."
+            ));
+        }
+        out.push((*item).to_string());
+    }
+    Ok(out)
 }
 
 /// Read one file's low-level requirements.
@@ -277,11 +323,16 @@ pub fn read_file(path: &Path, keys: &Keys, limits: &Limits, sink: &mut Sink) -> 
                 detail.insert(k.clone(), v.to_string());
             }
         }
+        // a code claim as written: no edge of it trimmed
+        let code = match cols.get(keys.code.as_str()).and_then(|&i| row.cells.get(i).map(|c| (c, row.quoted.get(i).copied().unwrap_or(false)))) {
+            Some((c, quoted)) => code_cell(c, quoted, &keys.csv_list_separator, &format!("{what}: line {}: `{}`", row.line, keys.code))?,
+            None => Vec::new(),
+        };
         sink.out.push(Requirement {
             text,
             status: get(keys.status.as_str()).map(String::from),
             parent: get(keys.parent.as_str()).map(String::from),
-            claim: Claim { code: list_cell(get(keys.code.as_str()), &keys.csv_list_separator), tests: list_cell(get(keys.tests.as_str()), &keys.csv_list_separator) },
+            claim: Claim { code, tests: list_cell(get(keys.tests.as_str()), &keys.csv_list_separator) },
             detail,
             source: sink.source,
             line: Some(row.line),

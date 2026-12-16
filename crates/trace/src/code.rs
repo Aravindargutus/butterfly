@@ -8,9 +8,10 @@
 //! Two sources say which code implements which requirement:
 //! - **claims**: `traceability.code` in a record, `path::symbol`, resolved
 //!   by this module's own exact resolver (§7.2). `butterfly claims` keeps
-//!   its own, looser resolver and output; nothing here calls it, because a
-//!   resolver that may return several functions for one claim is fit for
-//!   reporting disagreements and not for giving credit;
+//!   its own resolver and output, which has no source root and asks a path
+//!   to name one file; nothing here calls it, because a resolver that may
+//!   return several functions for one claim (overloads in one file) is fit
+//!   for reporting disagreements and not for giving credit;
 //! - **tags**: the role-labelled patterns of `[trace.tags]` (§7.3), matched
 //!   against the *comments* of the source text the evidence embeds -- never
 //!   the working tree, and never a string or code. What is a comment depends
@@ -43,7 +44,8 @@
 //!   none of them.
 //!
 //! A `verifies` tag never implements anything (§7.3): it is a test citing
-//! the requirement it verifies, kept for the results cross-check.
+//! the requirement it verifies, kept for the results cross-check. Nor does
+//! an implements tag whose text a verifies pattern matches too (`TR-K-10`).
 //!
 //! Code under `[trace] exclude` -- a test harness -- implements nothing: a
 //! claim or an implements tag that lands there resolves *out of scope*
@@ -57,6 +59,27 @@
 //! - `TR-K-08`, a warning: a tag that is in a comment under only some of
 //!   the ways its file may have been compiled. It is not counted, and is
 //!   reported so that it is not dropped in silence;
+//! - `TR-K-09`, a warning: a tag in an arm of a conditional group (`#if`,
+//!   `#ifdef`, `#else` ...) that holds no code the build instrumented. The
+//!   text does not say which arm the preprocessor kept, and only code
+//!   compiled from an arm shows that it was; a tag in one that shows none
+//!   may be compiled out, and is kept, shown, and credits nothing. So is a
+//!   header tag in an arm the function lies outside, in another arm of the
+//!   group or after it: an arm with code shows that some unit compiled it,
+//!   not that the unit compiling the function did (a header two units
+//!   compile, one each way), so the build may compile the function without
+//!   it, in every copy;
+//! - `TR-K-10`, a warning: an implements tag whose text a verifies pattern
+//!   matches too (`implements = ['(LLR-[0-9]+)']` takes the ID of every
+//!   `@verifies LLR-1`). It may be a test citing the requirement, so it is
+//!   kept, shown, and credits nothing; the verifies tag stands. Two tags
+//!   written apart, one of each role, are both counted;
+//! - `TR-K-11`, a warning: a tag the text does not show to be the
+//!   function's it stands in -- in a macro invocation's arguments, before
+//!   another declaration ends, or where whether it is in the body is not
+//!   established. It is kept, shown on each such function, and credits
+//!   nothing; what it names is checked as any tag's is, as is what a tag on
+//!   no function names;
 //! - `TR-K-06`, evidence none of whose functions is the project's code. A
 //!   function outside the source root, or excluded, is *not applicable* to
 //!   `O-CODE-REQ` (an inlined system header, a test harness), so with every
@@ -64,13 +87,14 @@
 //!   evidence, or evidence with no function at all -- the obligation would
 //!   pass with nothing checked.
 
-use crate::comments;
 use crate::config::{CodeLink, Config};
 use crate::finding::Finding;
 use crate::model::{Class, Kind, Obligation, Outcome};
 use crate::records::{Record, Set};
+use butterfly_model::comments;
 use butterfly_model::limits::{self, Limits};
-use butterfly_model::nesting::{colocated, within};
+use butterfly_model::nesting::within;
+use butterfly_model::placement::{self, both_roles, header};
 use butterfly_model::{Evidence, Function};
 use regex::Regex;
 use serde::Serialize;
@@ -108,7 +132,7 @@ pub enum Source {
     /// A `traceability.code` claim in a record's YAML.
     Yaml { claim: String, file: String, line: usize },
     /// A source comment, with the pattern that matched it.
-    Tag { pattern: String, file: String, line: u32 },
+    Tag { pattern: String, file: String, line: u32, column: u32 },
 }
 
 /// What an edge's target turned out to be.
@@ -279,8 +303,10 @@ impl Scope {
 /// Split `path::symbol` at the *first* `::`, as `butterfly claims` does:
 /// a path has no `::` in it, and a symbol may have several.
 fn split_claim(c: &str) -> Option<(&str, &str)> {
+    // as written: a file's name may begin or end with a space, and one
+    // trimmed away is another file's (the tag re-review of c6d2957)
     let i = c.find("::")?;
-    let (p, s) = (c[..i].trim(), c[i + 2..].trim());
+    let (p, s) = (&c[..i], &c[i + 2..]);
     (!p.is_empty() && !s.is_empty()).then_some((p, s))
 }
 
@@ -297,9 +323,12 @@ fn symbol_matches(fn_name: &str, symbol: &str) -> bool {
 }
 
 /// What makes two functions one item: the same file, lines and columns,
-/// and the same name. That is one function compiled more than once: an
-/// inline function in several units, or one generic instance in several
-/// crates.
+/// and the same name in the source. That is one function compiled more
+/// than once: an inline function in several units, or one generic instance
+/// in several crates. A file-scoped static a header defines, compiled into
+/// two units, llvm-cov names after each unit (`on.c:f`, `off.c:f`): one
+/// declaration still, and a tag in it credits it only where every copy
+/// holds the tag (the tag re-review of c6d2957).
 ///
 /// Nothing weaker establishes a shared definition (#22). A template's
 /// instances, and the explicit specializations or overloads that one macro
@@ -309,63 +338,28 @@ fn symbol_matches(fn_name: &str, symbol: &str) -> bool {
 type Declaration = (usize, u32, u32, Option<u32>, Option<u32>, String);
 
 fn declaration(f: &Function) -> Declaration {
-    (f.file_id, f.line_start, f.line_end, f.col_start, f.col_end, f.name.clone())
+    (f.file_id, f.line_start, f.line_end, f.col_start, f.col_end, source_name(&f.name).to_string())
 }
 
-/// How a position stands to a function's code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Inside {
-    Yes,
-    /// On a first or last line the evidence gives no column for: the
-    /// position may lie on either side of where the function starts or ends.
-    Maybe,
+/// A function's name as its source declares it: without the unit llvm-cov
+/// names before a file-scoped static's (`on.c:f`, `C:\w\on.c:f`,
+/// `on.cpp:ns::f`). That unit is a file's path and ends at the last single
+/// `:` before the name's first `::`: a C++ or Rust path (`ns::f`,
+/// `f::{closure#0}`) has none before its first `::`, and a `:` after it is
+/// the name's own -- the character `':'` in a Rust instance
+/// `probe::scale::<u8, ':'>`, which is another instance than
+/// `probe::scale::<u32, ':'>` (the tag review of 5c91c6e).
+fn source_name(name: &str) -> &str {
+    let b = name.as_bytes();
+    let path = name.find("::").unwrap_or(b.len());
+    let single = (1..path).rev().find(|&i| b[i] == b':' && b[i - 1] != b':');
+    match single {
+        Some(i) if i + 1 < b.len() => &name[i + 1..],
+        _ => name,
+    }
 }
 
-/// Is (`line`, `col`) in the code of `f`?
-fn inside(f: &Function, line: u32, col: u32) -> Option<Inside> {
-    if line < f.line_start || line > f.line_end {
-        return None;
-    }
-    let mut maybe = false;
-    if line == f.line_start {
-        match f.col_start {
-            Some(c) if col <= c => return None,
-            Some(_) => {}
-            None => maybe = true,
-        }
-    }
-    if line == f.line_end {
-        match f.col_end {
-            Some(c) if col >= c => return None,
-            Some(_) => {}
-            None => maybe = true,
-        }
-    }
-    Some(if maybe { Inside::Maybe } else { Inside::Yes })
-}
-
-/// The lines above a function that hold its header comment (§7.3), as
-/// ingest reads a header but by what the lines hold, not how they begin:
-/// going up from the line before `start`, at most `lookback` lines, over
-/// lines holding only comments, white space, a preprocessor directive or an
-/// attribute, and stopping at the first that holds code: the first `blocks`
-/// marks, under any way the file may have been compiled.
-fn header(blocks: &[bool], start: u32, lookback: usize) -> Option<(u32, u32)> {
-    let mut lo = start;
-    let mut l = start as usize;
-    let mut looked = 0;
-    while l > 1 && looked < lookback {
-        l -= 1;
-        looked += 1;
-        if blocks.get(l - 1).copied().unwrap_or(false) {
-            break;
-        }
-        lo = l as u32;
-    }
-    (lo < start).then(|| (lo, start - 1))
-}
-
-/// Where a tag stands (§7.3).
+/// Where a tag stands (§7.3), as the engine names functions.
 enum Placed {
     /// In no function, and above none: it names nothing.
     Nowhere,
@@ -374,6 +368,9 @@ enum Placed {
     In(Vec<Place>),
     /// The functions it may be in, none of them within another.
     Ambiguous(Vec<Place>),
+    /// The functions it stands in the code, header or declaration of, each
+    /// with why it is not shown to be on it ([`placement::Placed::Withheld`]).
+    Withheld(Vec<(Place, String)>),
 }
 
 /// The evidence, indexed for resolving: where each file stands, and each
@@ -388,6 +385,8 @@ struct Index<'a> {
     by_file: HashMap<usize, Vec<usize>>,
     /// Function id to its position in `ev.functions`.
     at: HashMap<usize, usize>,
+    /// A declaration's first function id to its index in `places`.
+    group_of: HashMap<usize, usize>,
 }
 
 impl<'a> Index<'a> {
@@ -422,7 +421,13 @@ impl<'a> Index<'a> {
             }
         }
         let at = ev.functions.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
-        Index { ev, scope, places, by_file, at }
+        let group_of = places.iter().enumerate().map(|(i, p)| (p.0, i)).collect();
+        Index { ev, scope, places, by_file, at, group_of }
+    }
+
+    /// Every copy of the declaration whose first function id is `first`.
+    fn copies(&self, first: usize) -> &[usize] {
+        self.group_of.get(&first).map_or(&[], |&g| self.places[g].1.as_slice())
     }
 
     fn function(&self, id: usize) -> Option<&Function> {
@@ -473,37 +478,17 @@ impl<'a> Index<'a> {
     ///   one it is only `Maybe` in beside one it is surely in.
     /// - Several that are not one within another (two functions on one line,
     ///   without columns to place it in one) make it ambiguous.
-    fn place_tag(&self, groups: &[usize], headers: &[Option<(u32, u32)>], line: u32, col: u32) -> Placed {
-        let (mut body, mut above, mut maybe) = (Vec::new(), Vec::new(), Vec::new());
-        for (k, &g) in groups.iter().enumerate() {
-            match inside(self.first(g), line, col) {
-                Some(Inside::Yes) => body.push(g),
-                Some(Inside::Maybe) => maybe.push(g),
-                None if headers[k].is_some_and(|(lo, hi)| lo <= line && line <= hi) => above.push(g),
-                None => {}
+    fn place_tag(&self, read: &comments::Read, groups: &[usize], headers: &[Option<(u32, u32)>], line: u32, col: u32) -> Placed {
+        let fns: Vec<&Function> = groups.iter().map(|&g| self.first(g)).collect();
+        let whole = |k: usize| self.place(self.places[groups[k]].0);
+        match placement::place_tag(read, &fns, headers, line, col) {
+            placement::Placed::Nowhere => Placed::Nowhere,
+            placement::Placed::Ambiguous(ks) => Placed::Ambiguous(ks.into_iter().filter_map(whole).collect()),
+            placement::Placed::In(ks) => {
+                Placed::In(ks.into_iter().filter_map(|(k, on_whole)| whole(k).map(|p| if on_whole { p } else { Place { lines: (line, line), whole: false, ..p } })).collect())
             }
+            placement::Placed::Withheld(ws) => Placed::Withheld(ws.into_iter().filter_map(|(k, why)| whole(k).map(|p| (p, why))).collect()),
         }
-        above.retain(|&h| body.iter().all(|&f| within(self.first(h), self.first(f))));
-        let sure: Vec<(usize, bool)> = body.iter().map(|&g| (g, false)).chain(above.iter().map(|&g| (g, true))).collect();
-        let all: Vec<usize> = sure.iter().map(|s| s.0).chain(maybe.iter().copied()).collect();
-        if all.is_empty() {
-            return Placed::Nowhere;
-        }
-        let whole = |g: usize| self.place(self.places[g].0);
-        let ambiguous = || Placed::Ambiguous(all.iter().filter_map(|&g| whole(g)).collect());
-        let together = |a: usize, b: usize| {
-            let (x, y) = (self.first(a), self.first(b));
-            within(x, y) || within(y, x) || colocated(x, y)
-        };
-        if !all.iter().enumerate().all(|(i, &a)| all[i + 1..].iter().all(|&b| together(a, b))) {
-            return ambiguous();
-        }
-        let members = match (sure.is_empty(), maybe.as_slice()) {
-            (false, _) => sure,
-            (true, &[only]) => vec![(only, false)],
-            (true, _) => return ambiguous(),
-        };
-        Placed::In(members.into_iter().filter_map(|(g, on_whole)| whole(g).map(|p| if on_whole { p } else { Place { lines: (line, line), whole: false, ..p } })).collect())
     }
 
     /// The place of the function `first`, when its file is under the root.
@@ -643,7 +628,8 @@ pub fn analyse(cfg: &Config, set: &Set, ev: &Evidence) -> Result<Code, String> {
     let patterns: Vec<(Role, &String)> = cfg.tags.implements.iter().map(|p| (Role::Implements, p)).chain(cfg.tags.verifies.iter().map(|p| (Role::Verifies, p))).collect();
     let regexes: Vec<Regex> = patterns.iter().map(|(_, p)| Regex::new(p).expect("validated when the configuration was read")).collect();
     for file in &ev.files {
-        let Some(groups) = idx.by_file.get(&file.id) else { continue }; // no function in it
+        // An embedded header can hold an executed macro and no function.
+        let groups = idx.by_file.get(&file.id).map_or(&[][..], Vec::as_slice);
         let (rel, excluded) = match idx.scope_of(file.id) {
             Scope::In(r) => (r.join("/"), false),
             Scope::Excluded(r) => (r.join("/"), true),
@@ -653,25 +639,148 @@ pub fn analyse(cfg: &Config, set: &Set, ev: &Evidence) -> Result<Code, String> {
         // evidence does not say: it is read every way, and a tag counts
         // where all agree.
         let read = comments::read(&file.text, &regexes);
-        let headers: Vec<Option<(u32, u32)>> = groups.iter().map(|&g| header(&read.blocks, idx.first(g).line_start, cfg.tags.lookback)).collect();
+        let headers: Vec<Option<(u32, u32)>> = groups.iter().map(|&g| header(&read, idx.first(g).line_start, cfg.tags.lookback)).collect();
+        // a line the build instrumented: code compiled from it
+        let compiled = |l: u32| l > 0 && file.lines.get((l - 1) as usize).is_some_and(|c| c.count.is_some());
+        // every function of the file, copies included, with the arms of its
+        // body it was compiled with: as the evidence records them, where
+        // this build's reader read it; where an earlier one did, which did
+        // not record them, those only the file's lines show compiled and no
+        // other function spans (BF-TAGS-002)
+        let all: Vec<&Function> = ev.functions.iter().filter(|f| f.file_id == file.id).collect();
+        let k_of: HashMap<usize, usize> = all.iter().enumerate().map(|(k, f)| (f.id, k)).collect();
+        let arms: Vec<Option<Vec<(u32, u32)>>> = if ev.provenance.tags_trusted() {
+            all.iter().map(|f| f.compiled_arms.clone()).collect()
+        } else {
+            (0..all.len()).map(|k| placement::compiled_arms(&read, &all, k, &compiled, None)).collect()
+        };
+        // why the conditional groups around a tag withhold it from a place:
+        // from any copy of its declaration the evidence does not show
+        // compiled with the tag's arm, for that is code it names too
+        // -- and the copy it is withheld from, by its name
+        let withheld = |place: &Place, line: u32| {
+            idx.copies(place.function_id)
+                .iter()
+                .filter_map(|id| k_of.get(id))
+                .find_map(|&k| placement::arm_withholds(&read, &all, &arms, k, line, place.whole, &compiled).map(|why| (why, all[k].name.clone())))
+        };
+        // Validate each recognized occurrence before placement. Exclusion,
+        // lack of an owner and the number of copies cannot change the ID.
+        // Only disputed readings (handled separately below) may be no tag.
+        let mut named = BTreeSet::new();
         for tag in &read.tags {
             let (role, pattern) = patterns[tag.pattern];
-            let resolutions = match idx.place_tag(groups, &headers, tag.line, tag.col) {
-                Placed::Nowhere => continue,
-                // an implements tag in excluded code implements nothing; a
-                // verifies tag there is a test citing what it verifies
-                _ if excluded && role == Role::Implements => vec![Resolution::OutOfScope { reason: format!("{rel} is excluded by [trace] exclude") }],
-                Placed::In(places) => places.into_iter().map(|place| Resolution::Resolved { place }).collect(),
-                Placed::Ambiguous(candidates) => vec![Resolution::Ambiguous { candidates }],
+            let role_name = if role == Role::Implements { "implements" } else { "verifies" };
+            if named.insert((role_name, &tag.id, tag.line, tag.col)) {
+                code.findings.extend(id_finding(set, role_name, &tag.id, &rel, tag.line, tag.col));
+            }
+            // with why it is withheld from the place, where it is
+            let resolutions: Vec<(Resolution, Option<String>)> = match idx.place_tag(&read, groups, &headers, tag.line, tag.col) {
+                _ if excluded && role == Role::Implements => vec![(Resolution::OutOfScope { reason: format!("{rel} is excluded by [trace] exclude") }, None)],
+                Placed::Nowhere => vec![(Resolution::Unresolved { reason: "the tag stands in no function's code, header or declaration".into() }, None)],
+                Placed::In(places) => places.into_iter().map(|place| (Resolution::Resolved { place }, None)).collect(),
+                Placed::Ambiguous(candidates) => vec![(Resolution::Ambiguous { candidates }, None)],
+                // where its owner is not established -- in a macro's
+                // arguments, before another declaration ends, or where
+                // whether it is in a body is not known -- it is shown on
+                // each function it stands in, and credits none of them
+                // (TR-K-11); its ID is checked as any other's
+                Placed::Withheld(ws) => ws.into_iter().map(|(place, why)| (Resolution::Resolved { place }, Some(why))).collect(),
             };
-            for resolution in resolutions {
+            // In an arm of a conditional group that holds no code the build
+            // compiled, the tag may be compiled out with it; heading a
+            // function outside the arm it is in, the build may compile the
+            // function without it; in an arm of a function's body that one
+            // copy of it was compiled without, that copy does not hold it.
+            // Each way: kept, shown and reported, and crediting nothing there.
+            // An implements tag whose text a verifies pattern matches too may
+            // be a test citing the requirement: kept, shown and reported, and
+            // crediting nothing; the verifies tag stands.
+            let both = (role == Role::Implements)
+                .then(|| read.tags.iter().chain(read.disputed.iter().map(|d| &d.0)).find(|v| patterns[v.pattern].0 == Role::Verifies && v.overlaps(tag)))
+                .flatten()
+                .map(|v| both_roles(pattern, patterns[v.pattern].1));
+            let mut on: Vec<(String, Vec<String>)> = Vec::new();
+            let mut cited: Vec<String> = Vec::new();
+            let mut unowned: Vec<(String, Vec<String>)> = Vec::new();
+            for (resolution, unsure) in resolutions {
+                if let (Resolution::Resolved { place }, Some(why)) = (&resolution, unsure) {
+                    match unowned.iter_mut().find(|o| o.0 == why) {
+                        Some(o) => o.1.push(place_name(place)),
+                        None => unowned.push((why.clone(), vec![place_name(place)])),
+                    }
+                    code.edges.push(Edge {
+                        role,
+                        requirement: tag.id.clone(),
+                        source: Source::Tag { pattern: pattern.clone(), file: rel.clone(), line: tag.line, column: tag.col },
+                        resolution,
+                        no_credit: Some(why),
+                    });
+                    continue;
+                }
+                let arm = match &resolution {
+                    Resolution::Resolved { place } => withheld(place, tag.line),
+                    _ => None,
+                };
+                let no_credit = match (&resolution, arm, &both) {
+                    (Resolution::Resolved { place }, Some((why, copy)), _) => {
+                        // a line in a body two functions share is named
+                        // with the function it is withheld from: the copy
+                        // compiled without it, where one declaration has
+                        // several
+                        let name = if place.whole { place_name(place) } else { format!("{} in {copy}", place_name(place)) };
+                        match on.iter_mut().find(|o| o.0 == why) {
+                            Some(o) => o.1.push(name),
+                            None => on.push((why.clone(), vec![name])),
+                        }
+                        Some(why)
+                    }
+                    (Resolution::Resolved { place }, None, Some(why)) => {
+                        cited.push(place_name(place));
+                        Some(why.clone())
+                    }
+                    _ => None,
+                };
                 code.edges.push(Edge {
                     role,
                     requirement: tag.id.clone(),
-                    source: Source::Tag { pattern: pattern.clone(), file: rel.clone(), line: tag.line },
+                    source: Source::Tag { pattern: pattern.clone(), file: rel.clone(), line: tag.line, column: tag.col },
                     resolution,
-                    no_credit: None,
+                    no_credit,
                 });
+            }
+            for (why, mut names) in on {
+                names.sort();
+                names.dedup();
+                code.findings.push(
+                    Finding::warning(
+                        "TR-K-09",
+                        format!("the {} tag naming {} is not counted for {}: {why}", if role == Role::Implements { "implements" } else { "verifies" }, tag.id, names.join(", ")),
+                    )
+                    .at(&rel, tag.line as usize)
+                    .column(tag.col),
+                );
+            }
+            if let (Some(why), false) = (&both, cited.is_empty()) {
+                cited.sort();
+                cited.dedup();
+                code.findings.push(
+                    Finding::warning("TR-K-10", format!("the implements tag naming {} is not counted for {}: {why}", tag.id, cited.join(", ")))
+                        .at(&rel, tag.line as usize)
+                        .column(tag.col),
+                );
+            }
+            for (why, mut names) in unowned {
+                names.sort();
+                names.dedup();
+                code.findings.push(
+                    Finding::warning(
+                        "TR-K-11",
+                        format!("the {} tag naming {} is not counted for {}: {why}", if role == Role::Implements { "implements" } else { "verifies" }, tag.id, names.join(", ")),
+                    )
+                    .at(&rel, tag.line as usize)
+                    .column(tag.col),
+                );
             }
         }
         // a tag only some readings find is not counted, and is reported
@@ -680,9 +789,10 @@ pub fn analyse(cfg: &Config, set: &Set, ev: &Evidence) -> Result<Code, String> {
             if excluded && role == Role::Implements {
                 continue;
             }
-            let names: BTreeSet<String> = match idx.place_tag(groups, &headers, tag.line, tag.col) {
+            let names: BTreeSet<String> = match idx.place_tag(&read, groups, &headers, tag.line, tag.col) {
                 Placed::Nowhere => continue,
                 Placed::In(places) | Placed::Ambiguous(places) => places.iter().map(|p| item_name(&p.file, &p.function)).collect(),
+                Placed::Withheld(ws) => ws.iter().map(|(p, _)| item_name(&p.file, &p.function)).collect(),
             };
             code.findings.push(
                 Finding::warning(
@@ -694,7 +804,7 @@ pub fn analyse(cfg: &Config, set: &Set, ev: &Evidence) -> Result<Code, String> {
                         names.into_iter().collect::<Vec<_>>().join(", ")
                     ),
                 )
-                .at(&rel, tag.line as usize),
+                .at(&rel, tag.line as usize).column(tag.col),
             );
         }
     }
@@ -703,17 +813,13 @@ pub fn analyse(cfg: &Config, set: &Set, ev: &Evidence) -> Result<Code, String> {
     let mut seen = BTreeSet::new();
     code.edges.retain(|e| seen.insert(format!("{e:?}")));
 
-    // ---- what each tag names, and what each edge can credit ----
-    // one tag placed on several functions (a closure and the function it lies
-    // in, instances of one generic) is one tag: what it names is said once
-    let mut named: BTreeSet<(&str, String, String, usize)> = BTreeSet::new();
+    // ---- what each edge can credit ----
     for e in code.edges.iter_mut() {
         let role = match e.role {
             Role::Implements => "implements",
             Role::Verifies => "verifies",
         };
-        if let Source::Tag { file, line, .. } = &e.source {
-            let at = (file.clone(), *line as usize);
+        if let Source::Tag { file, line, column, .. } = &e.source {
             if let Resolution::Ambiguous { candidates } = &e.resolution {
                 let names: Vec<String> = candidates.iter().map(place_name).collect();
                 let blind = candidates.iter().any(|p| idx.function(p.function_id).is_some_and(|f| f.col_start.is_none() || f.col_end.is_none()));
@@ -727,29 +833,17 @@ pub fn analyse(cfg: &Config, set: &Set, ev: &Evidence) -> Result<Code, String> {
                             if blind { " (it records no columns that would place the tag)" } else { "" }
                         ),
                     )
-                    .at(&at.0, at.1),
+                    .at(file, *line as usize)
+                    .column(*column),
                 );
             }
-            match &e.resolution {
-                Resolution::OutOfScope { reason } => {
-                    code.findings.push(Finding::warning("TR-K-07", format!("an {role} tag naming {} implements nothing: {reason}", e.requirement)).at(&at.0, at.1))
-                }
-                _ if !named.insert((role, e.requirement.clone(), at.0.clone(), at.1)) => {}
-                _ => match set.get(&e.requirement) {
-                    None => code.findings.push(Finding::error("TR-K-05", format!("an {role} tag names {}, which no record defines", e.requirement)).at(&at.0, at.1)),
-                    Some(t) if !t.kind.is_some_and(Kind::is_requirement) => code
-                        .findings
-                        .push(Finding::error("TR-L-02", format!("an {role} tag names {}, which is not a requirement", e.requirement)).on(&e.requirement).at(&at.0, at.1)),
-                    Some(t) if t.class == Class::Retired => code.findings.push(
-                        Finding::error("TR-K-04", format!("an {role} tag names {}, which is retired ({})", e.requirement, t.status.as_deref().unwrap_or("")))
-                            .on(&e.requirement)
-                            .at(&at.0, at.1),
-                    ),
-                    Some(_) => {}
-                },
+            if let Resolution::OutOfScope { reason } = &e.resolution {
+                code.findings
+                    .push(Finding::warning("TR-K-07", format!("an {role} tag naming {} implements nothing: {reason}", e.requirement)).at(file, *line as usize).column(*column));
             }
         }
-        if e.place().is_some() {
+        // a tag that may be compiled out keeps that reason
+        if e.place().is_some() && e.no_credit.is_none() {
             e.no_credit = match set.get(&e.requirement) {
                 None => Some("it names no defined requirement".into()),
                 Some(t) if !t.kind.is_some_and(Kind::is_requirement) => Some(format!("{} is not a requirement", t.id)),
@@ -875,6 +969,21 @@ pub fn analyse(cfg: &Config, set: &Set, ev: &Evidence) -> Result<Code, String> {
     Ok(code)
 }
 
+/// What a tag of `role` naming `id`, at `at`, is found to name wrongly: an
+/// ID no record defines (`TR-K-05`), a record that is no requirement
+/// (`TR-L-02`), or a retired one (`TR-K-04`); `None` for a live
+/// requirement. Said of every tag every reading finds, whether or not it is
+/// placed on a function.
+fn id_finding(set: &Set, role: &str, id: &str, file: &str, line: u32, column: u32) -> Option<Finding> {
+    let f = match set.get(id) {
+        None => Finding::error("TR-K-05", format!("an {role} tag names {id}, which no record defines")),
+        Some(t) if !t.kind.is_some_and(Kind::is_requirement) => Finding::error("TR-L-02", format!("an {role} tag names {id}, which is not a requirement")).on(id),
+        Some(t) if t.class == Class::Retired => Finding::error("TR-K-04", format!("an {role} tag names {id}, which is retired ({})", t.status.as_deref().unwrap_or(""))).on(id),
+        Some(_) => return None,
+    };
+    Some(f.at(file, line as usize).column(column))
+}
+
 /// `O-LLR-CODE` for the LLR `r` (§7.3), from its implements edges as
 /// [`analyse`] marked them. A dispute is said there, of every requirement.
 fn llr_code(cfg: &Config, r: &Record, edges: &[Edge]) -> (Outcome, String) {
@@ -966,6 +1075,49 @@ mod tests {
         assert_eq!(split_claim("::f"), None);
         assert_eq!(split_claim("a.c::"), None);
         assert_eq!(split_claim("a.c:f"), None);
+        // as written: a file's name may begin or end with a space
+        assert_eq!(split_claim(" a.c::f"), Some((" a.c", "f")));
+        assert_eq!(split_claim("a.c ::f"), Some(("a.c ", "f")));
+    }
+
+    #[test]
+    fn a_statics_unit_is_no_part_of_its_name_in_the_source() {
+        for (name, source) in [
+            ("on.c:f", "f"),
+            ("C:\\w\\on.c:f", "f"),
+            ("on.cpp:ns::f", "ns::f"),
+            ("ns::f", "ns::f"),
+            ("f::{closure#0}", "f::{closure#0}"),
+            ("f", "f"),
+            ("a.c:", "a.c:"),
+            ("::f", "::f"),
+            // a `:` after the first `::` is the name's own: a Rust instance's
+            // character constant, an anonymous namespace in a static's unit
+            ("probe::scale::<u8, ':'>", "probe::scale::<u8, ':'>"),
+            ("probe::scale::<u32, ':'>", "probe::scale::<u32, ':'>"),
+            ("<probe::S as core::fmt::Debug>::fmt", "<probe::S as core::fmt::Debug>::fmt"),
+            ("on.cpp:(anonymous namespace)::f()", "(anonymous namespace)::f()"),
+            ("C:\\w\\on.c:ns::f", "ns::f"),
+        ] {
+            assert_eq!(source_name(name), source, "{name}");
+        }
+        // one declaration: a static's copies, at one place, to the column
+        let f = |id: usize, name: &str, line_start: u32| Function {
+            id,
+            name: name.into(),
+            line_start,
+            line_end: line_start + 2,
+            col_start: Some(1),
+            col_end: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(declaration(&f(0, "on.c:shared", 1)), declaration(&f(1, "off.c:shared", 1)));
+        // two: distinct functions sharing lines, or one name at two places
+        assert_ne!(declaration(&f(0, "on", 1)), declaration(&f(1, "off", 1)));
+        // three: a generic's instances, a `:` in each name
+        let scale = ["probe::scale::<u8, ':'>", "probe::scale::<u32, ':'>", "probe::scale::<u16, 'x'>"].map(|n| declaration(&f(0, n, 1)));
+        assert!(scale[0] != scale[1] && scale[1] != scale[2] && scale[0] != scale[2]);
+        assert_ne!(declaration(&f(0, "on.c:shared", 1)), declaration(&f(1, "off.c:shared", 2)));
     }
 
     #[test]
@@ -1007,25 +1159,12 @@ mod tests {
     }
 
     #[test]
-    fn a_position_on_a_boundary_line_without_columns_may_be_on_either_side() {
-        let f = func("f", (2, 4), None);
-        assert_eq!(inside(&f, 3, 1), Some(Inside::Yes));
-        assert_eq!(inside(&f, 2, 30), Some(Inside::Maybe));
-        assert_eq!(inside(&f, 4, 1), Some(Inside::Maybe));
-        assert_eq!(inside(&f, 5, 1), None);
-        let f = func("f", (2, 4), Some((12, 2)));
-        assert_eq!(inside(&f, 2, 30), Some(Inside::Yes));
-        assert_eq!(inside(&f, 2, 3), None, "before its start");
-        assert_eq!(inside(&f, 4, 5), None, "after its end");
-    }
-
-    #[test]
     fn a_header_runs_up_over_comments_and_directives_and_stops_at_code() {
         let text: Vec<String> = ["int x = 1;", "/* @satisfies LLR-1 */", "#ifdef A", "", "// more", "int f(void) {", "}"].iter().map(|s| s.to_string()).collect();
-        let blocks = comments::read(&text, &[]).blocks;
-        assert_eq!(header(&blocks, 6, 30), Some((2, 5)));
-        assert_eq!(header(&blocks, 6, 2), Some((4, 5)), "at most lookback lines");
-        assert_eq!(header(&blocks, 1, 30), None);
+        let read = comments::read(&text, &[]);
+        assert_eq!(header(&read, 6, 30), Some((2, 5)));
+        assert_eq!(header(&read, 6, 2), Some((4, 5)), "at most lookback lines");
+        assert_eq!(header(&read, 1, 30), None);
     }
 
     #[test]

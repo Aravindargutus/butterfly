@@ -4,8 +4,8 @@
 
 namespace flight {
 
-/// @satisfies LLR-CRC-030
-std::uint32_t crc_block(const std::uint8_t *buf, std::uint32_t len) {
+std::uint32_t crc_block(const std::uint8_t *buf, std::uint32_t len)  // @satisfies LLR-CRC-030
+{
     std::uint32_t acc = 0;
     for (std::uint32_t i = 0; i < len; i++) {
         acc = (acc << 3) ^ buf[i];

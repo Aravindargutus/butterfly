@@ -1026,6 +1026,21 @@ test('a tag that resolves to no function is named by its file and line, not by t
   assert.match(env.context.tChain(idx, idx.v.rows[2]), /linked by t\.c:4, no credit: out of scope/);
 });
 
+test('an unplaced verifies tag stays visible in the row and copied chain, separately from implementation', () => {
+  const mutate = d => d.report.edges.push({
+    requirement: 'LLR-1', role: 'verifies', resolution: { outcome: 'unresolved', reason: 'no function' },
+    source: { kind: 'tag', file: 't.c', line: 2, column: 4 },
+  });
+  const req = reqPage({ mutate, sel: 'LLR-1' });
+  const why = /verifies tag at t\.c:2:4, no credit: no function/;
+  assert.match(req.body.textContent, why);
+  assert.doesNotMatch(cellText(req, 'LLR-1', 2), /t\.c/);
+  const env = setup(), d = sample();
+  mutate(d); env.context.__d = d;
+  const idx = env.run('traceIndex(__d)');
+  assert.match(env.context.tChain(idx, idx.v.rows[2]), why);
+});
+
 test('the function list sorts by gaps, by place and by name, each its own order', () => {
   const env = setup();
   withEvidence(env.run);

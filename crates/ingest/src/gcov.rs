@@ -62,7 +62,7 @@
 use crate::coverage::{CovExport, CovFile, CovFunction, RawBranch, Region, KIND_CODE};
 use anyhow::{anyhow, Result};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Does this text look like a gcov JSON export?
 ///
@@ -312,7 +312,56 @@ fn from_value(root: Value) -> Result<CovExport> {
 
         // ---- functions --------------------------------------------------
         let fns = f.get("functions").and_then(|v| v.as_array()).unwrap_or(&empty);
-        for fun in fns {
+        // Which function of this unit each of its line entries is code of
+        // (BF-TAGS-002). gcov keeps the lines of a group -- functions that
+        // start on one line, a template's instantiations -- function by
+        // function, each entry named for its own; every other line it keeps
+        // once for the file, and names it for the last function outside
+        // every group that began at or before it, whichever function's code
+        // it holds: by position, never reset where a function ends. GCC 16
+        // names `off` on every line of `on`'s body where one unit compiles a
+        // header twice, `on` from its first line and `off` from a later one
+        // (the tag re-review of c6d2957). So an entry is a group member's
+        // where it names one; otherwise, its name agreeing with that
+        // position or absent, the code of the one function outside every
+        // group whose lines hold it -- or, of several, of the one whose name
+        // continues every other's path, as a lambda's
+        // (`main()::{lambda()#1}::operator()() const`) continues the
+        // function it is written in. Where two hold a line and neither is
+        // written inside the other, gcov cannot say whose it is, and it is
+        // neither one's.
+        let spans: Vec<(u32, u32)> = fns
+            .iter()
+            .map(|fun| {
+                let start = u32_of(fun.get("start_line").unwrap_or(&Value::Null));
+                (start, u32_of(fun.get("end_line").unwrap_or(&Value::Null)).max(start))
+            })
+            .collect();
+        let names: Vec<Vec<&str>> = fns.iter().map(|fun| ["name", "demangled_name"].iter().filter_map(|k| fun.get(*k).and_then(|v| v.as_str())).collect()).collect();
+        let mut starts: HashMap<u32, usize> = HashMap::new();
+        for s in &spans {
+            *starts.entry(s.0).or_default() += 1;
+        }
+        let grouped: Vec<bool> = spans.iter().map(|s| starts[&s.0] > 1).collect();
+        // `inner` is written inside `outer`, as its name says
+        let inside = |inner: usize, outer: usize| names[inner].iter().any(|i| names[outer].iter().any(|o| i.strip_prefix(o).is_some_and(|r| r.starts_with("::"))));
+        let owner = |l: &Value| -> Option<usize> {
+            let n = u32_of(l.get("line_number").unwrap_or(&Value::Null));
+            let named = l.get("function_name").and_then(|v| v.as_str());
+            let holds = |i: usize| (spans[i].0..=spans[i].1).contains(&n);
+            if let Some(i) = (0..fns.len()).find(|&i| grouped[i] && holds(i) && named.is_some_and(|m| names[i].contains(&m))) {
+                return Some(i);
+            }
+            // the function gcov names a line outside every group for
+            let positional = (0..fns.len()).filter(|&i| !grouped[i] && spans[i].0 <= n).max_by_key(|&i| spans[i].0);
+            if named.is_some_and(|m| !positional.is_some_and(|p| names[p].contains(&m))) {
+                return None;
+            }
+            let outside: Vec<usize> = (0..fns.len()).filter(|&i| !grouped[i] && holds(i)).collect();
+            outside.iter().copied().find(|&i| outside.iter().all(|&j| j == i || inside(i, j)))
+        };
+        let owners: Vec<Option<usize>> = lines.iter().map(owner).collect();
+        for (at, fun) in fns.iter().enumerate() {
             let name = fun.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
             if name.is_empty() {
                 continue;
@@ -320,6 +369,19 @@ fn from_value(root: Value) -> Result<CovExport> {
             let start = u32_of(fun.get("start_line").unwrap_or(&Value::Null));
             let end = u32_of(fun.get("end_line").unwrap_or(&Value::Null)).max(start);
             let count = u64_of(fun.get("execution_count").unwrap_or(&Value::Null));
+            // The lines of this unit that hold the function's code, as gcov
+            // states them and as far as it tells whose they are (`owners`
+            // above): the region below only bounds it, and spans the lines
+            // GCC compiled out (`#if 0`) as well as the blank ones.
+            let mut own: BTreeMap<u32, u64> = BTreeMap::new();
+            for (l, _) in lines.iter().zip(&owners).filter(|(_, o)| **o == Some(at)) {
+                let n = u32_of(l.get("line_number").unwrap_or(&Value::Null));
+                if n == 0 {
+                    continue;
+                }
+                let c = u64_of(l.get("count").unwrap_or(&Value::Null));
+                own.entry(n).and_modify(|e| *e = (*e).max(c)).or_insert(c);
+            }
             functions.push(CovFunction {
                 name,
                 count,
@@ -347,6 +409,7 @@ fn from_value(root: Value) -> Result<CovExport> {
                 branches: branches.iter().filter(|b| b.line_start >= start && b.line_start <= end).copied().collect(),
                 mcdc: Vec::new(),
                 filenames: vec![filename.clone()],
+                lines: Some(own),
             });
         }
 

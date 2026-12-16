@@ -2,8 +2,8 @@
  * Copyright (c) 2026 Dhakshnamoorthy Durgaraj */
 #include "crc.h"
 
-/* @satisfies LLR-CRC-030 */
-uint32_t crc_block(const uint8_t *buf, uint32_t len) {
+uint32_t crc_block(const uint8_t *buf, uint32_t len)
+/* @satisfies LLR-CRC-030 */ {
     uint32_t acc = 0;
     for (uint32_t i = 0; i < len; i++) {
         acc = (acc << 3) ^ buf[i];

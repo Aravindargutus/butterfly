@@ -1,0 +1,225 @@
+{
+  "schema": "butterfly-evidence/2",
+  "provenance": {
+    "tool": "butterfly",
+    "toolVersion": "0.2.0",
+    "toolCommit": "b2f48a8edbcdc8b93be739b5b54f44656d0ed1a8",
+    "toolDirty": false,
+    "createdUnix": 1797400741,
+    "host": "fixture",
+    "inputs": [
+      {
+        "role": "coverage-json",
+        "path": "coverage.json",
+        "sha256": "c39e30ffdc00268920d3b3eb5d64116f1ac36195251812ea5efae9ce11dfce64",
+        "bytes": 1416
+      },
+      {
+        "role": "source",
+        "path": "@ROOT@/src/sensor.c",
+        "sha256": "0d037e1782f649dadce122a9e767138e1f62a712c039e2ddd72a89e4baf3fb1d",
+        "bytes": 174
+      }
+    ],
+    "buildInfo": {
+      "requirement_patterns": "@satisfies\\s+([A-Za-z0-9_.:/-]+)  |  @req(?:uirement)?\\s+([A-Za-z0-9_.:/-]+)",
+      "requirement_scope": "header (lookback 30)",
+      "requirement_verifies_patterns": "@verifies\\s+([A-Za-z0-9_.:/-]+)"
+    },
+    "coverageExportVersion": "3.1.0",
+    "objectFormat": "",
+    "arch": "",
+    "externalTools": [],
+    "sourceRevision": {
+      "vcs": "none",
+      "state": {
+        "unknown": "the sources are not in a git or SVN working copy"
+      },
+      "modified": [],
+      "modifiedCount": 0,
+      "outsideBuild": null,
+      "unversioned": [],
+      "unversionedCount": 0,
+      "verifiedCount": 0,
+      "submodules": [],
+      "capturedAt": "ingest",
+      "notes": []
+    },
+    "tagReader": 8,
+    "pathSyntax": "posix",
+    "caveats": [
+      "Object-code coverage is PROJECTED from source-level coverage through the DWARF line table; it is not measured. Treat green instructions as 'implied by source coverage', not as executed.",
+      "Source coverage comes from an instrumented build; the object code shown is the non-instrumented build of the same sources.",
+      "No object file was given; object-code views, CFGs, call graphs and gap analysis are unavailable.",
+      "The source revision is unknown: the sources are not in a git or SVN working copy. Whether the files the build used are those of a recorded revision was not established."
+    ]
+  },
+  "summary": {
+    "files": 1,
+    "functions": 2,
+    "functionsExecuted": 2,
+    "functionsUnrecorded": 0,
+    "linesTotal": 2,
+    "linesCovered": 2,
+    "branchesTotal": 0,
+    "branchesCovered": 0,
+    "decisionsTotal": 0,
+    "decisionsMcdcCovered": 0,
+    "decisionsUnplaced": 0,
+    "conditionsTotal": 0,
+    "conditionsIndependenceCovered": 0,
+    "instructionsTotal": 0,
+    "instructionsProjectedCovered": 0,
+    "instructionsProjectedUncovered": 0,
+    "instructionsUnknown": 0,
+    "gapsTotal": 0,
+    "gapsByKind": {},
+    "stackWorstCase": null,
+    "stackWorstSymbol": null,
+    "stackUnbounded": 0,
+    "globals": 0,
+    "dataRefs": 0,
+    "instructionsMeasuredCovered": null,
+    "disagreements": 0,
+    "outcomeEdgesTotal": 0,
+    "outcomeEdgesMeasured": null,
+    "instructionsCompilerGenerated": 0,
+    "compilerGeneratedByOrigin": {}
+  },
+  "files": [
+    {
+      "id": 0,
+      "path": "@ROOT@/src/sensor.c",
+      "display": "src/sensor.c",
+      "sha256": "0d037e1782f649dadce122a9e767138e1f62a712c039e2ddd72a89e4baf3fb1d",
+      "text": [
+        "#define unsignedlong int unrelated; int",
+        "#define SPEC unsigned ## long",
+        "/* @satisfies LLR-CHECK */",
+        "SPEC innocent(void) { return 7; }",
+        "int main(void) { return innocent() != 7; }"
+      ],
+      "lines": [
+        {
+          "count": null
+        },
+        {
+          "count": null
+        },
+        {
+          "count": null
+        },
+        {
+          "count": 1
+        },
+        {
+          "count": 1
+        }
+      ],
+      "functionIds": [
+        0,
+        1
+      ],
+      "linesTotal": 2,
+      "linesCovered": 2
+    }
+  ],
+  "functions": [
+    {
+      "id": 0,
+      "name": "innocent",
+      "mangled": "innocent",
+      "fileId": 0,
+      "lineStart": 4,
+      "lineEnd": 4,
+      "colStart": 21,
+      "colEnd": 34,
+      "count": 1,
+      "instantiations": 1,
+      "requirements": [
+        "LLR-CHECK"
+      ],
+      "lineRequirements": {},
+      "linesTotal": 1,
+      "linesCovered": 1,
+      "branches": [],
+      "decisions": [],
+      "complexity": {
+        "cyclomaticObject": null,
+        "decisions": 0,
+        "conditions": 0,
+        "maxConditionsPerDecision": 0,
+        "objectBlocks": 0,
+        "objectEdges": 0,
+        "objectInstructions": 0,
+        "objectConditionalBranches": 0,
+        "callsOut": 0
+      },
+      "callees": [],
+      "callers": [],
+      "object": null,
+      "symbolId": null,
+      "dataRefs": [],
+      "constructs": {
+        "call": 1,
+        "return": 1
+      },
+      "inlined": [],
+      "foldedCalls": [],
+      "indirectCalls": [],
+      "pointerCallers": [],
+      "commits": [],
+      "origin": null
+    },
+    {
+      "id": 1,
+      "name": "main",
+      "mangled": "main",
+      "fileId": 0,
+      "lineStart": 5,
+      "lineEnd": 5,
+      "colStart": 16,
+      "colEnd": 43,
+      "count": 1,
+      "instantiations": 1,
+      "requirements": [],
+      "lineRequirements": {},
+      "linesTotal": 1,
+      "linesCovered": 1,
+      "branches": [],
+      "decisions": [],
+      "complexity": {
+        "cyclomaticObject": null,
+        "decisions": 0,
+        "conditions": 0,
+        "maxConditionsPerDecision": 0,
+        "objectBlocks": 0,
+        "objectEdges": 0,
+        "objectInstructions": 0,
+        "objectConditionalBranches": 0,
+        "callsOut": 0
+      },
+      "callees": [],
+      "callers": [],
+      "object": null,
+      "symbolId": null,
+      "dataRefs": [],
+      "constructs": {
+        "call": 2,
+        "return": 1
+      },
+      "inlined": [],
+      "foldedCalls": [],
+      "indirectCalls": [],
+      "pointerCallers": [],
+      "commits": [],
+      "origin": null
+    }
+  ],
+  "symbols": [],
+  "globals": [],
+  "image": null,
+  "measured": null,
+  "baseline": null,
+  "changes": null
+}

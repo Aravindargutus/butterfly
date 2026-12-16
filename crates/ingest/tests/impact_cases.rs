@@ -144,6 +144,21 @@ fn i02_clean_change_yields_exactly_one_retest_obligation() {
     assert!(imp.bounded);
 }
 
+/// A requirement a changed function cites in a verifies tag, above it or on
+/// a line, is one whose tests must run again too: it implements nothing,
+/// but the code that verifies it changed (tag audit, finding 7).
+#[test]
+fn i02v_a_requirement_cited_by_a_verifies_tag_is_retested_too() {
+    let mut e = ev(1, ONE_TICKETED, true);
+    e.functions[0].requirements.clear();
+    e.functions[0].verifies = vec!["LLR-V".into()];
+    e.functions[0].line_verifies = BTreeMap::from([(2u32, vec!["LLR-W".to_string()])]);
+    let imp = impact::compute(&e, &res(&[])).unwrap();
+    let mut retest: Vec<&str> = of_kind(&imp, "retest-requirement").iter().filter_map(|o| o.requirement.as_deref()).collect();
+    retest.sort();
+    assert_eq!(retest, ["LLR-V", "LLR-W"]);
+}
+
 #[test]
 fn i03_uncovered_lines_in_a_changed_function_are_major() {
     let mut e = ev(1, ONE_TICKETED, true);

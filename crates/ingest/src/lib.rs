@@ -1201,7 +1201,6 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     let mut unplaced_decisions: Vec<String> = Vec::new();
     // Each file's lines with comments taken out, read once for all its
     // functions' tags.
-    let mut source_code: HashMap<usize, config::SourceCode> = HashMap::new();
     for cfn in &cov.functions {
         let Some(body) = cfn.regions.iter().find(|r| r.kind == coverage::KIND_CODE) else { continue };
         let fname = cfn.filenames.get(body.file_id).cloned().unwrap_or_default();
@@ -1313,9 +1312,6 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         let lines_total = (line_start..=line_end).filter(|l| file.lines.get((*l - 1) as usize).map(|c| c.count.is_some()).unwrap_or(false)).count();
         let lines_covered = (line_start..=line_end).filter(|l| file.lines.get((*l - 1) as usize).map(|c| matches!(c.count, Some(n) if n > 0)).unwrap_or(false)).count();
 
-        let code = source_code.entry(file_id).or_insert_with(|| config::SourceCode::of(&file.text));
-        let requirements = tags.find_in(&file.text, code, line_start, line_end);
-        let line_requirements = tags.find_lines_in(&file.text, code, line_start, line_end, |l| l > 0 && file.lines.get((l - 1) as usize).is_some_and(|c| c.count.is_some()));
         let name = demangle(&cfn.name);
         // Both columns or neither, normalised once: the function is keyed by
         // this pair and its records are filed under it, so a record with one
@@ -1360,9 +1356,12 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
             col_start: cols.map(|c| c.0),
             col_end: cols.map(|c| c.1),
             count: cfn.count,
-            requirements,
+            // read per file below, once every function of it is known
+            requirements: Vec::new(),
             tests: Vec::new(),
-            line_requirements,
+            line_requirements: BTreeMap::new(),
+            verifies: Vec::new(),
+            line_verifies: BTreeMap::new(),
             lines_total,
             lines_covered,
             branches,
@@ -1378,6 +1377,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
             variables: Vec::new(),
             inlined: Vec::new(),
             own_lines: None,
+            compiled_arms: None,
             folded_calls: Vec::new(),
             indirect_calls: Vec::new(),
             pointer_callers: Vec::new(),
@@ -1618,11 +1618,61 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         files[f.file_id].function_ids.push(f.id);
     }
 
+    // --- requirement tags (BF-TAGS-001, 002) -----------------------------
+    // Each file's comments read every way it may have been compiled, and
+    // each tag placed among all of the file's functions by the rule the
+    // trace places them by: a tag is the code's that holds it, or the
+    // function's it heads, and never a neighbour's.
+    let mut tag_notes: Vec<butterfly_model::TagNote> = Vec::new();
+    for file in &files {
+        // A macro-only header can have measured lines without a function.
+        // Its recognized IDs still need checking, even with no owner.
+        let instrumented = |l: u32| l > 0 && file.lines.get((l - 1) as usize).is_some_and(|c| c.count.is_some());
+        let found = {
+            let fns: Vec<&Function> = file.function_ids.iter().map(|&id| &functions[id]).collect();
+            // which lines each function's own records hold code on, every
+            // record of it: what tells one text compiled twice with
+            // opposite `#if`s into two functions apart, where the file's
+            // lines hold both (BF-TAGS-002)
+            let own = |k: usize| -> Option<Vec<bool>> {
+                let recs = records_of.get(&decl_key(fns[k]))?;
+                let per: Vec<Vec<Option<u64>>> = recs.iter().map(|r| coverage::records_line_counts(std::iter::once(*r), &file.path, file.text.len())).collect();
+                Some((0..file.text.len()).map(|i| per.iter().all(|c| c.get(i).copied().flatten().is_some())).collect())
+            };
+            tags.read_file_with(&file.text, &instrumented, &fns, &own)
+        };
+        for (&id, t) in file.function_ids.iter().zip(found.functions) {
+            let f = &mut functions[id];
+            f.requirements = t.requirements;
+            f.line_requirements = t.line_requirements;
+            f.verifies = t.verifies;
+            f.line_verifies = t.line_verifies;
+            f.compiled_arms = t.compiled_arms;
+        }
+        tag_notes.extend(found.notes.into_iter().map(|n| butterfly_model::TagNote {
+            file_id: file.id,
+            line: n.line,
+            column: Some(n.column),
+            requirement: n.requirement,
+            role: n.role.to_string(),
+            functions: n.functions.iter().map(|&k| file.function_ids[k]).collect(),
+            why: n.why,
+            disputed: n.disputed,
+        }));
+    }
+    if tags.scope.widens() {
+        caveats.push(format!(
+            "[requirements] scope = \"{}\": a requirement tag in a function's body claims the whole function, so a test that reached any of its lines reaches what the tag claims; that does not show it reached the tagged line",
+            tags.scope
+        ));
+    }
+
     // --- object code -----------------------------------------------------
     let mut object_format = String::new();
     let mut arch = String::new();
     let mut build_info = BTreeMap::new();
     build_info.insert("requirement_patterns".into(), tags.patterns.join("  |  "));
+    build_info.insert("requirement_verifies_patterns".into(), tags.verifies.join("  |  "));
     build_info.insert("requirement_scope".into(), format!("{} (lookback {})", tags.scope, tags.lookback));
     if let (Some(p), Some(t)) = (&cfg_path, &cfg_text) {
         inputs.push(artifact("config", p, t.as_bytes()));
@@ -3502,6 +3552,10 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         arch,
         external_tools,
         source_revision: Some(source_revision),
+        tag_reader: butterfly_model::TAG_READER,
+        // every analysed file was opened above at the path the coverage
+        // recorded, as this host reads a path (BF-TAGS-004)
+        path_syntax: Some(butterfly_model::PathSyntax::host()),
         caveats,
     };
     let mut ev = Evidence {
@@ -3512,6 +3566,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         functions,
         tests: Vec::new(),
         requirements_universe,
+        tag_notes,
         symbols,
         globals,
         image,

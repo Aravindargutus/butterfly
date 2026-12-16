@@ -30,8 +30,8 @@ struct OutOfRange {
 };
 #endif
 
-/* @satisfies LLR-EXC-001 */
-int checked_altitude(int feet) {
+int checked_altitude(int feet)
+/* @satisfies LLR-EXC-001 */ {
     if (feet < 0 || feet > 60000) {
 #if __cpp_exceptions
         throw OutOfRange{feet};
@@ -42,8 +42,8 @@ int checked_altitude(int feet) {
     return feet;
 }
 
-/* @satisfies LLR-EXC-002 */
-int safe_altitude(int feet) {
+int safe_altitude(int feet)
+/* @satisfies LLR-EXC-002 */ {
 #if __cpp_exceptions
     try {
         return checked_altitude(feet);
@@ -61,8 +61,8 @@ int safe_altitude(int feet) {
 #endif
 }
 
-/* @satisfies LLR-EXC-003 */
-int altitude_of(const Sensor &s) {
+int altitude_of(const Sensor &s)
+/* @satisfies LLR-EXC-003 */ {
 #if __cpp_rtti
     if (const Altimeter *a = dynamic_cast<const Altimeter *>(&s)) {
         return a->feet;

@@ -2,15 +2,15 @@
  * Copyright (c) 2026 Dhakshnamoorthy Durgaraj */
 #include "limits.h"
 
-/* @satisfies LLR-LIM-001 : altitude is held inside the envelope */
-int32_t clamp_alt(int32_t v, int32_t lo, int32_t hi) {
+int32_t clamp_alt(int32_t v, int32_t lo, int32_t hi)
+/* @satisfies LLR-LIM-001 : altitude is held inside the envelope */ {
     if (v < lo) return lo;
     if (v > hi) return hi;
     return v;
 }
 
-/* @satisfies LLR-LIM-002 : a climb rate is accepted only inside its bound */
-int32_t rate_ok(int32_t rate, int32_t max_rate) {
+int32_t rate_ok(int32_t rate, int32_t max_rate)
+/* @satisfies LLR-LIM-002 : a climb rate is accepted only inside its bound */ {
     if (rate < 0 && -rate > max_rate) return 0;
     if (rate > max_rate) return 0;
     return 1;
@@ -35,8 +35,8 @@ int32_t bank_angle_ok(int32_t bank_deg, int32_t turn_rate) {
     return 1;
 }
 
-/* @satisfies LLR-LIM-003 : every fault code has a name */
-const char *fault_name(uint32_t code) {
+const char *fault_name(uint32_t code)
+/* @satisfies LLR-LIM-003 : every fault code has a name */ {
     switch (code) {
         case 0u: return "none";
         case 1u: return "alt";

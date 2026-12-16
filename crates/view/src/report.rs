@@ -149,6 +149,9 @@ pub fn render_judged(
         let bad = c.starts_with("BASELINE CHANGED") || c.starts_with("EXPLORATORY");
         let _ = write!(o, "<div class=\"banner{}\">{}</div>", if bad { " bad" } else { "" }, esc(c));
     }
+    if let Some(c) = ev.tag_caveat() {
+        let _ = write!(o, "<div class=\"banner\">{}</div>", esc(c));
+    }
 
     // A section's number is its position among the sections this report
     // actually carries, never a literal. Three of them are conditional (the
@@ -658,7 +661,8 @@ pub fn render_judged(
             esc(&f.name),
             esc(&file.display),
             f.line_start,
-            esc(&f.requirements.join(" ")),
+            // a verifies tag cites, and implements nothing: said apart
+            if f.verifies.is_empty() { esc(&f.requirements.join(" ")) } else { esc(format!("{} verifies {}", f.requirements.join(" "), f.verifies.join(" ")).trim_start()) },
             calls,
             lines,
             if br > 0 { format!("{brc}/{br}") } else { "—".into() },

@@ -26,12 +26,15 @@ pub struct Finding {
     pub file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
+    /// One-based byte column for a finding about a source tag.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<u32>,
     pub message: String,
 }
 
 impl Finding {
     pub fn error(code: &'static str, message: impl Into<String>) -> Finding {
-        Finding { code, severity: Severity::Error, id: None, file: None, line: None, message: message.into() }
+        Finding { code, severity: Severity::Error, id: None, file: None, line: None, column: None, message: message.into() }
     }
     pub fn warning(code: &'static str, message: impl Into<String>) -> Finding {
         Finding { code, severity: Severity::Warning, ..Finding::error(code, message) }
@@ -43,6 +46,10 @@ impl Finding {
     pub fn at(mut self, file: &str, line: usize) -> Finding {
         self.file = Some(file.to_string());
         self.line = Some(line);
+        self
+    }
+    pub fn column(mut self, column: u32) -> Finding {
+        self.column = Some(column);
         self
     }
     pub fn in_file(mut self, file: &str) -> Finding {

@@ -392,22 +392,24 @@ fn a_parent_of_the_wrong_kind_is_named_and_is_no_record() {
 /// requirement's lines in a function, and nothing else does.
 #[test]
 fn each_requirement_claims_the_lines_its_crediting_links_place_and_no_others() {
+    // After an include the apparent name may be a macro. Put the
+    // whole-function tag between the complete signature and the body.
     let src = [
-        "#include <stdint.h>",                                           // 1
-        "",                                                              // 2
-        "enum { SAFE = 0, ACTIVE = 1 };",                                // 3
-        "/* IMPLEMENTS LLR-S-04 */",                                     // 4: on the function
-        "static int32_t enter_safe_state(void) {",                       // 5
-        "    return SAFE;",                                              // 6
-        "}",                                                             // 7
-        "",                                                              // 8
-        "int32_t process_reading(int32_t value) {",                      // 9
-        "    if (value < 0) {",                                          // 10
-        "        return enter_safe_state();  /* IMPLEMENTS LLR-S-01 */", // 11: its own line
-        "    }  /* CHECKS LLR-S-01 */",                                  // 12: verifies, places nothing
-        "    /* IMPLEMENTS LLR-S-03 */",                                 // 13: a line of its own
-        "    return ACTIVE;",                                            // 14: what 13 is about
-        "}",                                                             // 15
+        "#include <stdint.h>",                                             // 1
+        "",                                                                // 2
+        "enum { SAFE = 0, ACTIVE = 1 };",                                  // 3
+        "static int32_t enter_safe_state(void) /* IMPLEMENTS LLR-S-04 */", // 4: on the function
+        "{",                                                               // 5
+        "    return SAFE;",                                                // 6
+        "}",                                                               // 7
+        "",                                                                // 8
+        "int32_t process_reading(int32_t value) {",                        // 9
+        "    if (value < 0) {",                                            // 10
+        "        return enter_safe_state();  /* IMPLEMENTS LLR-S-01 */",   // 11: its own line
+        "    }  /* CHECKS LLR-S-01 */",                                    // 12: verifies, places nothing
+        "    /* IMPLEMENTS LLR-S-03 */",                                   // 13: a line of its own
+        "    return ACTIVE;",                                              // 14: what 13 is about
+        "}",                                                               // 15
     ];
     let claimed = |id: &str| format!("{}    traceability:\n      code: [s.c::process_reading]\n", llr(id, "HLR-S", "implemented"));
     let d = project(

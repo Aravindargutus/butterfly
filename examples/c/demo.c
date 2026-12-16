@@ -6,8 +6,8 @@
 #include <stdio.h>
 #include <string.h>
 
-/* @satisfies LLR-ALT-001 */
-int32_t clamp_altitude(int32_t alt, int32_t lo, int32_t hi) {
+int32_t clamp_altitude(int32_t alt, int32_t lo, int32_t hi)
+/* @satisfies LLR-ALT-001 */ {
     if (alt < lo) {
         return lo;
     }
@@ -17,8 +17,8 @@ int32_t clamp_altitude(int32_t alt, int32_t lo, int32_t hi) {
     return alt;
 }
 
-/* @satisfies LLR-MODE-002 */
-int mode_permits_engage(int gear_down, int speed_ok, int wow) {
+int mode_permits_engage(int gear_down, int speed_ok, int wow)
+/* @satisfies LLR-MODE-002 */ {
     /* MC/DC decision with three conditions */
     if ((gear_down && speed_ok) || wow) {
         return 1;
@@ -26,8 +26,8 @@ int mode_permits_engage(int gear_down, int speed_ok, int wow) {
     return 0;
 }
 
-/* @satisfies LLR-DISP-003 */
-const char *phase_name(int phase) {
+const char *phase_name(int phase)
+/* @satisfies LLR-DISP-003 */ {
     switch (phase) {
     case 0: return "TAXI";
     case 1: return "TAKEOFF";
@@ -39,8 +39,8 @@ const char *phase_name(int phase) {
     }
 }
 
-/* @satisfies LLR-CRC-004 */
-uint32_t checksum(const uint8_t *buf, uint32_t len) {
+uint32_t checksum(const uint8_t *buf, uint32_t len)
+/* @satisfies LLR-CRC-004 */ {
     uint32_t acc = 0;
     for (uint32_t i = 0; i < len; i++) {
         acc = (acc << 3) ^ buf[i];
@@ -51,8 +51,8 @@ uint32_t checksum(const uint8_t *buf, uint32_t len) {
     return acc;
 }
 
-/* @satisfies LLR-DIV-005 */
-int32_t average(const int32_t *v, int32_t n) {
+int32_t average(const int32_t *v, int32_t n)
+/* @satisfies LLR-DIV-005 */ {
     int64_t sum = 0;
     for (int32_t i = 0; i < n; i++) {
         sum += v[i];
@@ -68,8 +68,8 @@ static int32_t op_double(int32_t x) { return x * 2; }
 static int32_t op_negate(int32_t x) { return -x; }
 static const op_fn OPS[] = { op_double, op_negate };
 
-/* @satisfies LLR-OPS-006 : dispatch through a function-pointer table */
-int32_t apply_op(int idx, int32_t x) {
+int32_t apply_op(int idx, int32_t x)
+/* @satisfies LLR-OPS-006 : dispatch through a function-pointer table */ {
     return OPS[idx](x);
 }
 

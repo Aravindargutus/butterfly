@@ -893,6 +893,18 @@ proof = "crates/cli/tests/claims_gate.rs::the_fixtures_wrong_test_claim_is_caugh
 tracking = [184]
 
 [[row]]
+id = "feature.requirement-tags"
+area = "feature"
+group = "Command line"
+name = "Requirement tags read from comments, and placed on the code they head or sit in"
+state = "caveats"
+example = "c-tags"
+evidence = "examples/c-tags/src/tags.c:15"
+pattern = 'int never_called\(int x\)'
+proof = "crates/cli/tests/tag_audit.rs::each_tag_is_read_and_placed_as_the_audit_asks"
+caveat = "A tag claims a function or a line, and a test's reach of a line is not that it took the branch on it. A tag in an arm of an #if that holds only comments is never counted: the coverage cannot show that arm was compiled. Clang gives same-named static functions in same-named files one profile name and keeps one of them, so a claim on either may find it missing."
+
+[[row]]
 id = "feature.per-test"
 area = "feature"
 group = "Viewer"

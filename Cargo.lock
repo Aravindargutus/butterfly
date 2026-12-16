@@ -209,6 +209,7 @@ version = "0.2.0"
 dependencies = [
  "butterfly-omcdc",
  "butterfly-testsupport",
+ "regex",
  "serde",
  "serde_json",
  "sha2",

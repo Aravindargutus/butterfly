@@ -3,8 +3,8 @@
 #include "mode.h"
 #include "state.h"
 
-/* @satisfies LLR-MODE-020 */
-int mode_permits_engage(int gear_down, int speed_ok, int wow) {
+int mode_permits_engage(int gear_down, int speed_ok, int wow)
+/* @satisfies LLR-MODE-020 */ {
     /* MC/DC decision with three conditions, in its own translation unit */
     if ((gear_down && speed_ok) || wow) {
         return 1;
@@ -12,8 +12,8 @@ int mode_permits_engage(int gear_down, int speed_ok, int wow) {
     return 0;
 }
 
-/* @satisfies LLR-MODE-021 */
-const char *mode_phase_name(uint8_t phase) {
+const char *mode_phase_name(uint8_t phase)
+/* @satisfies LLR-MODE-021 */ {
     switch (phase) {
     case 0: return "TAXI";
     case 1: return "TAKEOFF";
@@ -25,7 +25,7 @@ const char *mode_phase_name(uint8_t phase) {
     }
 }
 
-/* @satisfies LLR-MODE-022 */
-void mode_advance(uint8_t phase) {
+void mode_advance(uint8_t phase)
+/* @satisfies LLR-MODE-022 */ {
     g_state.phase = phase;   /* writes another module's global: data coupling */
 }
