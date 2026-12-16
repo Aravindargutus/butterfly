@@ -43,8 +43,8 @@ const Task *const kTasks[kTaskCount] = { &kClimb, &kHold, &kTrim };
 
 }  // namespace
 
-/// @satisfies LLR-SCHED-040 : dispatch through the task table
-std::int32_t sched_run(int idx, std::int32_t arg) {
+std::int32_t sched_run(int idx, std::int32_t arg)  // @satisfies LLR-SCHED-040 : dispatch through the task table
+{
     if (idx < 0 || idx >= kTaskCount) {
         state_raise_fault(kFaultBadTask);
         return -1;
@@ -53,7 +53,7 @@ std::int32_t sched_run(int idx, std::int32_t arg) {
     return kTasks[idx]->run(arg);   // virtual call: an indirect-branch gap
 }
 
-/// @satisfies LLR-SCHED-041
-std::uint32_t sched_dispatches() { return s_dispatches; }
+std::uint32_t sched_dispatches()  // @satisfies LLR-SCHED-041
+{ return s_dispatches; }
 
 }  // namespace flight

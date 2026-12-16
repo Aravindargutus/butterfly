@@ -621,11 +621,30 @@ function ──gaps / MC-DC / review / baseline──&gt; <span class="k">verifi
 
 <section id="config">
   <h2>Configuration <span class="cite">butterfly.toml</span></h2>
-  <p>Sits next to your sources and is picked up automatically.</p>
+  <h3 id="requirement-tag-eligibility">Requirement tag eligibility</h3>
+  <p>For C, C++ and Rust, start with <code>@satisfies</code> and the default <code>scope = "header"</code>. This setting keeps a tag inside a function tied to a single line. Use one executable statement per line when you need to distinguish paths.</p>
+  <table>
+    <thead>
+    <tr><th>Review goal</th><th>Where to put the tag</th><th>What the evidence shows</th></tr>
+    </thead>
+    <tbody>
+    <tr><td>Check a fault path</td><td>Put the fault statement on its own line and tag it there, e.g. <code>return enter_safe_state(); /* @satisfies LLR-SENSOR-01 */</code>.</td><td>Per-test coverage shows which tests reached that line. A passing test can still miss it.</td></tr>
+    <tr><td>Link a whole function</td><td>Put <code>/* @satisfies LLR-1 */</code> after the complete signature and any qualifiers, just before the opening brace.</td><td>The link covers the function. Executing any of its measured lines can count as a hit.</td></tr>
+    <tr><td>Link a C or C++ function after an include</td><td>Put the tag after the parameters, e.g. <code>int f(int x) /* @satisfies LLR-1 */ {</code>. Keep it outside macro arguments.</td><td>Butterfly can link the tag to this definition even when a header could redefine the name.</td></tr>
+    <tr><td>Cite a requirement in a test</td><td>Place <code>/* @verifies LLR-1 */</code> on the test definition.</td><td>Butterfly records a citation. A test result and an implementation link require separate evidence.</td></tr>
+    <tr><td>Link code selected by <code>#if</code></td><td>Keep the tag and the code it describes in the same conditional arm.</td><td>Credit depends on evidence that the relevant copy was compiled with that arm.</td></tr>
+    <tr><td>Distinguish neighbouring functions</td><td>Put definitions on separate lines, and place each tag on its own definition.</td><td>Butterfly uses source positions to identify the owner. If two owners are still possible, neither receives credit.</td></tr>
+    </tbody>
+  </table>
+  <p>For trace, an implementation tag can satisfy the code link for an active low-level requirement. With <code>code_link = "both"</code>, the requirement must also name that function. Parent links, test cases and results are checked separately.</p>
+  <p>If Butterfly cannot place a tag, check <code>tagNotes</code> in <code>evidence.json</code> for its location and reason. Move the comment outside macro arguments, onto the exact statement or immediately before the function body. Rebuild and ingest the updated sources. Butterfly still checks recognised IDs in excluded code and in headers without a measured function.</p>
+  <p>For <code>ingest</code> and <code>claims</code>, <code>body</code> and <code>both</code> widen body tags to the whole function. <code>body</code> also ignores declaration tags. Trace reads the embedded source separately using <code>[trace.tags]</code> and keeps body tags line-specific. If you use <code>@req</code> or <code>@requirement</code>, add a matching <code>implements</code> pattern there. Only <code>@satisfies</code> is an implementation tag by default in both readers.</p>
+  <h3>Configuring requirement tags</h3>
+  <p>Place <code>butterfly.toml</code> in the source root or build directory, or pass its path with <code>--config</code>.</p>
   <pre><code><span class="c"># which requirement tags to look for</span>
 [requirements]
 patterns = ['@satisfies\s+([A-Za-z0-9_.:/-]+)', 'REQ-[0-9]+']
-scope    = "both"      <span class="c"># header | body | both</span>
+scope    = "header"    <span class="c"># header | body | both</span>
 lookback = 30          <span class="c"># comment lines above a function to scan</span>
 
 <span class="c"># which tickets to recognise in commit messages</span>
@@ -701,7 +720,7 @@ butterfly ingest --coverage examples/c-lib/build-lib/coverage.json \
   <p class="lede">Per construct, architecture, object format and toolchain: supported, handled with caveats, or not supported, with the example it was shown on and the test that asserts it.</p>
   <!-- butterfly:matrix -->
   <!-- Generated from support/matrix.toml by scripts/showcase/matrix-docs.cjs. Do not edit by hand. -->
-  <p>93 rows from <span class="mono">support/matrix.toml</span>, which a test checks textually against the examples, evidence lines and proof tests they name: <strong>22 supported</strong>, <strong>62 handled with caveats</strong>, <strong>9 not supported</strong>. The caveat column is the point of the table.</p>
+  <p>94 rows from <span class="mono">support/matrix.toml</span>, which a test checks textually against the examples, evidence lines and proof tests they name: <strong>22 supported</strong>, <strong>63 handled with caveats</strong>, <strong>9 not supported</strong>. The caveat column is the point of the table.</p>
   <h3>language</h3>
   <div class="tw">
     <table>
@@ -796,6 +815,7 @@ butterfly ingest --coverage examples/c-lib/build-lib/coverage.json \
       <tr><td>Change impact: the commits that touched a function and what they oblige<br><span class="mono">feature.changes</span></td><td><span class="chip good">Supported</span></td><td> Tracked in <a href="https://github.com/dhaksh64/butterfly/issues/182">#182</a>.</td><td><span class="mono">c</span></td><td><span class="mono">crates/cli/tests/changes_cli.rs::c42b_each_commit_names_the_functions_it_touched</span></td></tr>
       <tr><td>Requirement text beside the code<br><span class="mono">feature.requirement-text</span></td><td><span class="chip good">Supported</span></td><td> Tracked in <a href="https://github.com/dhaksh64/butterfly/issues/183">#183</a>.</td><td><span class="mono">c-per-test</span></td><td><span class="mono">crates/cli/tests/serve_requirements.rs::the_statement_comes_back_and_the_analysis_only_on_request</span></td></tr>
       <tr><td>Requirements x tests, and the claims gate that checks a project's own traceability<br><span class="mono">feature.requirements-tests</span></td><td><span class="chip good">Supported</span></td><td> Tracked in <a href="https://github.com/dhaksh64/butterfly/issues/184">#184</a>.</td><td><span class="mono">c-per-test</span></td><td><span class="mono">crates/cli/tests/claims_gate.rs::the_fixtures_wrong_test_claim_is_caught_and_exits_three</span></td></tr>
+      <tr><td>Requirement tags read from comments, and placed on the code they head or sit in<br><span class="mono">feature.requirement-tags</span></td><td><span class="chip major">Handled, with caveats</span></td><td>A tag claims a function or a line, and a test's reach of a line is not that it took the branch on it. A tag in an arm of an #if that holds only comments is never counted: the coverage cannot show that arm was compiled. Clang gives same-named static functions in same-named files one profile name and keeps one of them, so a claim on either may find it missing.</td><td><span class="mono">c-tags</span></td><td><span class="mono">crates/cli/tests/tag_audit.rs::each_tag_is_read_and_placed_as_the_audit_asks</span></td></tr>
       <tr><td>Per-test attribution: which test entered which function and line<br><span class="mono">feature.per-test</span></td><td><span class="chip good">Supported</span></td><td> Tracked in <a href="https://github.com/dhaksh64/butterfly/issues/184">#184</a>.</td><td><span class="mono">c-per-test</span></td><td><span class="mono">crates/ingest/tests/per_test.rs::a_function_lists_the_tests_that_entered_it</span></td></tr>
       <tr><td>File view: the whole file, folded to findings<br><span class="mono">feature.file-view</span></td><td><span class="chip major">Handled, with caveats</span></td><td>How a line is painted is proven on hand-written evidence; the File view is opened on an example only by the showcase screenshot capture, and no test asserts how it paints a line there. Tracked in <a href="https://github.com/dhaksh64/butterfly/issues/185">#185</a>.</td><td><span class="mono">c</span></td><td><span class="mono">ui/lines.test.cjs::a reached line whose statement never ran is not painted covered</span></td></tr>
       <tr><td>Comparing optimisation levels as switchable variants<br><span class="mono">feature.compare</span></td><td><span class="chip major">Handled, with caveats</span></td><td>The browser check covers switching between variants, not what the Compare page says about them, and the one Rust test that reads the built variants, crates/ingest/tests/macho_entry.rs, is allowed to skip when they are absent. Tracked in <a href="https://github.com/dhaksh64/butterfly/issues/186">#186</a>.</td><td><span class="mono">c</span></td><td><span class="mono">ui/browser/checks/variants.cjs::a-superseded-load-never-commits-over-a-newer-one</span></td></tr>

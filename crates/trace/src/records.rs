@@ -705,7 +705,20 @@ fn read_record(cfg: &Config, family: Family, rel: &str, n: usize, item: &Node, o
     let verifies = link("verifies", item.get("verifies"), &mut f);
     let implements = link("implements", item.get("implements"), &mut f);
     let as_text = |v: Vec<Ref>| v.into_iter().map(|r| r.id).collect::<Vec<_>>();
-    let code_claims = as_text(link("traceability.code", trace.and_then(|t| t.get("code")), &mut f));
+    // a claim's path as written, a space at either end of it included: a
+    // file's name may hold one, and the name without it is another file's
+    // (the tag re-review of c6d2957); a blank one is none, as elsewhere
+    let code_node = trace.and_then(|t| t.get("code"));
+    let as_written = |n: &Node| match &n.value {
+        Value::Text(s) if !s.trim().is_empty() => Some(s.clone()),
+        _ => None,
+    };
+    let code_claims = match code_node.map(|n| &n.value) {
+        Some(Value::Text(_)) => code_node.and_then(as_written).into_iter().collect(),
+        // a blank item, or one not a value, is TR-I-12 as for any list
+        Some(Value::List(items)) if items.iter().all(|i| matches!(i.value, Value::Null) || as_written(i).is_some()) => items.iter().filter_map(as_written).collect(),
+        _ => as_text(link("traceability.code", code_node, &mut f)),
+    };
     let test_claims = as_text(link("traceability.tests", trace.and_then(|t| t.get("tests")), &mut f));
     let mut executes = Vec::new();
     if let Some(ex) = item.get("executes") {

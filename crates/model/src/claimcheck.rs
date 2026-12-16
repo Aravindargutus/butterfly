@@ -31,13 +31,38 @@
 //! disagreement, since it reports a requirement as traced when nothing
 //! checked it. So:
 //!
-//! * **paths** match on whole components from the right, against the path
-//!   the coverage export *recorded*, never the shortened display path. The
-//!   document's path is usually the shorter (`src/limits.c` against
-//!   `/work/src/limits.c`), so the shorter must be a component-wise suffix of
-//!   the longer. `limits.c` matches `src/limits.c`; `mylimits.c` does not.
-//!   Matching the display path, which may be a bare `limits.c`, let
-//!   `other/limits.c` resolve to `src/limits.c` (#325 C1).
+//! * **paths** match against the path the coverage export *recorded*, never
+//!   the shortened display path: matching the display path, which may be a
+//!   bare `limits.c`, let `other/limits.c` resolve to `src/limits.c` (#325
+//!   C1). An **absolute** path names one file, and matches only the file
+//!   recorded at exactly that path: `/src/owner.c` is not
+//!   `/work/src/owner.c`. A **relative** path matches the file recorded at
+//!   exactly that path; failing one, on whole components from the right,
+//!   where the shorter of the two is a suffix of the longer (`src/limits.c`
+//!   against `/work/src/limits.c`; `limits.c` matches `src/limits.c`,
+//!   `mylimits.c` does not) -- and then only where it names **one file**. A
+//!   path that ends the paths of two files (`guard.c` against `left/guard.c`
+//!   and `right/guard.c`) does not say which, and the claim is reported
+//!   ambiguous, its candidates named, whichever of them holds the symbol:
+//!   a coverage export can lack a function the program has, so a symbol
+//!   found in one file only is no proof the claim meant that file (tag
+//!   audit, findings 2 and 3). Two recorded paths are two files where they
+//!   start apart, whatever their components: `/w/src/guard.c` and the
+//!   relative `w/src/guard.c` (tag re-review of 6d2f071).
+//! * a path is read **as the host that read the evidence's files reads
+//!   one** ([`Provenance::path_syntax`](crate::Provenance::path_syntax)).
+//!   Ingest opened every analysed file there, at the path the coverage
+//!   recorded, and the tags a code claim is checked against are in what it
+//!   read. On Windows `\` and `/` alike separate directories; elsewhere only
+//!   `/` does, and a `\` is part of a file's name: `src\sensor.c` there is
+//!   a file of that name, not `sensor.c` in `src`, which may be another
+//!   file with other code (tag audit re-review). The recorded paths do not
+//!   say which: a `\` in one may be a name's elsewhere, a leading `C:` may
+//!   be a directory's (tag re-review of 6d2f071), and on Windows a path may
+//!   begin with `/`. Evidence that does not record it is read both ways,
+//!   and a claim whose two readings name different code is not checked
+//!   (`code-path-unclear`): never agreed, and what it names either way not
+//!   reported as tagged and unclaimed (the re-review of 9ebce70).
 //! * **symbols** match exactly, or against the `file.c:name` form the
 //!   evidence uses to keep two same-named statics apart -- that encoding
 //!   specifically, and nothing looser. Stripping to the last colon would let
@@ -61,9 +86,33 @@
 //! would report an unverified requirement as verified, which is the same
 //! inversion #42 had to fix in the matrix and the one this module exists to
 //! prevent rather than commit (review of #57).
+//!
+//! And a line is the function's only where the function's own code ran
+//! there ([`nesting::owner`]): line coverage counts a line once, whichever
+//! code on it ran, so where two functions share a line, a hit there is the
+//! claimed function's only if it ran and no other code holding the line
+//! that ran is part of its text. A hit a neighbour supplies is no reach
+//! (`test-does-not-reach`); one the measurement cannot tell apart is not
+//! checked (`test-reach-unclear`) -- unless every other function that ran
+//! there claims the requirement too (tag audit, finding 1).
+//!
+//! # Only an implements tag says code implements a requirement
+//!
+//! A verifies tag (`@verifies X`) cites a requirement as a test does; it
+//! implements nothing, and is never read here as code that does (tag audit,
+//! finding 7). Evidence an older ingest read kept no tag's role, and its
+//! reader could take a tag from a string or from compiled-out code; an
+//! earlier version of the comment reader could still place a tag on a
+//! function it was not written for
+//! ([`Provenance::tag_reader`](crate::Provenance::tag_reader)): such tags
+//! say nothing this module can check a code claim, or a test's reach,
+//! against, so those claims are not checked (`tags-from-older-ingest`)
+//! until it is ingested again. Nor are they where a newer reader than this
+//! build knows read the tags (`tags-from-newer-ingest`).
 
+use crate::nesting::{self, Owner};
 use crate::reqtext::Requirements;
-use crate::Evidence;
+use crate::{Evidence, TestRun};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -128,6 +177,11 @@ pub struct Report {
     /// cannot support. They predate the distinction; they do not disprove it.
     #[serde(default)]
     pub not_checked: Vec<NotChecked>,
+    /// What every result above depends on, for a reader to weigh them by:
+    /// that the tags were read by an older ingest, or that a tag in a
+    /// function's body was read as claiming the whole of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// Split `path::symbol` at the *first* `::`.
@@ -137,22 +191,125 @@ pub struct Report {
 /// symbol, namespaces included. Splitting at the last one instead read
 /// `demo.cpp::ns::foo` as `foo` inside a file named `demo.cpp::ns`, and then
 /// failed to resolve a claim that was perfectly correct (review of #57).
+///
+/// Both halves as written: a file's name may begin or end with a space,
+/// beside the `::` too, and the file named without it is another (the tag
+/// re-review of c6d2957).
 fn split_claim(c: &str) -> Option<(&str, &str)> {
     let i = c.find("::")?;
-    let (p, s) = (c[..i].trim(), c[i + 2..].trim());
+    let (p, s) = (&c[..i], &c[i + 2..]);
     (!p.is_empty() && !s.is_empty()).then_some((p, s))
 }
 
-/// Is `short` a component-wise suffix of `long`?
-fn path_suffix(short: &str, long: &str) -> bool {
-    let (short, long) = (short.replace('\\', "/"), long.replace('\\', "/"));
-    let a: Vec<&str> = short.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-    let b: Vec<&str> = long.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-    !a.is_empty() && a.len() <= b.len() && a.iter().rev().zip(b.iter().rev()).all(|(x, y)| x == y)
+/// Where a path starts from: what, with its components, says which file it
+/// names. Two paths with the same components from different starts are
+/// different files: `/w/src/guard.c` and the relative `w/src/guard.c`, read
+/// from wherever the build ran (tag re-review of 6d2f071).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Root {
+    /// Relative: from the directory the build ran in.
+    Relative,
+    /// A root: `/`, or on Windows `\` too, or a drive (`C:\`, `C:/`), the
+    /// drive then the first component.
+    Absolute,
+    /// A share, on Windows: `\\host\share`, the host the first component.
+    Share,
 }
 
-fn paths_match(a: &str, b: &str) -> bool {
-    path_suffix(a, b) || path_suffix(b, a)
+/// A path's start and components, empty and `.` components dropped, as a
+/// host on Windows (`windows`) spells paths: `\` and `/` both separate, and
+/// a path starts from a drive (`C:`), a share (`\\host`) or a root; or as
+/// one elsewhere does: only `/` separates, and is the root, and a `\` or a
+/// leading `C:` is part of a name. Each name as written, white space and
+/// all: ` sensor.c` is not `sensor.c`.
+fn components(p: &str, windows: bool) -> (Root, Vec<String>) {
+    let b = p.as_bytes();
+    let sep = |c: u8| c == b'/' || (windows && c == b'\\');
+    let root = match b {
+        [a, c, ..] if windows && sep(*a) && sep(*c) => Root::Share,
+        [a, ..] if sep(*a) => Root::Absolute,
+        [d, b':', ..] if windows && d.is_ascii_alphabetic() => Root::Absolute,
+        _ => Root::Relative,
+    };
+    let parts: Vec<&str> = if windows { p.split(['/', '\\']).collect() } else { p.split('/').collect() };
+    (root, parts.into_iter().filter(|s| !s.is_empty() && *s != ".").map(str::to_string).collect())
+}
+
+/// How the paths `ev` records are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Grammar {
+    /// As on Windows: `\` and `/` both separate directories.
+    Windows,
+    /// As elsewhere: only `/` does, and a `\` is part of a name.
+    Posix,
+    /// Not established: the evidence does not record it.
+    Unknown,
+}
+
+/// How the evidence's paths name files: as the host ingest ran on reads a
+/// path ([`Provenance::path_syntax`](crate::Provenance::path_syntax)).
+/// Ingest opened each analysed file there, at the path the coverage
+/// recorded, and embedded what it read; the tags this module checks a code
+/// claim against are in that text, so a claim names the code they credit
+/// only where it names that file as that host reads a path. Nothing in the
+/// recorded paths themselves says: elsewhere than Windows a file may be
+/// named `src\sensor.c`, and a directory `C:` (tag re-review of 6d2f071),
+/// and on Windows a path may begin with `/`. Evidence that does not record
+/// it is read both ways.
+fn grammar(ev: &Evidence) -> Grammar {
+    match ev.provenance.path_syntax {
+        Some(crate::PathSyntax::Windows) => Grammar::Windows,
+        Some(crate::PathSyntax::Posix) => Grammar::Posix,
+        None => Grammar::Unknown,
+    }
+}
+
+/// Is `short` a component-wise suffix of `long`?
+fn ends_with(long: &[String], short: &[String]) -> bool {
+    !short.is_empty() && short.len() <= long.len() && long.ends_with(short)
+}
+
+/// The analysed files a claim's path names.
+#[derive(Debug, PartialEq, Eq)]
+enum Files {
+    /// One file (listed more than once only if the evidence records its path
+    /// more than once).
+    One(Vec<usize>),
+    /// Files at different paths, each of which it may name.
+    Ambiguous(Vec<usize>),
+    None,
+}
+
+/// The analysed files `path` names, read as Windows does (`windows`) or as
+/// elsewhere: an absolute path the file recorded at exactly that path; a
+/// relative one the file recorded at exactly that path, or else, component
+/// by component, the files whose recorded path ends with it. Never one
+/// whose recorded path it is longer than: a relative path the coverage
+/// recorded is read from the source root, so a claim on `other/src/a.c` is
+/// a claim on another file than the recorded `src/a.c`, and nothing the
+/// evidence records places the components it adds. Files are told apart by
+/// their start as well as their components: `/w/src/guard.c` and the
+/// relative `w/src/guard.c` are two files, and `guard.c` may name either.
+fn files_named(ev: &Evidence, path: &str, windows: bool) -> Files {
+    let (root, want) = components(path, windows);
+    if want.is_empty() {
+        return Files::None;
+    }
+    let recorded: Vec<(Root, Vec<String>)> = ev.files.iter().map(|f| components(&f.path, windows)).collect();
+    let exact: Vec<usize> = recorded.iter().enumerate().filter(|(_, r)| r.0 == root && r.1 == want).map(|(i, _)| i).collect();
+    if !exact.is_empty() {
+        return Files::One(exact);
+    }
+    if root != Root::Relative {
+        return Files::None;
+    }
+    let near: Vec<usize> = recorded.iter().enumerate().filter(|(_, (_, c))| ends_with(c, &want)).map(|(i, _)| i).collect();
+    let paths: BTreeSet<&(Root, Vec<String>)> = near.iter().map(|&i| &recorded[i]).collect();
+    match paths.len() {
+        0 => Files::None,
+        1 => Files::One(near),
+        _ => Files::Ambiguous(near),
+    }
 }
 
 /// Exact, or the evidence's own `file.c:name` encoding for a file-scoped
@@ -174,14 +331,208 @@ fn symbol_matches(fn_name: &str, symbol: &str) -> bool {
     }
 }
 
-/// Every function a claim resolves to.
-fn resolve(ev: &Evidence, claim: &str) -> Vec<usize> {
-    let Some((path, symbol)) = split_claim(claim) else { return Vec::new() };
-    ev.functions.iter().filter(|f| symbol_matches(&f.name, symbol) && paths_match(path, &ev.files[f.file_id].path)).map(|f| f.id).collect()
+/// What a code claim resolves to.
+enum Resolved {
+    /// The functions of that name in the one file it names.
+    Fns(Vec<usize>),
+    /// Why it resolves to none.
+    NotFound(String),
+    /// The files it may name.
+    Ambiguous(Vec<usize>),
+    /// It names different code as `\` does or does not separate
+    /// directories, which the evidence does not establish: why, and the
+    /// functions it names either way.
+    Unclear(String, Vec<usize>),
+}
+
+/// What `r`, a claim's path read one way, names: for [`Resolved::Unclear`].
+fn named(ev: &Evidence, r: &Resolved) -> String {
+    let files = |fs: &mut dyn Iterator<Item = usize>| fs.map(|i| format!("`{}`", ev.files[i].path)).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(" or ");
+    match r {
+        Resolved::Fns(fns) => format!(
+            "names {}",
+            fns.iter().map(|&f| format!("`{}` in {}", ev.functions[f].name, files(&mut std::iter::once(ev.functions[f].file_id)))).collect::<Vec<_>>().join(", ")
+        ),
+        Resolved::NotFound(_) => "names no analysed function".into(),
+        Resolved::Ambiguous(fs) => format!("may name {}", files(&mut fs.iter().copied())),
+        Resolved::Unclear(..) => String::new(),
+    }
+}
+
+/// A code claim, read as the host that read the evidence's files reads a
+/// path ([`grammar`]). Where that is not recorded, the claim is read both
+/// ways, and where the two differ it is [`Resolved::Unclear`]: neither
+/// reading is the evidence's to choose.
+fn resolve(ev: &Evidence, claim: &str) -> Resolved {
+    match grammar(ev) {
+        Grammar::Windows => resolve_as(ev, claim, true, true),
+        Grammar::Posix => resolve_as(ev, claim, false, true),
+        Grammar::Unknown => {
+            let (posix, windows) = (resolve_as(ev, claim, false, false), resolve_as(ev, claim, true, false));
+            let same = match (&posix, &windows) {
+                (Resolved::Fns(a), Resolved::Fns(b)) => a == b,
+                (Resolved::NotFound(_), Resolved::NotFound(_)) => true,
+                (Resolved::Ambiguous(a), Resolved::Ambiguous(b)) => a == b,
+                _ => false,
+            };
+            if same {
+                return posix;
+            }
+            let why = format!(
+                "the evidence does not record how the host that read its files reads a path -- an ingest before that was recorded wrote it -- and the claim's path {} where only `/` separates directories, and {} where `\\` does too; write the path as the coverage recorded it, or re-run ingest",
+                named(ev, &posix),
+                named(ev, &windows)
+            );
+            let fns = [posix, windows].into_iter().flat_map(|r| if let Resolved::Fns(f) = r { f } else { Vec::new() }).collect::<BTreeSet<_>>().into_iter().collect();
+            Resolved::Unclear(why, fns)
+        }
+    }
+}
+
+/// A code claim, its path read as Windows does (`windows`) or as elsewhere;
+/// `settled` where the evidence establishes that reading.
+fn resolve_as(ev: &Evidence, claim: &str, windows: bool, settled: bool) -> Resolved {
+    const NONE: &str = "no function of that name in that file was analysed — renamed, deleted, or never built";
+    let Some((path, symbol)) = split_claim(claim) else { return Resolved::NotFound(NONE.into()) };
+    let files = match files_named(ev, path, windows) {
+        Files::One(files) => files,
+        Files::Ambiguous(files) => return Resolved::Ambiguous(files),
+        Files::None => {
+            let (root, want) = components(path, windows);
+            let absolute = root != Root::Relative;
+            let named: Vec<&str> = match want.last() {
+                Some(name) if absolute => ev.files.iter().filter(|f| components(&f.path, windows).1.last() == Some(name)).map(|f| f.path.as_str()).collect(),
+                _ => Vec::new(),
+            };
+            let mut why = if named.is_empty() {
+                NONE.to_string()
+            } else {
+                format!("no file was analysed at that path: an absolute path names one file, exactly as the coverage recorded it, and it recorded {}", named.join(", "))
+            };
+            // a relative claim longer than a path the coverage recorded
+            if !absolute {
+                let shorter: BTreeSet<&str> = ev
+                    .files
+                    .iter()
+                    .filter(|f| matches!(components(&f.path, windows), (Root::Relative, c) if c.len() < want.len() && ends_with(&want, &c)))
+                    .map(|f| f.path.as_str())
+                    .collect();
+                if !shorter.is_empty() {
+                    why.push_str(&format!(
+                        "; the coverage recorded {}, which the claim's path ends with: a relative path the coverage recorded is read from the source root, so the directories the claim adds name another file there, and nothing the evidence records places them; write the path as the coverage recorded it, or its last components",
+                        shorter.into_iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(" and ")
+                    ));
+                }
+            }
+            if settled && !windows {
+                // the two spellings: the claim's, and the coverage's of the
+                // files it names where `\\` separates directories too
+                let read_so: BTreeSet<&str> = match files_named(ev, path, true) {
+                    Files::One(fs) | Files::Ambiguous(fs) => fs.iter().map(|&i| ev.files[i].path.as_str()).filter(|p| p.contains('\\')).collect(),
+                    Files::None => BTreeSet::new(),
+                };
+                let mut held = Vec::new();
+                if path.contains('\\') {
+                    held.push("the claim's path".to_string());
+                }
+                if !read_so.is_empty() {
+                    held.push(format!("the path the coverage recorded ({})", read_so.into_iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(" or ")));
+                }
+                if !held.is_empty() {
+                    why.push_str(&format!(
+                        "; the host that read the analysed files reads a path with only `/` between directories, so a `\\` in {} is part of a file's name, not a separator",
+                        held.join(" and in ")
+                    ));
+                }
+            }
+            return Resolved::NotFound(why);
+        }
+    };
+    let fns: Vec<usize> = ev.functions.iter().filter(|f| files.contains(&f.file_id) && symbol_matches(&f.name, symbol)).map(|f| f.id).collect();
+    if fns.is_empty() {
+        Resolved::NotFound(NONE.into())
+    } else {
+        Resolved::Fns(fns)
+    }
+}
+
+/// What a test's run shows of the lines a requirement claims.
+enum Reach {
+    Yes,
+    /// The claimed lines it hit, as `line N of f`, all of them run as other
+    /// code: it never entered the function claiming them.
+    No(Vec<String>),
+    /// Lines it hit whose code it cannot be told ran: what to say of each.
+    Unclear(Vec<String>),
+}
+
+/// Did `t` run code of a function on a line that function claims for the
+/// requirement (`scoped`: function -> lines)? A hit on a line is the
+/// function's only where [`nesting::owner`] says so, or where every other
+/// function that ran there claims the requirement on it too.
+fn reach(ev: &Evidence, t: &TestRun, scoped: &BTreeMap<usize, BTreeSet<u32>>) -> Reach {
+    let mut claiming: BTreeMap<(usize, u32), Vec<usize>> = BTreeMap::new();
+    for (&f, lines) in scoped {
+        for &ln in lines {
+            claiming.entry((ev.functions[f].file_id, ln)).or_default().push(f);
+        }
+    }
+    let (mut unclear, mut others_code) = (Vec::new(), Vec::new());
+    for (&f, lines) in scoped {
+        let func = &ev.functions[f];
+        let Some(ranges) = t.lines.get(&func.file_id) else { continue };
+        for &(a, b) in ranges {
+            for &ln in lines.range(a..=b.max(a)) {
+                match nesting::owner(ev, &t.functions, f, ln) {
+                    Owner::Its => return Reach::Yes,
+                    Owner::Unclear(others) => {
+                        if others.iter().all(|g| claiming[&(func.file_id, ln)].contains(g)) {
+                            return Reach::Yes;
+                        }
+                        let names: Vec<String> = others.iter().map(|&g| format!("`{}`", ev.functions[g].name)).collect();
+                        let hold = if names.len() == 1 { "holds" } else { "hold" };
+                        unclear.push(format!("line {ln} of `{}`, which {} also {hold}", func.name, names.join(" and ")));
+                    }
+                    Owner::NotRun => others_code.push(format!("line {ln} of `{}`", func.name)),
+                }
+            }
+        }
+    }
+    if unclear.is_empty() {
+        Reach::No(others_code)
+    } else {
+        Reach::Unclear(unclear)
+    }
+}
+
+/// Why a claim the tags answer is not checked in evidence an older ingest
+/// read.
+const OLDER_INGEST: &str = "this evidence's requirement tags were read by an older ingest, which kept no tag's role -- it filed verifies tags as implementations -- and could take a tag from a string or from compiled-out code, so what they say implements a requirement, and where, is not established; re-run ingest";
+
+/// Why, in evidence an earlier version of the comment reader read.
+const EARLIER_INGEST: &str = "this evidence's requirement tags were read by an earlier version of ingest's tag reader, which could place a tag on a function it was not written for -- from a prototype beside it, from a macro's arguments, from a block of code that closes before it, or from a conditional arm the function is not compiled with -- widen a tag in a body whose brace a macro makes to the whole function, and count as an implementation a tag a verifies pattern also took, so what they say implements a requirement, and where, is not established; re-run ingest";
+
+/// Why, in evidence a reader newer than this build read.
+const NEWER_INGEST: &str = "this evidence's requirement tags were read by a newer tag reader than this butterfly knows, so what they say implements a requirement, and where, is not established here; check it with the butterfly that wrote it, or re-run ingest with this one";
+
+/// What the claims the tags answer are, where this build's reader did not
+/// read them ([`Provenance::tags_trusted`](crate::Provenance::tags_trusted)):
+/// the kind they are not checked as, and why. `None` where it did.
+fn untrusted(ev: &Evidence) -> Option<(&'static str, &'static str)> {
+    match ev.provenance.tag_reader {
+        crate::TAG_READER => None,
+        0 => Some(("tags-from-older-ingest", OLDER_INGEST)),
+        r if r < crate::TAG_READER => Some(("tags-from-older-ingest", EARLIER_INGEST)),
+        _ => Some(("tags-from-newer-ingest", NEWER_INGEST)),
+    }
 }
 
 /// Compare the document with the measurement.
 pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
+    // the tags are the current reader's, so each says what it is: an
+    // implements tag implements, a verifies tag cites
+    let current = ev.provenance.tags_trusted();
+    let (unread, why_unread) = untrusted(ev).unwrap_or(("", ""));
     // requirement -> the functions the *evidence* says implement it
     let mut tagged: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
     for f in &ev.functions {
@@ -194,8 +545,10 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
             }
         }
     }
-    // requirement -> file -> the lines it actually claims there. A tag above
-    // a function claims its whole body; a tag on a line claims that line.
+    // requirement -> function -> the lines it actually claims there. A tag
+    // above a function claims its whole body; a tag on a line claims that
+    // line. By function, not by file: a line is the requirement's only as
+    // the code of the function that claims it.
     let mut scope: BTreeMap<&str, BTreeMap<usize, BTreeSet<u32>>> = BTreeMap::new();
     for f in &ev.functions {
         let file = &ev.files[f.file_id];
@@ -204,14 +557,23 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
         let last = file.lines.len().min(u32::MAX as usize) as u32;
         let body: Vec<u32> = (f.line_start.max(1)..=f.line_end.min(last)).collect();
         for r in &f.requirements {
-            scope.entry(r.as_str()).or_default().entry(f.file_id).or_default().extend(body.iter().copied());
+            scope.entry(r.as_str()).or_default().entry(f.id).or_default().extend(body.iter().copied());
         }
         for (&line, rs) in &f.line_requirements {
             for r in rs {
-                scope.entry(r.as_str()).or_default().entry(f.file_id).or_default().insert(line);
+                scope.entry(r.as_str()).or_default().entry(f.id).or_default().insert(line);
             }
         }
     }
+    // requirement -> the functions that cite it in a verifies tag
+    let mut cited: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+    for f in &ev.functions {
+        for r in f.verifies.iter().chain(f.line_verifies.values().flatten()) {
+            cited.entry(r.as_str()).or_default().insert(f.id);
+        }
+    }
+    // what the tags were read with: ingest records `<scope> (lookback N)`
+    let widened = ev.provenance.build_info.get("requirement_scope").and_then(|s| s.split_whitespace().next()).filter(|s| *s == "body" || *s == "both");
 
     let test_by_name: BTreeMap<&str, usize> = ev.tests.iter().map(|t| (t.name.as_str(), t.id)).collect();
     let per_test = !ev.tests.is_empty();
@@ -221,12 +583,15 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
     let bound = ev.test_results.as_ref().filter(|r| r.is_bound());
     let unbound = ev.test_results.as_ref().filter(|r| !r.is_bound());
 
-    /// Did `t` execute any line this requirement claims?
-    fn reaches(t: &crate::TestRun, scoped: &BTreeMap<usize, BTreeSet<u32>>) -> bool {
-        scoped.iter().any(|(file_id, lines)| t.lines.get(file_id).is_some_and(|ranges| ranges.iter().any(|&(a, b)| lines.range(a..=b).next().is_some())))
-    }
-
     let mut out = Report::default();
+    if !current {
+        out.notes.push(format!("code claims, and whether a test reached the code a requirement claims, were not checked: {why_unread}"));
+    }
+    if let Some(s) = widened {
+        out.notes.push(format!(
+            "the tags were read with [requirements] scope = \"{s}\": a tag in a function's body claims the whole function, so a test claim agrees when the test reached any line of it, which does not show it reached the tagged line, or the branch that line is on"
+        ));
+    }
     for req in &reqs.entries {
         let measured: &BTreeSet<usize> = tagged.get(req.id.as_str()).unwrap_or(&EMPTY);
         let before = out.disagreements.len();
@@ -235,25 +600,50 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
         // 1. code the document claims, that the evidence does not show
         let mut claimed_fns: BTreeSet<usize> = BTreeSet::new();
         for c in &req.claim.code {
-            let hits = resolve(ev, c);
-            if hits.is_empty() {
-                out.disagreements.push(Disagreement {
-                    kind: "code-not-found".into(),
-                    requirement: req.id.clone(),
-                    claimed: c.clone(),
-                    measured: "no function of that name in that file was analysed — renamed, deleted, or never built".into(),
-                });
+            let hits = match resolve(ev, c) {
+                Resolved::Fns(hits) => hits,
+                Resolved::Unclear(reason, fns) => {
+                    // what it names either way is claimed, so that neither
+                    // reading's function is reported as tagged and unclaimed
+                    claimed_fns.extend(fns);
+                    out.not_checked.push(NotChecked { kind: "code-path-unclear".into(), requirement: req.id.clone(), claimed: c.clone(), reason });
+                    continue;
+                }
+                Resolved::NotFound(why) => {
+                    out.disagreements.push(Disagreement { kind: "code-not-found".into(), requirement: req.id.clone(), claimed: c.clone(), measured: why });
+                    continue;
+                }
+                Resolved::Ambiguous(files) => {
+                    let paths: BTreeSet<&str> = files.iter().map(|&i| ev.files[i].path.as_str()).collect();
+                    out.disagreements.push(Disagreement {
+                        kind: "code-ambiguous".into(),
+                        requirement: req.id.clone(),
+                        claimed: c.clone(),
+                        measured: format!(
+                            "its path names none of the analysed files alone: it may be {}; name the one meant by a longer path",
+                            paths.into_iter().collect::<Vec<_>>().join(" or ")
+                        ),
+                    });
+                    continue;
+                }
+            };
+            if !current {
+                claimed_fns.extend(hits.iter().copied());
+                out.not_checked.push(NotChecked { kind: unread.into(), requirement: req.id.clone(), claimed: c.clone(), reason: why_unread.into() });
                 continue;
             }
             for h in &hits {
                 claimed_fns.insert(*h);
                 if !measured.contains(h) {
-                    out.disagreements.push(Disagreement {
-                        kind: "claimed-not-tagged".into(),
-                        requirement: req.id.clone(),
-                        claimed: c.clone(),
-                        measured: format!("`{}` carries no tag for this requirement", ev.functions[*h].name),
-                    });
+                    let name = &ev.functions[*h].name;
+                    let mut why = format!("`{name}` carries no implements tag for this requirement");
+                    if cited.get(req.id.as_str()).is_some_and(|c| c.contains(h)) {
+                        why.push_str("; it cites it in a verifies tag, which implements nothing");
+                    }
+                    for n in ev.tag_notes.iter().filter(|n| n.requirement == req.id && n.functions.contains(h)) {
+                        why.push_str(&format!("; the {} tag naming it on line {} counts for nothing: {}", n.role, n.line, n.why));
+                    }
+                    out.disagreements.push(Disagreement { kind: "claimed-not-tagged".into(), requirement: req.id.clone(), claimed: c.clone(), measured: why });
                 }
             }
         }
@@ -262,7 +652,7 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
         // Only when the document claims *something*: a requirement with no
         // traceability block has not made a wrong statement, it has made
         // none, and that is `unclaimed` below.
-        if !req.claim.code.is_empty() {
+        if current && !req.claim.code.is_empty() {
             for f in measured.difference(&claimed_fns) {
                 out.disagreements.push(Disagreement {
                     kind: "tagged-not-claimed".into(),
@@ -303,6 +693,11 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
             } else {
                 split_claim(t).map(|(_, s)| s).unwrap_or(t.as_str())
             };
+            if !current && test_by_name.contains_key(name) {
+                // the test ran; what it should have reached is the tags' to say
+                out.not_checked.push(NotChecked { kind: unread.into(), requirement: req.id.clone(), claimed: t.clone(), reason: why_unread.into() });
+                continue;
+            }
             let Some(&id) = test_by_name.get(name) else {
                 // Monarch ran it, and the evidence has per-test coverage, but
                 // none of it is this test's: its profile was missing or not
@@ -381,7 +776,7 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
                 for f in &claimed_fns {
                     let func = &ev.functions[*f];
                     let last = ev.files[func.file_id].lines.len().min(u32::MAX as usize) as u32;
-                    m.entry(func.file_id).or_default().extend(func.line_start.max(1)..=func.line_end.min(last));
+                    m.entry(*f).or_default().extend(func.line_start.max(1)..=func.line_end.min(last));
                 }
                 m
             });
@@ -403,13 +798,30 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
                 });
                 continue;
             }
-            if !reaches(&ev.tests[id], &scoped) {
-                out.disagreements.push(Disagreement {
+            match reach(ev, &ev.tests[id], &scoped) {
+                Reach::Yes => {}
+                Reach::No(hit) => out.disagreements.push(Disagreement {
                     kind: "test-does-not-reach".into(),
                     requirement: req.id.clone(),
                     claimed: t.clone(),
-                    measured: format!("`{name}` ran, but executed none of the lines this requirement claims"),
-                });
+                    measured: if hit.is_empty() {
+                        format!("`{name}` ran, but executed none of the lines this requirement claims")
+                    } else {
+                        format!(
+                            "`{name}` ran, but executed none of the code this requirement claims: it hit {}, but never entered the function, so the code it ran there is another's",
+                            hit.into_iter().take(3).collect::<Vec<_>>().join(", ")
+                        )
+                    },
+                }),
+                Reach::Unclear(lines) => out.not_checked.push(NotChecked {
+                    kind: "test-reach-unclear".into(),
+                    requirement: req.id.clone(),
+                    claimed: t.clone(),
+                    reason: format!(
+                        "`{name}` executed {}, and entered them too: line coverage cannot tell whose code ran there, so whether it reached this requirement's code was not checked",
+                        lines.join("; ")
+                    ),
+                }),
             }
         }
 
@@ -489,7 +901,9 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
 
         // 4. said to be built, with nothing behind it. `planned` is expected
         // to have none, which is why status is carried at all.
-        if req.status.as_deref() == Some("implemented") && measured.is_empty() && req.claim.code.is_empty() {
+        if req.status.as_deref() == Some("implemented") && req.claim.code.is_empty() && !current {
+            out.not_checked.push(NotChecked { kind: unread.into(), requirement: req.id.clone(), claimed: "status: implemented".into(), reason: why_unread.into() });
+        } else if req.status.as_deref() == Some("implemented") && measured.is_empty() && req.claim.code.is_empty() {
             out.disagreements.push(Disagreement {
                 kind: "implemented-no-code".into(),
                 requirement: req.id.clone(),
@@ -522,7 +936,7 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
     // hole in the traceability as a requirement nothing implements (#325).
     // One per tagged function, as `tagged-not-claimed` is, and after the
     // document's own findings so theirs keep their order.
-    for (id, fns) in &tagged {
+    for (id, fns, how) in tagged.iter().map(|(id, f)| (id, f, "is tagged with it")).chain(cited.iter().map(|(id, f)| (id, f, "cites it in a verifies tag"))) {
         if reqs.get(id).is_some() {
             continue;
         }
@@ -531,7 +945,39 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
                 kind: "tag-not-in-document".into(),
                 requirement: (*id).to_string(),
                 claimed: "not in the requirements document".into(),
-                measured: format!("`{}` is tagged with it in the source", ev.functions[*f].name),
+                measured: format!("`{}` {how} in the source", ev.functions[*f].name),
+            });
+        }
+    }
+    // A tag that counts for no function -- withheld from one, ambiguous,
+    // compiled out, or standing in none -- is a tag still, and a typo in it
+    // is as much a hole: its ID is checked as any other's, once for each
+    // place it stands, unless each function it would have been on already
+    // carries that ID (said above), or it may be no tag at all (a comment
+    // only some readings find). Its owner not being established says
+    // nothing of what it names (the tag re-review of reader 11). Notes an
+    // earlier reader wrote do not say which are disputed, so only this
+    // reader's are read.
+    if current {
+        // A single tag can have several withholding reasons or candidate
+        // owners. Distinct comments on one line have distinct byte columns.
+        let mut said = BTreeSet::new();
+        for n in ev.tag_notes.iter().filter(|n| !n.disputed && reqs.get(&n.requirement).is_none()) {
+            let id = n.requirement.as_str();
+            let carried = |f: &usize| tagged.get(id).is_some_and(|s| s.contains(f)) || cited.get(id).is_some_and(|s| s.contains(f));
+            if !n.functions.is_empty() && n.functions.iter().all(carried) {
+                continue;
+            }
+            if !said.insert((id, n.role.as_str(), n.file_id, n.line, n.column)) {
+                continue;
+            }
+            let file = ev.files.get(n.file_id).map_or("?", |f| f.display.as_str());
+            let column = n.column.map_or_else(String::new, |col| format!(":{col}"));
+            out.disagreements.push(Disagreement {
+                kind: "tag-not-in-document".into(),
+                requirement: id.to_string(),
+                claimed: "not in the requirements document".into(),
+                measured: format!("the {} tag naming it at {file}:{}{column} is in the source, and counts for no function: {}", n.role, n.line, n.why),
             });
         }
     }
@@ -589,6 +1035,7 @@ mod tests {
                 ..Default::default()
             }],
             functions: vec![Function { id: 0, name: "f".into(), file_id: 0, line_start: 1, line_end: 1, requirements: vec!["REQ-1".into()], ..Default::default() }],
+            provenance: crate::Provenance { tag_reader: crate::TAG_READER, ..Default::default() },
             ..Default::default()
         }
     }
@@ -611,6 +1058,46 @@ mod tests {
             }],
             without_text: vec![],
             skipped: BTreeMap::new(),
+        }
+    }
+
+    /// Evidence an older ingest read is caveated where any function carries
+    /// a tag, and only there; the current reader's never is. So is evidence
+    /// an earlier version of this reader read (the tag audit's re-reviews:
+    /// 2a0027f and 9ebce70 both wrote reader 2), and evidence a reader newer
+    /// than this build read, each in its own words.
+    #[test]
+    fn tags_an_older_ingest_read_are_caveated() {
+        let mut ev = make_ev();
+        assert_eq!(ev.tag_caveat(), None);
+        ev.provenance.tag_reader = 0;
+        assert_eq!(ev.tag_caveat(), Some(crate::OLDER_TAGS));
+        ev.functions[0].requirements.clear();
+        assert_eq!(ev.tag_caveat(), None, "no tag to caveat");
+        ev.functions[0].line_requirements.insert(1, vec!["REQ-1".into()]);
+        assert_eq!(ev.tag_caveat(), Some(crate::OLDER_TAGS));
+        for (reader, said) in [(2, crate::EARLIER_TAGS), (crate::TAG_READER - 1, crate::EARLIER_TAGS), (crate::TAG_READER + 1, crate::NEWER_TAGS)] {
+            ev.provenance.tag_reader = reader;
+            assert!(!ev.provenance.tags_trusted(), "{reader}");
+            assert_eq!(ev.tag_caveat(), Some(said), "{reader}");
+        }
+        ev.provenance.tag_reader = crate::TAG_READER;
+        assert!(ev.provenance.tags_trusted());
+        assert_eq!(ev.tag_caveat(), None);
+
+        // BF-TAGS-003 also applies to evidence with citations alone.
+        ev.functions[0].line_requirements.clear();
+        for (reader, expected) in
+            [(0, Some(crate::OLDER_TAGS)), (crate::TAG_READER - 1, Some(crate::EARLIER_TAGS)), (crate::TAG_READER, None), (crate::TAG_READER + 1, Some(crate::NEWER_TAGS))]
+        {
+            ev.provenance.tag_reader = reader;
+            ev.functions[0].verifies.push("REQ-1".into());
+            assert_eq!(ev.tag_caveat(), expected, "function citation, reader {reader}");
+            ev.functions[0].verifies.clear();
+            ev.functions[0].line_verifies.insert(1, vec!["REQ-1".into()]);
+            assert_eq!(ev.tag_caveat(), expected, "line citation, reader {reader}");
+            ev.functions[0].line_verifies.clear();
+            assert_eq!(ev.tag_caveat(), None);
         }
     }
 

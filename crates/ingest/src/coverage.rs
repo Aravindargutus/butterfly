@@ -135,6 +135,15 @@ pub struct CovFunction {
     pub branches: Vec<RawBranch>,
     pub mcdc: Vec<RawMcdc>,
     pub filenames: Vec<String>,
+    /// The record's own line counts, line by line, in `filenames[0]`, where
+    /// its producer states them and its regions only bound the function:
+    /// gcov gives a function one region, from its first line to its last,
+    /// and a count for each line of its unit that holds code, so a line
+    /// the region spans is code of this record only where this is. Each
+    /// unit's record has its unit's lines: one text compiled twice with
+    /// opposite `#if`s holds one arm in each, and an arm GCC compiled out
+    /// none. `None` where the regions place the code themselves (llvm-cov).
+    pub lines: Option<std::collections::BTreeMap<u32, u64>>,
 }
 
 pub fn parse(text: &str) -> Result<CovExport> {
@@ -247,7 +256,7 @@ pub fn parse(text: &str) -> Result<CovExport> {
                 vectors,
             });
         }
-        functions.push(CovFunction { name, count, regions, branches, mcdc, filenames });
+        functions.push(CovFunction { name, count, regions, branches, mcdc, filenames, lines: None });
     }
     // llvm-cov emits a branch region per decision unconditionally, so for it
     // "a decision exists" and "outcomes were recorded" are the same fact.
@@ -671,10 +680,23 @@ pub fn segments_from_regions(regions: &[Region]) -> Vec<Segment> {
 /// what `line_counts` would give if these records were the only ones
 /// mapping into `filename`. A record can name one file under several ids
 /// (a macro expanded from the same file); llvm-cov takes every one of them,
-/// and so does this.
+/// and so does this. A record whose producer states its lines
+/// ([`CovFunction::lines`]) counts those, summed as the file's are, and
+/// never its regions: gcov's one region spans every line of the function,
+/// the lines GCC compiled out and the blank ones among them.
 pub fn records_line_counts<'a>(records: impl IntoIterator<Item = &'a CovFunction>, filename: &str, num_lines: usize) -> Vec<Option<u64>> {
-    let regions: Vec<Region> = records.into_iter().flat_map(|f| f.regions.iter().filter(move |r| f.filenames.get(r.file_id).is_some_and(|n| n == filename))).copied().collect();
-    line_counts(&CovFile { filename: String::new(), segments: segments_from_regions(&regions), direct_lines: None }, num_lines)
+    let records: Vec<&CovFunction> = records.into_iter().collect();
+    let regions: Vec<Region> =
+        records.iter().filter(|f| f.lines.is_none()).flat_map(|f| f.regions.iter().filter(move |r| f.filenames.get(r.file_id).is_some_and(|n| n == filename))).copied().collect();
+    let mut counts = line_counts(&CovFile { filename: String::new(), segments: segments_from_regions(&regions), direct_lines: None }, num_lines);
+    for f in records.iter().filter(|f| f.filenames.first().is_some_and(|n| n == filename)) {
+        for (&line, &n) in f.lines.iter().flatten() {
+            if let Some(c) = (line as usize).checked_sub(1).and_then(|i| counts.get_mut(i)) {
+                *c = Some(c.unwrap_or(0).saturating_add(n));
+            }
+        }
+    }
+    counts
 }
 
 fn arr<'a>(v: &'a Value, key: &str) -> &'a [Value] {
@@ -757,7 +779,7 @@ mod tests {
         // a decision written in the body, spanning the first use
         let mcdc =
             vec![RawMcdc { line_start: 11, col_start: 1, line_end: 11, col_end: 20, true_count: 1, false_count: 1, file_id: None, condition_covered: vec![true], vectors: vec![] }];
-        let f = CovFunction { name: "f".into(), count: 1, regions: regions.clone(), branches: branches.clone(), mcdc, filenames: vec!["a.c".into()] };
+        let f = CovFunction { name: "f".into(), count: 1, regions: regions.clone(), branches: branches.clone(), mcdc, filenames: vec!["a.c".into()], lines: None };
         // and many written in the innermost macro, each placed at the outermost use
         let many = CovFunction { mcdc: (0..500).map(|_| record(5, 1, 5, 20, Some(depth), &[true])).collect(), ..f.clone() };
         let t = std::time::Instant::now();
@@ -827,7 +849,7 @@ mod tests {
     }
 
     fn function(regions: Vec<Region>, branches: Vec<RawBranch>, mcdc: Vec<RawMcdc>) -> CovFunction {
-        CovFunction { name: "in_range".into(), count: 1, regions, branches, mcdc, filenames: vec!["constructs.c".into()] }
+        CovFunction { name: "in_range".into(), count: 1, regions, branches, mcdc, filenames: vec!["constructs.c".into()], lines: None }
     }
 
     #[test]
@@ -932,6 +954,7 @@ mod tests {
             branches: vec![],
             mcdc: vec![],
             filenames: vec!["x.rs".into()],
+            lines: None,
         };
         let (a, b) = (rec(1), rec(0));
         assert_eq!(records_line_counts([&a], "x.rs", 5), vec![Some(1), Some(1), Some(1), Some(0), Some(0)]);

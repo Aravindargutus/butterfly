@@ -45,8 +45,8 @@ protected:
     int32_t *samples_;
 };
 
-/* @satisfies LLR-CTOR-001 */
-Channel::Channel(int32_t id) : id_(id), samples_(new int32_t[4]) {
+// an initialiser list, then the body
+Channel::Channel(int32_t id) : id_(id), samples_(new int32_t[4]) /* @satisfies LLR-CTOR-001 */ {
     for (int32_t i = 0; i < 4; i++) {
         samples_[i] = 0;
     }
@@ -57,8 +57,8 @@ Channel::~Channel() {
     sink = id_;
 }
 
-/* @satisfies LLR-OPS-003 : bounds-checked element access */
-int32_t &Channel::operator[](int32_t i) {
+int32_t &
+Channel::operator[](int32_t i) /* @satisfies LLR-OPS-003 : bounds-checked element access */ {
     if (i < 0 || i > 3) {
         return samples_[0];
     }
@@ -85,14 +85,14 @@ struct Vec2 {
     }
 };
 
-/* @satisfies LLR-OPS-001 */
-Vec2 operator+(Vec2 a, const Vec2 &b) {
+Vec2
+operator+(Vec2 a, const Vec2 &b) /* @satisfies LLR-OPS-001 */ {
     a += b;
     return a;
 }
 
-/* @satisfies LLR-OPS-002 : one decision, two conditions */
-bool operator==(const Vec2 &a, const Vec2 &b) {
+// one decision, two conditions
+bool operator==(const Vec2 &a, const Vec2 &b) /* @satisfies LLR-OPS-002 : one decision, two conditions */ {
     return a.x == b.x && a.y == b.y;
 }
 
@@ -107,8 +107,8 @@ int32_t count_if(const int32_t *v, int32_t n, F pred) {
     return hits;
 }
 
-/* @satisfies LLR-LAM-001 */
-int32_t lambdas(const int32_t *v, int32_t n, int32_t limit) {
+int32_t lambdas(const int32_t *v, int32_t n, int32_t limit)
+/* @satisfies LLR-LAM-001 */ {
     // capturing by value, called through a template
     int32_t above = count_if(v, n, [limit](int32_t x) { return x > limit; });
     // not capturing, converted to a function pointer and called through it
@@ -127,8 +127,8 @@ int32_t lambdas(const int32_t *v, int32_t n, int32_t limit) {
     return above + twice(total);
 }
 
-/* @satisfies LLR-MEM-001 */
-int32_t lifetimes(int32_t id) {
+int32_t lifetimes(int32_t id)
+/* @satisfies LLR-MEM-001 */ {
     // scalar new/delete through a base pointer: the deleting destructor
     Channel *c = new Boosted(id, 3);
     (*c)[1] = c->gain();

@@ -14,9 +14,9 @@ std::int32_t saturating_add(std::int32_t a, std::int32_t b, std::int32_t limit);
 /// Defined in the header, so it is instantiated into every translation unit
 /// that uses it and the linker folds the copies: one source range, one
 /// weak symbol reached through a stub.
-/// @satisfies LLR-UTIL-003
+/// Its tag follows the return type, as after an include it must.
 template <typename T>
-T scale_by(T v, T num, T den) {
+T scale_by(T v, T num, T den) /* @satisfies LLR-UTIL-003 */ {
     if (den == T{0}) {
         return v;
     }

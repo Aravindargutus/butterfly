@@ -131,6 +131,45 @@ fn several_claims_in_one_cell_are_split_on_the_configured_separator() {
     let _ = std::fs::remove_dir_all(d2);
 }
 
+/// The tag review of 5c91c6e: a code claim is read as written, since a
+/// file's name may begin or end with white space and one trimmed away is
+/// another file's. In a quoted cell every character is kept; white space a
+/// cell does not settle -- beside the separator, or at the edge of a cell
+/// without quotes -- is refused, naming the claim, rather than read either
+/// way.
+#[test]
+fn a_code_claim_is_read_as_written_and_unclear_white_space_is_refused() {
+    let doc = |code: &str| format!("id,text,type,code,tests\nLLR-S-001,spaced,low-level,{code},t_one; t_two\n");
+    for (code, want) in [
+        ("\" src/sensor.c::innocent\"", vec![" src/sensor.c::innocent"]),
+        ("\"src/sensor.c ::innocent\"", vec!["src/sensor.c ::innocent"]),
+        ("\"src/ sensor.c::innocent\"", vec!["src/ sensor.c::innocent"]),
+        ("\" src/a.c::f;src/b.c::g \"", vec![" src/a.c::f", "src/b.c::g "]),
+        ("src/a.c::f;src/b.c::g", vec!["src/a.c::f", "src/b.c::g"]),
+        ("\"src/a.c::f;src/b.c::g;\"", vec!["src/a.c::f", "src/b.c::g"]),
+        ("src/sensor.c::innocent", vec!["src/sensor.c::innocent"]),
+    ] {
+        let (d, ps) = write("spaced", &[("llr.csv", &doc(code))]);
+        let r = read(&ps, &Keys::default(), &lim(), &mut Vec::new()).unwrap_or_else(|e| panic!("{code}: {e}"));
+        let e = r.get("LLR-S-001").unwrap();
+        assert_eq!(e.claim.code, want, "{code}");
+        assert_eq!(e.claim.tests, ["t_one", "t_two"], "{code}: a test's claim is read as before");
+        let _ = std::fs::remove_dir_all(d);
+    }
+    for (code, claim, edge) in [
+        ("\"src/a.c::f; src/b.c::g\"", " src/b.c::g", "after the separator `;`"),
+        ("\"src/a.c::f ;src/b.c::g\"", "src/a.c::f ", "before the separator `;`"),
+        (" src/sensor.c::innocent", " src/sensor.c::innocent", "at the start of a cell written without quotes"),
+        ("src/sensor.c::innocent ", "src/sensor.c::innocent ", "at the end of a cell written without quotes"),
+        ("src/a.c::f; src/b.c::g", " src/b.c::g", "after the separator `;`"),
+    ] {
+        let (d, ps) = write("unclear", &[("llr.csv", &doc(code))]);
+        let err = read(&ps, &Keys::default(), &lim(), &mut Vec::new()).expect_err(code);
+        assert!(err.contains(&format!("the claim `{claim}` has white space {edge}")) && err.contains("line 2"), "{code}: {err}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 /// The flat analogue of "no `requirements` list". A misspelled ID column
 /// means every row is anonymous, and writing a zero-entry sidecar over that
 /// would be the silent failure this reader was hardened against.

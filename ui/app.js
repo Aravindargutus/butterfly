@@ -706,10 +706,35 @@ function reqDetail(r) {
 // One requirement tag. Hovering or focusing it shows the statement; the text
 // arrives on demand, so a page of tags costs nothing until one is asked
 // about.
+// A verifies tag cites the requirement as a test does, and implements
+// nothing: its chip says so, and nothing that counts implementations reads
+// `verifies` / `lineVerifies` (tag audit, finding 7).
+const VERIFIES_CHIP = { 'data-role': 'verifies', title: 'verifies tag from source: cites the requirement, and implements nothing' };
+
+// What a reader is told of tags this build's reader did not read: the texts
+// of OLDER_TAGS (the line reader), EARLIER_TAGS (an earlier version of the
+// comment reader) and NEWER_TAGS (a reader this build does not know) in
+// crates/model/src/lib.rs, where any function carries a tag
+// (Evidence::tag_caveat).
+const TAG_READER = 13;
+function tagCaveat(ev) {
+  const tagged = (ev.functions || []).some(f =>
+    (f.requirements || []).length || Object.keys(f.lineRequirements || {}).length ||
+    (f.verifies || []).length || Object.keys(f.lineVerifies || {}).length);
+  const reader = (ev.provenance || {}).tagReader || 0;
+  if (!tagged || reader === TAG_READER) return null;
+  if (reader === 0) {
+    return "the requirement tags were read by an older ingest, which kept no tag's role -- verifies tags are counted as implementations -- and could take a tag from a string, from compiled-out code or from a neighbouring function; re-run ingest before relying on what they say implements a requirement";
+  }
+  return reader < TAG_READER
+    ? "the requirement tags were read by an earlier version of ingest's tag reader, which could place a tag on a function it was not written for -- from a prototype beside it, from a macro's arguments or a declaration a macro ends, from a block of code that closes before it, or from a conditional arm the function is not compiled with, in its header or its body -- widen a tag in a body whose brace a macro makes to the whole function, and count as an implementation a tag a verifies pattern also took; re-run ingest before relying on what they say implements a requirement"
+    : "the requirement tags were read by a newer tag reader than this butterfly knows, so what they say implements a requirement is not established here; read this evidence with the butterfly that wrote it, or re-run ingest with this one";
+}
+
 function reqChip(id, extra) {
   const chip = h('span', {
     class: 'req has-text', tabindex: '0', role: 'button',
-    'aria-label': `requirement ${id} — press Enter to read it`,
+    'aria-label': `${(extra || {})['data-role'] === 'verifies' ? 'verifies tag citing ' : ''}requirement ${id} — press Enter to read it`,
     ...(extra || {}),
   }, id);
   const open = () => {
@@ -1491,7 +1516,8 @@ function renderProvenance(p) {
   p.append(dl, h('h3', { style: 'margin-top:14px' }, 'Inputs (SHA-256)'));
   const t = h('table', { class: 'tbl' }, h('tr', {}, h('th', {}, 'role'), h('th', {}, 'path'), h('th', {}, 'sha256'), h('th', {}, 'bytes')));
   for (const i of pv.inputs) t.append(h('tr', {}, h('td', {}, i.role), h('td', { class: 'mono' }, i.path.split('/').slice(-2).join('/')), h('td', { class: 'mono', title: i.sha256 }, i.sha256.slice(0, 16) + '…'), h('td', {}, i.bytes)));
-  p.append(t, h('h3', { style: 'margin-top:14px' }, 'Caveats'), h('ul', { class: 'caveat-list' }, pv.caveats.map(c => h('li', {}, c))),
+  const caveats = [...pv.caveats, tagCaveat(S.ev)].filter(Boolean);
+  p.append(t, h('h3', { style: 'margin-top:14px' }, 'Caveats'), h('ul', { class: 'caveat-list' }, caveats.map(c => h('li', {}, c))),
     h('p', { class: 'muted', style: 'margin-top:14px;font-size:11px;border-top:1px solid var(--line);padding-top:8px' },
       `butterfly ${pv.toolVersion} · free and open source under MIT OR Apache-2.0 · evidence and reports are your project's data.`));
 }
@@ -2202,6 +2228,7 @@ function renderFileSource(pane, fileId, ix, fns, gotoLine) {
     for (const [ff, g] of (ix.gaps.get(ln) || [])) codeTd.append(h('span', { class: 'gapmark' + (resFor(g.key) ? ' res' : ''), style: 'margin-left:8px', title: `${slug(g.kind)}: ${g.description}`, onclick: e => { e.stopPropagation(); S.focusGap = g.key; navigate(`#/fn/${ff.id}/gaps`); } }, '▲'));
     if (ix.inferred.has(ln)) codeTd.append(h('span', { class: 'badge amber', style: 'margin-left:8px;font-size:9px' }, 'inferred'));
     for (const r of ((f && f.lineRequirements || {})[ln] || [])) codeTd.append(reqChip(r, { style: 'margin-left:8px;font-size:10px' }));
+    for (const r of ((f && f.lineVerifies || {})[ln] || [])) codeTd.append(reqChip(r, { style: 'margin-left:8px;font-size:10px', ...VERIFIES_CHIP }));
     tr.append(codeTd);
     frag.append(tr);
     const brs = ix.branches.get(ln), decs = ix.decisions.get(ln);
@@ -2436,6 +2463,7 @@ function renderFunction() {
         ' ', pickCopy)];
     })(),
     f.requirements.map(r => reqChip(r, { title: 'requirement tag from source' })),
+    (f.verifies || []).map(r => reqChip(r, VERIFIES_CHIP)),
     // Say it where the function is opened: the line it is written on reads
     // covered, and nothing of that is this code's (#273).
     unrecorded(f) ? h('div', { class: 'note unrecorded' },
@@ -5519,6 +5547,14 @@ const tStatus = rec => rec.status || rec.class;
 const tCat = c => c.category || 'no category';
 // How an edge resolved, in words.
 const T_RES = { resolved: 'resolved', ambiguous: 'ambiguous', unresolved: 'unresolved', outOfScope: 'out of scope' };
+const tTagSite = s => `${s.file}:${s.line}${s.column ? ':' + s.column : ''}`;
+// A citation on a global has no function to show it on. Show it on the
+// open requirement, separate from the test cases and the implementation.
+function tUnplacedCitations(idx, row) {
+  return idx.r.edges.filter(e => e.requirement === row.id && e.role === 'verifies' && e.source.kind === 'tag' && e.resolution?.outcome === 'unresolved')
+    .map(e => `verifies tag at ${tTagSite(e.source)}, no credit: ${e.resolution.reason || 'no function'}`);
+}
+
 // Why a link gives no credit, or null where it gives some. An implements
 // link credits only as O-CODE-REQ credits it (and the view joins it):
 // resolved, able to credit, to an active low-level requirement. `short`
@@ -5628,7 +5664,7 @@ function tReqCells(idx, row) {
   // not one code can be credited with (high-level, planned, draft)
   const loose = row.code.map(ei => R.edges[ei]).map(e => [e, tNoCredit(idx, e)]).filter(([, w]) => w)
     .map(([e, w]) => {
-      const at = e.source.claim || (e.resolution && e.resolution.place && e.resolution.place.function) || (e.source.kind === 'tag' ? `${e.source.file}:${e.source.line}` : e.requirement);
+      const at = e.source.claim || (e.resolution && e.resolution.place && e.resolution.place.function) || (e.source.kind === 'tag' ? tTagSite(e.source) : e.requirement);
       const fn = e.resolution && e.resolution.place && idx.fnOf.has(e.resolution.place.functionId) ? idx.v.functions[idx.fnOf.get(e.resolution.place.functionId)] : null;
       return tPill(`${fn ? tFnName(fn) : at} · ${w.short}`, w.red ? 'gap' : null, `${at}: ${w.long}; it gives no credit`, fn ? () => navigate(traceHash('code', fn.functionId)) : null);
     });
@@ -5798,6 +5834,7 @@ function tReqDetail(idx, row) {
   const list = h('div', { class: 't-items' }, notSat.length ? notSat.map(item)
     : !all.length ? h('div', { class: 't-it o-na' }, h('b', {}, 'No obligation'), rec.class !== 'active' ? ` · ${row.id} is ${tStatus(rec)}: it is not in force, and carries none` : ` · none applies to ${row.id}`)
     : h('div', { class: 't-it o-ok' }, h('b', {}, 'Satisfied'), ` · all ${all.length} obligations of this row`));
+  for (const why of tUnplacedCitations(idx, row)) list.append(h('div', { class: 't-it o-na' }, why));
   const more = h('div', { class: 't-items hidden' }, all.filter(([, o]) => o.outcome === 'satisfied').map(item));
   const execs = row.executions.map(i => R.executions[i]);
   const statement = h('div', { class: 't-statement hidden' },
@@ -5834,7 +5871,8 @@ function tChain(idx, row) {
   if (more) lines.push(`… and ${more} more way${more === 1 ? '' : 's'} up, not listed`);
   for (const l of loose) lines.push(`  ${l.child} names ${l.parent} as a parent, which gives no credit: ${l.why}`);
   for (const fi of row.functions) lines.push(`  implemented by ${idx.v.functions[fi].item}`);
-  for (const ei of row.code) { const e = R.edges[ei], w = tNoCredit(idx, e); if (w) lines.push(`  linked by ${e.source.claim || (e.resolution && e.resolution.place && e.resolution.place.function) || (e.source.kind === 'tag' ? `${e.source.file}:${e.source.line}` : e.requirement)}, no credit: ${w.long}`); }
+  for (const ei of row.code) { const e = R.edges[ei], w = tNoCredit(idx, e); if (w) lines.push(`  linked by ${e.source.claim || (e.resolution && e.resolution.place && e.resolution.place.function) || (e.source.kind === 'tag' ? tTagSite(e.source) : e.requirement)}, no credit: ${w.long}`); }
+  for (const why of tUnplacedCitations(idx, row)) lines.push(`  ${why}`);
   for (const ci of row.cases) {
     const c = R.records[ci];
     const procs = row.procedures.map(pi => R.records[pi]).filter(p => (p.implements || []).some(x => x.id === c.id));
@@ -6258,7 +6296,7 @@ function tSidePane(idx, f) {
   pane.append(bodyEl);
   if (tab === 'obligations') bodyEl.append(tObligationList(idx, f.obligations));
   else if (tab === 'findings') bodyEl.append(finds.length ? h('div', { class: 't-items t-pad' }, finds.map(x => h('div', { class: 't-it ' + (x.severity === 'error' ? 'o-gap' : 'o-nc') },
-    h('b', {}, `${x.severity} ${x.code}`), x.file ? ` (${x.file}${x.line ? ':' + x.line : ''})` : '', `: ${x.message}`))) : h('div', { class: 'empty' }, 'No finding is about this function, its requirements, or their cases and procedures.'));
+    h('b', {}, `${x.severity} ${x.code}`), x.file ? ` (${x.file}${x.line ? ':' + x.line : ''}${x.column ? ':' + x.column : ''})` : '', `: ${x.message}`))) : h('div', { class: 'empty' }, 'No finding is about this function, its requirements, or their cases and procedures.'));
   else bodyEl.append(tTracePanel(idx, f));
   return pane;
 }

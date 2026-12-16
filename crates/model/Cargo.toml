@@ -11,6 +11,8 @@ repository.workspace = true
 # against (#22), and the rule tying a Monarch profile to its test (#20).
 sha2.workspace = true
 serde.workspace = true
+# The comments of a source file, where requirement tags are read (comments.rs).
+regex = "1"
 # Object-code MC/DC: its pairs are re-checked against their form's rule on
 # every load (object_mcdc.rs).
 butterfly-omcdc = { path = "../omcdc" }

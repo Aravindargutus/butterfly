@@ -8,7 +8,7 @@
 mod common;
 use butterfly_model::{Evidence, Function, SourceFile};
 use butterfly_trace::check::{self, Report};
-use butterfly_trace::code::Role;
+use butterfly_trace::code::{Resolution, Role, Source};
 use butterfly_trace::model::{Outcome, Profile};
 use common::*;
 use std::path::Path;
@@ -109,6 +109,24 @@ fn an_unresolved_claim_is_tr_k_01_and_gives_no_credit() {
     assert!(k01.iter().any(|m| m.contains("no analysed file is or ends with src/nowhere.c")), "{k01:?}");
     assert!(k01.iter().any(|m| m.contains("not written as path::symbol")), "{k01:?}");
     assert_eq!(row_of(&r, "O-LLR-CODE", "LLR-1").0, &Outcome::Gap);
+}
+
+/// The tag re-review of c6d2957, P2: a file's name may begin or end with a
+/// space. The claim on the analysed file's name, the space beside the `::`
+/// included, resolves; the one on its sibling's, never compiled, does not.
+#[test]
+fn a_space_in_a_files_name_is_part_of_a_claim_on_it() {
+    for (file, exact, sibling) in
+        [(" sensor.c", "' sensor.c::f'", "sensor.c::f"), ("src/sensor.c ", "'src/sensor.c ::f'", "src/sensor.c::f"), ("src/ sensor.c", "'src/ sensor.c::f'", "src/sensor.c::f")]
+    {
+        for (claim, outcome) in [(exact, Outcome::Satisfied), (sibling, Outcome::Gap)] {
+            let d = project(&toml("C"), &[("r.yaml", &reqs(&[llr_claiming("LLR-1", &[claim])]))]);
+            let ev = evidence(&d, &[(file, &["int f(void) { return 1; }"])], &[(file, "f", 1, 1)]);
+            let r = run_ev(&d, Profile::Development, &ev);
+            assert_eq!(row_of(&r, "O-LLR-CODE", "LLR-1").0, &outcome, "{file:?} {claim}: {}", check::render(&r));
+            assert_eq!(r.findings.iter().any(|f| f.code == "TR-K-01"), outcome == Outcome::Gap, "{file:?} {claim}: {}", check::render(&r));
+        }
+    }
 }
 
 /// A source file whose `f` carries `header` above it and `body` inside it.
@@ -245,6 +263,53 @@ fn a_tag_naming_a_retired_an_undefined_or_a_non_requirement_id_is_a_finding() {
     assert_eq!(at("TR-L-02"), Some(("src/a.c".to_string(), 4)));
 }
 
+/// The tag re-review of reader 11, D: a tag whose function the text does
+/// not establish -- in a macro's arguments, in a block that closes before
+/// the function on its line -- credits nothing and is reported
+/// (`TR-K-11`), and what it names is checked as any tag's is; so is what a
+/// tag on no function names. A comment only some readings find (`TR-K-08`)
+/// may be no tag, and is not.
+#[test]
+fn a_withheld_or_unplaced_tag_still_has_what_it_names_checked() {
+    let retired = "  - id: LLR-OLD\n    type: low-level\n    status: obsolete\n".to_string();
+    let case = "  - id: TC-1\n    status: approved\n    verifies: [LLR-1]\n    category: normal\n    purpose: p\n    inputs: i\n    conditions: none\n    expected: e\n    pass_criteria: c\n";
+    let d = project(&toml("C"), &[("r.yaml", &format!("{}test_cases:\n{case}", reqs(&[llr_claiming("LLR-1", &[]), retired])))]);
+    let h = "static inline int g(void) { return 1; /* @satisfies LLR-OLD */ } int h(void) { return 2; }";
+    let text = [
+        "#define DROP(x) 7",
+        "int f(void) {",
+        "  return DROP(/* @satisfies LLR-404 */ 0) + DROP(/* @satisfies LLR-1 */ 0);",
+        "  int n = 1'000; /* @satisfies LLR-405 */",
+        "}",
+        h,
+        "/* @satisfies TC-1 */",
+        "int table[2] = {1, 2};",
+    ];
+    let ev = evidence(&d, &[("src/a.c", &text)], &[("src/a.c", "f", 2, 5), ("src/a.c", "h", 6, 6)]);
+    let ev = with_columns(ev, &[Some((col(text[1], "{"), 2)), Some((col(h, "{ return 2"), h.len() as u32 + 1))]);
+    let r = run_ev(&d, Profile::Development, &ev);
+    let said = check::render(&r);
+    assert!(r.edges.iter().filter(|e| e.role == Role::Implements && e.requirement != "TC-1").all(|e| e.no_credit.is_some()), "{said}");
+    let table = r.edges.iter().find(|e| e.requirement == "TC-1").expect("the tag on a global");
+    assert!(matches!(table.resolution, Resolution::Unresolved { .. }), "{table:?}");
+    let at = |code: &str| {
+        let mut v: Vec<(usize, String)> = r.findings.iter().filter(|f| f.code == code).map(|f| (f.line.unwrap_or(0), f.message.clone())).collect();
+        v.sort();
+        v
+    };
+    let lines = |code: &str| at(code).into_iter().map(|(l, _)| l).collect::<Vec<_>>();
+    // withheld, each once, the valid ID too
+    assert_eq!(lines("TR-K-11"), [3, 3, 6], "{said}");
+    assert!(at("TR-K-11").iter().all(|(_, m)| m.contains("is not counted for")), "{said}");
+    // and what each names, withheld or on no function
+    assert_eq!(at("TR-K-05").into_iter().map(|(l, m)| (l, m.contains("LLR-404"))).collect::<Vec<_>>(), [(3, true)], "{said}");
+    assert_eq!(lines("TR-K-04"), [6], "{said}");
+    assert_eq!(lines("TR-L-02"), [7], "{said}");
+    // the comment only some readings find: reported, and nothing it names
+    assert_eq!(lines("TR-K-08"), [4], "{said}");
+    assert!(!r.findings.iter().any(|f| f.code != "TR-K-08" && f.message.contains("LLR-405")), "{said}");
+}
+
 #[test]
 fn o_code_req_counts_only_active_low_level_requirements() {
     let draft = "  - id: LLR-2\n    type: low-level\n    status: proposed\n    derived: true\n    rationale: r\n    verification_method: [review]\n    verified_by: SVR-1 rev A\n    text: The function shall do LLR-2.\n".to_string();
@@ -301,6 +366,64 @@ fn a_missing_source_root_is_an_error_not_a_silent_empty_trace() {
 /// A project excluding `tests/**`, with `records` as its YAML.
 fn excluding(records: &[String]) -> std::path::PathBuf {
     project("[trace]\nlevel = \"C\"\nexclude = [\"tests/**\"]\n[trace.files]\nrecords = [\"*.yaml\"]\n", &[("r.yaml", &reqs(records))])
+}
+
+/// BF-TRACE-012: the name is checked even without a measured function or
+/// when exclusion prevents the implementation from getting credit.
+#[test]
+fn unknown_ids_in_a_macro_only_header_and_excluded_code_fail_both_profiles() {
+    let d = excluding(&[llr_claiming("LLR-1", &["src/a.c::f"])]);
+    let ev = evidence(
+        &d,
+        &[
+            ("src/a.c", &["int f(void) { return SEVEN(); }"]),
+            ("src/only.h", &["/* @satisfies LLR-404 */", "#define SEVEN() 7"]),
+            ("tests/t.c", &["/* @satisfies LLR-405 */", "int t(void) { return 7; }", "/* @satisfies LLR-406 */", "int global;"]),
+        ],
+        &[("src/a.c", "f", 1, 1), ("tests/t.c", "t", 2, 2)],
+    );
+    for profile in [Profile::Development, Profile::Release] {
+        let r = run_ev(&d, profile, &ev);
+        let unknown: Vec<_> = r.findings.iter().filter(|f| f.code == "TR-K-05").map(|f| (f.file.as_deref().unwrap(), f.line.unwrap(), f.column.unwrap())).collect();
+        assert_eq!(unknown, [("src/only.h", 1, 4), ("tests/t.c", 1, 4), ("tests/t.c", 3, 4)], "{}", check::render(&r));
+        assert_eq!(r.exit, 3);
+        assert_eq!(r.findings.iter().filter(|f| f.code == "TR-K-07").count(), 2);
+        let header = r.edges.iter().find(|e| e.requirement == "LLR-404").expect("the tag in only.h");
+        assert!(matches!(header.resolution, Resolution::Unresolved { .. }));
+    }
+}
+
+#[test]
+fn a_citation_on_a_global_keeps_its_location_and_reason_without_getting_credit_or_failing() {
+    let d = excluding(&[llr_claiming("LLR-1", &["src/a.c::f"])]);
+    let ev = evidence(&d, &[("src/a.c", &["int f(void) { return 7; }", "/* @verifies LLR-1 */", "int x;"])], &[("src/a.c", "f", 1, 1)]);
+    let r = run_ev(&d, Profile::Development, &ev);
+    assert_eq!(r.exit, 0, "{}", check::render(&r));
+    let citations: Vec<_> = r.edges.iter().filter(|e| e.role == Role::Verifies).collect();
+    assert_eq!(citations.len(), 1);
+    assert!(matches!(&citations[0].source, Source::Tag { file, line: 2, column: 4, .. } if file == "src/a.c"));
+    assert!(matches!(&citations[0].resolution, Resolution::Unresolved { reason } if reason.contains("no function")));
+    assert!(butterfly_trace::export::csv(&r).contains("src/a.c:2:4"));
+}
+
+#[test]
+fn two_comments_with_the_same_typo_on_one_line_keep_two_errors_and_edges() {
+    let d = excluding(&[llr_claiming("LLR-1", &["src/a.c::f"])]);
+    let line = "int f(void) { return DROP(/* @satisfies LLR-TYPO */ x) + DROP(/* @satisfies LLR-TYPO */ y); }";
+    let ev = evidence(&d, &[("src/a.c", &["#define DROP(x) 7", line])], &[("src/a.c", "f", 2, 2)]);
+    let r = run_ev(&d, Profile::Development, &ev);
+    let cols: Vec<_> = line.match_indices("@satisfies").map(|(i, _)| i as u32 + 1).collect();
+    assert_eq!(r.findings.iter().filter(|f| f.code == "TR-K-05").map(|f| f.column.unwrap()).collect::<Vec<_>>(), cols, "{}", check::render(&r));
+    assert_eq!(
+        r.edges
+            .iter()
+            .filter_map(|e| match e.source {
+                Source::Tag { column, .. } => Some(column),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        cols
+    );
 }
 
 #[test]
@@ -481,6 +604,47 @@ fn col(line: &str, pat: &str) -> u32 {
 
 fn code_req_rows(r: &Report) -> usize {
     r.obligations.iter().filter(|o| o.obligation.id() == "O-CODE-REQ").count()
+}
+
+/// BF-TRACE-012: the same syntax can produce the same symbol with
+/// or without an extra declaration hidden in a header. A name-based
+/// extent must not turn a discarded argument into a tag in the body.
+#[test]
+fn uncertain_declarations_do_not_create_trace_edges() {
+    let d = project(&toml("C"), &[("r.yaml", &reqs(&[llr_claiming("LLR-1", &[])]))]);
+    for (prefix, decl, start, credit) in [
+        ("#include \"types.h\"", "int /* @satisfies LLR-1 */ f(void) { return 7; }", "f(", false),
+        ("#include \"types.h\"", "int f(void) /* @satisfies LLR-1 */ { return 7; }", "f(", true),
+        ("#define DECL(...) int x; int f(void)", "DECL(/* @satisfies LLR-1 */ ignored) { return 7; }", "DECL", false),
+        ("#define DECL(...) int x; int f(void)", "DECL(ignored) /* @satisfies LLR-1 */ { return 7; }", "DECL", true),
+        ("#define DROP(x) 7", "int f(void) { return DROP(/* @satisfies LLR-1 */ fault()); }", "f(", false),
+        ("#define DROP(x) 7", "int f(void) { return DROP(fault()); /* @satisfies LLR-1 */ }", "f(", true),
+        ("#define CAT(a,b) a##b", "CAT(DE,CL)(/* @satisfies LLR-1 */ ignored) { return 7; }", "CAT", false),
+        ("#define CAT(a,b) a##b", "CAT(DE,CL)(ignored) /* @satisfies LLR-1 */ { return 7; }", "CAT", true),
+    ] {
+        for column in [None, Some(col(decl, start)), Some(col(decl, "{"))] {
+            let ev = evidence(&d, &[("s.c", &[prefix, decl])], &[("s.c", "f", 2, 2)]);
+            let r = run_ev(&d, Profile::Development, &with_columns(ev, &[column.map(|c| (c, decl.len() as u32 + 1))]));
+            assert_eq!(r.edges.iter().filter(|e| e.no_credit.is_none()).count(), usize::from(credit), "{decl} at {column:?}");
+            assert_eq!(row_of(&r, "O-LLR-CODE", "LLR-1").0 == &Outcome::Satisfied, credit, "{decl} at {column:?}");
+        }
+    }
+}
+
+/// BF-TRACE-012: both spellings of a specialization have the same
+/// ownership rule, including for qualified names and unnamed parameters.
+#[test]
+fn explicit_and_deduced_specializations_agree_when_the_declaration_is_known() {
+    for name in ["f", "f<int>", "ns::f", "ns::f<int>"] {
+        for arg in ["int x", "int"] {
+            let decl = format!("template<> int /* @satisfies LLR-1 */ {name}({arg}) {{ return 7; }}");
+            let known = ["#include \"types.h\"", "#undef ns", "#undef f", "#undef int", "#undef x", decl.as_str()];
+            let r = llr_1_by_tags("s.cpp", &known, (6, 6));
+            assert_eq!(row_of(&r, "O-LLR-CODE", "LLR-1").0, &Outcome::Satisfied, "{decl}");
+            let r = llr_1_by_tags("s.cpp", &[known[0], &decl], (2, 2));
+            assert!(r.edges.iter().all(|e| e.no_credit.is_some()), "{decl}");
+        }
+    }
 }
 
 #[test]
@@ -828,4 +992,303 @@ fn a_tag_only_some_compilations_read_as_a_comment_is_reported_and_not_counted() 
     // nor of a tag that belongs to no function
     let r = llr_1_by_tags("src/a.c", &["int x; /* a /* b */ @satisfies LLR-1 */", "", "int y;", "int f(void) {", "}"], (4, 5));
     assert!(k08(&r).is_empty(), "{}", check::render(&r));
+}
+
+/// `LLR-1`'s code link for `f` at `at` in `text`, where the build
+/// instrumented exactly the lines `compiled`.
+fn llr_1_compiled(text: &[&str], at: (u32, u32), compiled: &[u32]) -> Report {
+    let d = project(&toml("C"), &[("r.yaml", &reqs(&[llr_claiming("LLR-1", &[])]))]);
+    let mut ev = evidence(&d, &[("src/a.c", text)], &[("src/a.c", "f", at.0, at.1)]);
+    ev.files[0].lines = (1..=text.len() as u32).map(|l| butterfly_model::LineCov { count: compiled.contains(&l).then_some(1) }).collect();
+    run_ev(&d, Profile::Development, &ev)
+}
+
+#[test]
+fn a_tag_in_an_arm_the_build_shows_nothing_compiled_from_credits_nothing() {
+    // the review's specimens: a header carried across #endif, and one across #else
+    let dead_header = ["#if 0", "/* @satisfies LLR-1 */", "#endif", "int f(void) {", "    return 0;", "}"];
+    let r = llr_1_compiled(&dead_header, (4, 6), &[4, 5]);
+    let (outcome, why) = row_of(&r, "O-LLR-CODE", "LLR-1");
+    assert_eq!(outcome, &Outcome::Gap, "{}", check::render(&r));
+    assert!(why.contains("(line 2) that holds no code the build compiled"), "{why}");
+    let k9 = r.findings.iter().find(|f| f.code == "TR-K-09").unwrap_or_else(|| panic!("{}", check::render(&r)));
+    assert!(k9.message.starts_with("the implements tag naming LLR-1 is not counted for src/a.c::f: it is in an arm"), "{}", k9.message);
+    let other_arm = ["#if 0", "/* @satisfies LLR-1 */", "#else", "int f(void) { return 1; }", "#endif"];
+    assert_eq!(row_of(&llr_1_compiled(&other_arm, (4, 4), &[4]), "O-LLR-CODE", "LLR-1").0, &Outcome::Gap);
+    // the same header, live: outside any arm
+    let live = ["/* @satisfies LLR-1 */", "int f(void) {", "    return 0;", "}"];
+    let r = llr_1_compiled(&live, (2, 4), &[2, 3]);
+    assert_eq!(row_of(&r, "O-LLR-CODE", "LLR-1").0, &Outcome::Satisfied);
+    assert!(!r.findings.iter().any(|f| f.code == "TR-K-09"));
+    // a statement in the body: credited only where its arm shows compiled code
+    let body = ["int f(void) {", "#ifdef FEATURE", "    x(); /* @satisfies LLR-1 */", "#endif", "}"];
+    assert_eq!(row_of(&llr_1_compiled(&body, (1, 5), &[1, 5]), "O-LLR-CODE", "LLR-1").0, &Outcome::Gap, "compiled out");
+    assert_eq!(row_of(&llr_1_compiled(&body, (1, 5), &[1, 3, 5]), "O-LLR-CODE", "LLR-1").0, &Outcome::Satisfied, "compiled in");
+    // a function inside the arm shows it kept, and its header with it
+    let inside = ["#ifdef FEATURE", "/* @satisfies LLR-1 */", "int f(void) {", "    return 0;", "}", "#endif"];
+    assert_eq!(row_of(&llr_1_compiled(&inside, (3, 5), &[3, 4]), "O-LLR-CODE", "LLR-1").0, &Outcome::Satisfied);
+}
+
+/// Tag audit re-review of 9ebce70, P1 on conditional groups: a header in
+/// an arm the function lies outside credits nothing, though every arm shows
+/// compiled code -- a header two units compile, one with the arm and one
+/// without -- since the build may compile the function without it: TR-K-09.
+#[test]
+fn a_header_in_an_arm_the_function_lies_outside_credits_nothing() {
+    let d = project(&toml("C"), &[("r.yaml", &reqs(&[llr_claiming("LLR-1", &[])]))]);
+    let run = |text: &[&str], fns: &[(&str, &str, u32, u32)]| {
+        let mut ev = evidence(&d, &[("src/a.c", text)], fns);
+        ev.files[0].lines = (1..=text.len() as u32).map(|l| butterfly_model::LineCov { count: fns.iter().any(|f| f.2 == l).then_some(1) }).collect();
+        run_ev(&d, Profile::Development, &ev)
+    };
+    let opposite = ["#if ENABLED", "static inline int anchor_on(void) { return 1; }", "/* @satisfies LLR-1 */", "#else", "static inline int f(void) { return 7; }", "#endif"];
+    let after = ["#if ENABLED", "static inline int anchor_on(void) { return 1; }", "/* @satisfies LLR-1 */", "#endif", "static inline int f(void) { return 7; }"];
+    for text in [&opposite[..], &after] {
+        let r = run(text, &[("src/a.c", "anchor_on", 2, 2), ("src/a.c", "f", 5, 5)]);
+        let (outcome, why) = row_of(&r, "O-LLR-CODE", "LLR-1");
+        assert_eq!(outcome, &Outcome::Gap, "{text:?}: {}", check::render(&r));
+        assert!(why.contains("(lines 2-3) that the function below it lies outside"), "{why}");
+        let k9 = r.findings.iter().find(|f| f.code == "TR-K-09").unwrap_or_else(|| panic!("{}", check::render(&r)));
+        assert!(
+            k9.message.starts_with(
+                "the implements tag naming LLR-1 is not counted for src/a.c::f: it is in an arm of a conditional group (lines 2-3) that the function below it lies outside"
+            ),
+            "{}",
+            k9.message
+        );
+    }
+    // in the function's own arm it is the function's
+    let own = ["#if ENABLED", "/* @satisfies LLR-1 */", "static inline int f(void) { return 7; }", "#else", "static inline int anchor_on(void) { return 1; }", "#endif"];
+    let r = run(&own, &[("src/a.c", "f", 3, 3), ("src/a.c", "anchor_on", 5, 5)]);
+    assert_eq!(row_of(&r, "O-LLR-CODE", "LLR-1").0, &Outcome::Satisfied, "{}", check::render(&r));
+    assert!(!r.findings.iter().any(|f| f.code == "TR-K-09"), "{}", check::render(&r));
+}
+
+/// Tag audit re-review of b32b892, P1 on conditional bodies: one header
+/// two units compile with opposite `#if`s, as `on` and as `off`, which
+/// share the body below their headers. The tag in its `ENABLED` arm is
+/// `on`'s, by the arms ingest recorded each copy compiled with, and not
+/// `off`'s: TR-K-09 for it. Evidence an earlier reader made recorded no
+/// arms, and the file's lines cannot say which copy compiled the arm both
+/// span: neither is credited.
+#[test]
+fn a_tag_in_an_arm_of_a_body_is_only_the_copys_compiled_with_it() {
+    let d = project(&toml("C"), &[("r.yaml", &reqs(&[llr_claiming("LLR-1", &[])]))]);
+    let text = [
+        "#if ENABLED",
+        "static inline int on(int x) {",
+        "#else",
+        "static inline int off(int x) {",
+        "#endif",
+        "#if ENABLED",
+        "    x += 2; /* @satisfies LLR-1 */",
+        "#else",
+        "    x += 4;",
+        "#endif",
+        "    return x;",
+        "}",
+    ];
+    let mut ev = evidence(&d, &[("src/sensor.h", &text)], &[("src/sensor.h", "on", 2, 12), ("src/sensor.h", "off", 4, 12)]);
+    // as Clang records them: from each `{` to the one `}`, and the file's
+    // lines merged from both, where `off`'s skipped region hides line 7
+    for (f, c) in ev.functions.iter_mut().zip([29, 30]) {
+        (f.col_start, f.col_end) = (Some(c), Some(2));
+    }
+    ev.files[0].lines = (1..=12).map(|l| butterfly_model::LineCov { count: matches!(l, 2 | 4 | 9 | 11).then_some(1) }).collect();
+    let mut read = ev.clone();
+    read.provenance.tag_reader = butterfly_model::TAG_READER;
+    read.functions[0].compiled_arms = Some(vec![(2, 2), (7, 7)]);
+    read.functions[1].compiled_arms = Some(vec![(4, 4), (9, 9)]);
+    let r = run_ev(&d, Profile::Development, &read);
+    let credited: Vec<_> = r.edges.iter().filter(|e| e.requirement == "LLR-1").map(|e| e.no_credit.is_none()).collect();
+    assert_eq!(credited.iter().filter(|c| **c).count(), 1, "{:?}", r.edges);
+    assert_eq!(row_of(&r, "O-LLR-CODE", "LLR-1").0, &Outcome::Satisfied, "{}", check::render(&r));
+    let k9 = r.findings.iter().find(|f| f.code == "TR-K-09").unwrap_or_else(|| panic!("{}", check::render(&r)));
+    assert_eq!(
+        k9.message,
+        format!("the implements tag naming LLR-1 is not counted for src/sensor.h:7 in off: {}", butterfly_model::placement::without_arm(7, 7)),
+        "only the copy compiled without it"
+    );
+    // the same evidence from an earlier reader
+    let r = run_ev(&d, Profile::Development, &ev);
+    assert_eq!(row_of(&r, "O-LLR-CODE", "LLR-1").0, &Outcome::Gap, "{}", check::render(&r));
+    assert!(r.edges.iter().filter(|e| e.requirement == "LLR-1").all(|e| e.no_credit.is_some()), "{:?}", r.edges);
+}
+
+/// Tag audit re-review of c6d2957, P1 on shared declarations: a header's
+/// file-scoped static that two units compile with opposite `#if`s, which
+/// llvm-cov names after each unit (`on.c:shared`, `off.c:shared`), is one
+/// declaration: one item, and a tag in its `ENABLED` arm credits it only
+/// where every copy was compiled with the arm. Here one was not: TR-K-09
+/// names that copy, and the item is not credited. Compiled with it in both
+/// units, it is.
+#[test]
+fn a_statics_copies_are_one_declaration_and_a_tag_one_copy_lacks_credits_none() {
+    let d = project(&toml("C"), &[("r.yaml", &reqs(&[llr_claiming("LLR-1", &[])]))]);
+    let text = ["static inline int shared(int x) {", "#if ENABLED", "    x += 2; /* @satisfies LLR-1 */", "#else", "    x += 4;", "#endif", "    return x;", "}"];
+    let mut ev = evidence(&d, &[("src/sensor.h", &text)], &[("src/sensor.h", "on.c:shared", 1, 8), ("src/sensor.h", "off.c:shared", 1, 8)]);
+    for f in &mut ev.functions {
+        (f.col_start, f.col_end) = (Some(33), Some(2));
+    }
+    // the file's lines merged from both copies: each one's skipped region
+    // hides the other's arm
+    ev.files[0].lines = (1..=8).map(|l| butterfly_model::LineCov { count: matches!(l, 1 | 7 | 8).then_some(2) }).collect();
+    ev.provenance.tag_reader = butterfly_model::TAG_READER;
+    ev.functions[0].compiled_arms = Some(vec![(3, 3)]);
+    ev.functions[1].compiled_arms = Some(vec![(5, 5)]);
+    let r = run_ev(&d, Profile::Development, &ev);
+    assert_eq!(r.obligations.iter().filter(|o| o.obligation.id() == "O-CODE-REQ").count(), 1, "one item: {}", check::render(&r));
+    assert_eq!(row_of(&r, "O-LLR-CODE", "LLR-1").0, &Outcome::Gap, "{}", check::render(&r));
+    let edges: Vec<_> = r.edges.iter().filter(|e| e.requirement == "LLR-1").collect();
+    assert!(!edges.is_empty() && edges.iter().all(|e| e.no_credit.is_some()), "{edges:?}");
+    let k9 = r.findings.iter().find(|f| f.code == "TR-K-09").unwrap_or_else(|| panic!("{}", check::render(&r)));
+    assert_eq!(
+        k9.message,
+        format!("the implements tag naming LLR-1 is not counted for src/sensor.h:3 in off.c:shared: {}", butterfly_model::placement::without_arm(3, 3)),
+        "the copy compiled without it"
+    );
+
+    // both units compiled with the arm
+    let mut both = ev.clone();
+    both.functions[1].compiled_arms = Some(vec![(3, 3)]);
+    let r = run_ev(&d, Profile::Development, &both);
+    assert_eq!(row_of(&r, "O-LLR-CODE", "LLR-1").0, &Outcome::Satisfied, "{}", check::render(&r));
+    assert!(!r.findings.iter().any(|f| f.code == "TR-K-09"), "{}", check::render(&r));
+}
+
+/// The tag review of 5c91c6e: a Rust generic's instances, a `:` in each
+/// name (the character constant `':'`), are each an item of their own --
+/// no `:` after the first `::` is a static's unit -- and a claim naming one
+/// names that one, in whichever order the evidence lists them.
+#[test]
+fn a_generics_instances_with_a_colon_in_their_names_are_items_apart() {
+    let names = ["probe::scale::<u8, ':'>", "probe::scale::<u32, ':'>", "probe::scale::<u16, 'x'>"];
+    let text = ["#[inline(never)]", "fn scale<T, const C: char>(x: usize) -> usize {", "    x + std::mem::size_of::<T>() /* @satisfies LLR-1 */", "}"];
+    let config = "[trace]\nlevel = \"C\"\ncode_link = \"both\"\n[trace.files]\nrecords = [\"*.yaml\"]\n";
+    for claimed in names {
+        for reversed in [false, true] {
+            let claim = format!("\"src/probe.rs::{claimed}\"");
+            let d = project(config, &[("r.yaml", &reqs(&[llr_claiming("LLR-1", &[&claim])]))]);
+            let mut order = names;
+            if reversed {
+                order.reverse();
+            }
+            let fns: Vec<(&str, &str, u32, u32)> = order.iter().map(|n| ("src/probe.rs", *n, 2, 4)).collect();
+            // each instance's region, as rustc gives it: from the brace
+            let ev = with_columns(evidence(&d, &[("src/probe.rs", &text)], &fns), &[Some((47, 2)); 3]);
+            let r = run_ev(&d, Profile::Development, &ev);
+            let what = format!("{claimed}, reversed {reversed}");
+            assert_eq!(r.obligations.iter().filter(|o| o.obligation.id() == "O-CODE-REQ").count(), 3, "{what}: {}", check::render(&r));
+            for n in names {
+                let want = if n == claimed { Outcome::Satisfied } else { Outcome::Gap };
+                assert_eq!(row_of(&r, "O-CODE-REQ", &format!("src/probe.rs::{n}")).0, &want, "{what}: {n}: {}", check::render(&r));
+            }
+            let e = r.edges.iter().find(|e| matches!(e.source, butterfly_trace::code::Source::Yaml { .. })).expect("the claim's edge");
+            match &e.resolution {
+                butterfly_trace::code::Resolution::Resolved { place } => assert_eq!(place.function, claimed, "{what}"),
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_header_is_found_whichever_line_the_coverage_starts_the_function_on() {
+    // Clang starts a C function at its brace, GCC at its name: the header
+    // above the declaration is the function's either way
+    let allman = ["/* @satisfies LLR-1 */", "int allman(int v)", "{", "    return v;", "}"];
+    assert_eq!(credited_every_way(&allman, (3, 5)), Some(true), "Clang");
+    assert_eq!(credited_every_way(&allman, (2, 5)), Some(true), "GCC");
+    let multi = ["/* @satisfies LLR-1 */", "int", "multi(", "    int x)", "{", "    return x;", "}"];
+    assert_eq!(credited_every_way(&multi, (5, 7)), Some(true), "Clang");
+    assert_eq!(credited_every_way(&multi, (3, 7)), Some(true), "GCC");
+    // a prototype in between is no declaration of it
+    let proto = ["/* @satisfies LLR-1 */", "int prototype_only(void);", "int f(void) { return 1; }"];
+    assert_eq!(credited_every_way(&proto, (3, 3)), Some(false));
+    // a byte order mark opening the file hides no header
+    let mut bom: Vec<String> = vec!["\u{FEFF}/* @satisfies LLR-1 */".into()];
+    bom.extend((0..29).map(|_| "// filler".to_string()));
+    bom.push("int near_bound(void) { return 1; }".into());
+    let bom: Vec<&str> = bom.iter().map(String::as_str).collect();
+    assert_eq!(credited_every_way(&bom, (31, 31)), Some(true));
+}
+
+/// Tag audit re-review, finding 6: a comment is white space between a
+/// directive's tokens, before its `#` or after it, over a line end too, so
+/// each of these opens a group as `#if 0` does, and the tag in it is
+/// compiled out with it.
+#[test]
+fn a_comment_in_a_directive_hides_no_group() {
+    let tail = ["/* @satisfies LLR-1 */", "#endif", "int f(void) {", "    return 0;", "}"];
+    for open in [&["# /* switch */ if 0"][..], &["/* c */ #if 0"], &["%: /* c */ if 0"], &["#/* a", "   b */ if 0"]] {
+        let text: Vec<&str> = open.iter().chain(&tail).copied().collect();
+        let n = open.len() as u32;
+        let r = llr_1_compiled(&text, (n + 3, n + 5), &[n + 3, n + 4]);
+        let (outcome, why) = row_of(&r, "O-LLR-CODE", "LLR-1");
+        assert_eq!(outcome, &Outcome::Gap, "{open:?}: {}", check::render(&r));
+        assert!(why.contains(&format!("(line {}) that holds no code the build compiled", n + 1)), "{open:?}: {why}");
+        assert!(r.findings.iter().any(|f| f.code == "TR-K-09"), "{open:?}: {}", check::render(&r));
+    }
+    // an #ifdef and an #else written with comments around them: the tag in
+    // the arm that shows nothing compiled credits nothing ...
+    let dead = ["/* c */ # /* d */ ifdef FEATURE", "/* @satisfies LLR-1 */", "# /* e */ else /* f */", "int f(void) { return 1; }", "# /* g */ endif"];
+    assert_eq!(row_of(&llr_1_compiled(&dead, (4, 4), &[4]), "O-LLR-CODE", "LLR-1").0, &Outcome::Gap);
+    // ... and one in the arm the build compiled still does
+    let live = ["#ifdef FEATURE", "int g(void) { return 0; }", "# /* e */ else /* f */", "/* @satisfies LLR-1 */", "int f(void) { return 1; }", "#endif"];
+    assert_eq!(row_of(&llr_1_compiled(&live, (5, 5), &[5]), "O-LLR-CODE", "LLR-1").0, &Outcome::Satisfied);
+}
+
+/// Tag audit re-review, finding 5: a declaration ends at its `;`. A tag in
+/// a prototype written beside a definition, on its line or over two, is the
+/// prototype's, whether the coverage starts the definition at its brace
+/// (Clang, with columns) or at its name (GCC, without); a tag in the
+/// definition's own parameters is the definition's.
+#[test]
+fn a_tag_in_a_prototype_beside_a_definition_is_not_the_definitions() {
+    let d = project(&toml("C"), &[("r.yaml", &reqs(&[llr_claiming("LLR-1", &[])]))]);
+    // the definition `innocent` is on the text's last line
+    let credited = |text: &[&str]| -> [bool; 2] {
+        let last = text.len() as u32;
+        let fns = [("src/a.c", "innocent", last, last)];
+        let l = text[text.len() - 1];
+        let clang = with_columns(evidence(&d, &[("src/a.c", text)], &fns), &[Some((col(l, "{"), col(l, "}") + 1))]);
+        let gcc = evidence(&d, &[("src/a.c", text)], &fns);
+        [clang, gcc].map(|ev| row_of(&run_ev(&d, Profile::Development, &ev), "O-LLR-CODE", "LLR-1").0 == &Outcome::Satisfied)
+    };
+    assert_eq!(credited(&["int declared_only(int /* @satisfies LLR-1 */ value); int innocent(void) { return 7; }"]), [false; 2]);
+    assert_eq!(credited(&["int declared_only(int /* @satisfies LLR-1 */", "                  value); int innocent(void) { return 7; }"]), [false; 2]);
+    // a header above a line a prototype opens is the prototype's
+    assert_eq!(credited(&["/* @satisfies LLR-1 */", "int declared_only(int value); int innocent(void) { return 7; }"]), [false; 2]);
+    // a header above a line ending a prototype, the definition below it
+    assert_eq!(credited(&["int declared_only(int /* @satisfies LLR-1 */", "    value); int", "innocent(void) { return 7; }"]), [false; 2]);
+    // the controls: the definition's own parameter, and the prototype gone
+    assert_eq!(credited(&["int declared_only(int value); int innocent(int /* @satisfies LLR-1 */ v) { return v; }"]), [true; 2]);
+    assert_eq!(credited(&["int declared_only(int value); /* @satisfies LLR-1 */ int innocent(void) { return 7; }"]), [true; 2]);
+    assert_eq!(credited(&["/* @satisfies LLR-1 */", "int innocent(void) { return 7; }"]), [true; 2]);
+}
+
+/// Tag audit re-review, finding 7: an implements pattern that takes the
+/// text of a verifies tag too credits nothing with it, since it may be a
+/// test citing the requirement: TR-K-10, and the verifies tag stands. Two
+/// tags written apart keep each its role.
+#[test]
+fn a_tag_both_roles_match_is_a_verifies_tag_only() {
+    let cfg = format!("{}\n[trace.tags]\nimplements = ['(LLR-[0-9]+)']\n", toml("C"));
+    let d = project(&cfg, &[("r.yaml", &reqs(&[llr_claiming("LLR-1", &[])]))]);
+    let run = |text: &[&str], at: (u32, u32)| run_ev(&d, Profile::Development, &evidence(&d, &[("src/a.c", text)], &[("src/a.c", "f", at.0, at.1)]));
+    let r = run(&["int f(void) {", "    return 7; /* @verifies LLR-1 */", "}"], (1, 3));
+    assert_eq!(row_of(&r, "O-LLR-CODE", "LLR-1").0, &Outcome::Gap, "{}", check::render(&r));
+    let k = r.findings.iter().find(|f| f.code == "TR-K-10").unwrap_or_else(|| panic!("{}", check::render(&r)));
+    assert!(
+        // a tag in the body, in header scope, claims its line, and is named so
+        k.message.starts_with("the implements tag naming LLR-1 is not counted for src/a.c:2: the implements pattern `(LLR-[0-9]+)` and the verifies pattern `@verifies"),
+        "{}",
+        k.message
+    );
+    assert_eq!((k.file.as_deref(), k.line), (Some("src/a.c"), Some(2)));
+    assert!(r.edges.iter().any(|e| e.requirement == "LLR-1" && e.role == Role::Verifies && e.no_credit.is_none()), "the citation stands");
+    // an implements tag written apart from it still counts
+    let r = run(&["/* LLR-1 */", "int f(void) {", "    return 7; /* @verifies LLR-1 */", "}"], (2, 4));
+    assert_eq!(row_of(&r, "O-LLR-CODE", "LLR-1").0, &Outcome::Satisfied, "{}", check::render(&r));
+    assert_eq!(r.findings.iter().filter(|f| f.code == "TR-K-10").count(), 1, "only the shared text: {}", check::render(&r));
 }

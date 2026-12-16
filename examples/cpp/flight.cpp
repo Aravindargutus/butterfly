@@ -19,8 +19,8 @@
 
 namespace flight {
 
-/* @satisfies LLR-ALT-001 */
-int32_t clamp_altitude(int32_t alt, int32_t lo, int32_t hi) {
+int32_t clamp_altitude(int32_t alt, int32_t lo, int32_t hi)
+/* @satisfies LLR-ALT-001 */ {
     if (alt < lo) {
         return lo;
     }
@@ -30,16 +30,16 @@ int32_t clamp_altitude(int32_t alt, int32_t lo, int32_t hi) {
     return alt;
 }
 
-/* @satisfies LLR-MODE-002 : one decision, three conditions */
-bool mode_permits_engage(bool gear_down, bool speed_ok, bool wow) {
+bool mode_permits_engage(bool gear_down, bool speed_ok, bool wow)
+/* @satisfies LLR-MODE-002 : one decision, three conditions */ {
     if ((gear_down && speed_ok) || wow) {
         return true;
     }
     return false;
 }
 
-/* @satisfies LLR-DISP-003 */
-const char *phase_name(uint8_t phase) {
+const char *phase_name(uint8_t phase)
+/* @satisfies LLR-DISP-003 */ {
     switch (phase) {
     case 0: return "TAXI";
     case 1: return "TAKEOFF";
@@ -51,8 +51,8 @@ const char *phase_name(uint8_t phase) {
     }
 }
 
-/* @satisfies LLR-CRC-004 */
-uint32_t checksum(const uint8_t *buf, uint32_t len) {
+uint32_t checksum(const uint8_t *buf, uint32_t len)
+/* @satisfies LLR-CRC-004 */ {
     uint32_t acc = 0;
     for (uint32_t i = 0; i < len; i++) {
         acc = (acc << 3) ^ buf[i];
@@ -63,10 +63,10 @@ uint32_t checksum(const uint8_t *buf, uint32_t len) {
     return acc;
 }
 
-/* @satisfies LLR-SAT-005 : one template, instantiated for two types.
-   llvm-cov emits a coverage record per instantiation; each is its own function. */
+/* One template, instantiated for two types: llvm-cov emits a coverage
+   record per instantiation, and each is its own function. */
 template <typename T>
-T saturating_add(T a, T b, T limit) {
+T saturating_add(T a, T b, T limit) /* @satisfies LLR-SAT-005 */ {
     T sum = static_cast<T>(a + b);
     if (sum > limit) {
         return limit;
@@ -92,8 +92,8 @@ static const HardLimit HARD;
 static const SoftLimit SOFT;
 static const Limiter *const LIMITERS[] = { &HARD, &SOFT };
 
-/* @satisfies LLR-LIM-006 */
-int32_t limit_with(uint8_t which, int32_t v) {
+int32_t limit_with(uint8_t which, int32_t v)
+/* @satisfies LLR-LIM-006 */ {
     return LIMITERS[which]->apply(v);
 }
 

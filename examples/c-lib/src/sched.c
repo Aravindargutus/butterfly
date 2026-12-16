@@ -31,8 +31,8 @@ static int32_t task_trim(int32_t delta) {
  * the table, so they are NOT dead code. */
 static const task_fn TASKS[SCHED_TASKS] = { task_climb, task_hold, task_trim };
 
-/* @satisfies LLR-SCHED-040 : dispatch through a task table */
-int32_t sched_run(int idx, int32_t arg) {
+int32_t sched_run(int idx, int32_t arg)
+/* @satisfies LLR-SCHED-040 : dispatch through a task table */ {
     if (idx < 0 || idx >= SCHED_TASKS) {
         state_raise_fault(0x2u);
         return -1;
@@ -41,7 +41,7 @@ int32_t sched_run(int idx, int32_t arg) {
     return TASKS[idx](arg);   /* indirect call: an indirect-branch gap */
 }
 
-/* @satisfies LLR-SCHED-041 */
-uint32_t sched_dispatches(void) {
+uint32_t sched_dispatches(void)
+/* @satisfies LLR-SCHED-041 */ {
     return s_dispatches;
 }

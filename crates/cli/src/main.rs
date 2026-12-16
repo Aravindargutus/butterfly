@@ -1216,7 +1216,7 @@ fn main() -> Result<()> {
                 let missing = ev
                     .functions
                     .iter()
-                    .flat_map(|f| f.requirements.iter().chain(f.line_requirements.values().flatten()))
+                    .flat_map(|f| f.requirements.iter().chain(f.line_requirements.values().flatten()).chain(&f.verifies).chain(f.line_verifies.values().flatten()))
                     .collect::<std::collections::BTreeSet<_>>()
                     .into_iter()
                     .filter(|id| q.get(id).is_none())
@@ -1978,6 +1978,9 @@ fn main() -> Result<()> {
             if ev.test_results.as_ref().is_some_and(|r| !r.is_bound()) {
                 eprintln!("note       the Monarch results are not bound to this build, so their verdicts were not used");
             }
+            for n in &rep.notes {
+                eprintln!("note       {n}");
+            }
             // What could not be checked, claim by claim. The note above says
             // it of the *evidence*; this says it of the *claims*, which is
             // the part that decides whether a requirement may be called
@@ -2388,6 +2391,21 @@ fn print_summary_with(ev: &butterfly_model::Evidence, res: &butterfly_model::Res
             }
             if !m.functions_without_requirement.is_empty() {
                 eprintln!("           {} function(s) carry no requirement tag (extraneous, or untagged)", m.functions_without_requirement.len());
+            }
+        }
+        if let Some(c) = ev.tag_caveat() {
+            eprintln!("caveat     {c}");
+        }
+        // a tag kept, and counted for nothing, is said: never dropped in silence
+        if !ev.tag_notes.is_empty() {
+            eprintln!("tags       {} requirement tag(s) count for no function:", ev.tag_notes.len());
+            for n in ev.tag_notes.iter().take(5) {
+                let file = ev.files.get(n.file_id).map(|f| f.display.as_str()).unwrap_or("?");
+                let column = n.column.map_or_else(String::new, |col| format!(":{col}"));
+                eprintln!("           {file}:{}{column} {} {} — {}", n.line, n.role, n.requirement, n.why);
+            }
+            if ev.tag_notes.len() > 5 {
+                eprintln!("           … and {} more (tagNotes in the evidence)", ev.tag_notes.len() - 5);
             }
         }
     }

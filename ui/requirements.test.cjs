@@ -110,3 +110,42 @@ test('variant reset before queued fetch does not access a cleared pending batch'
   assert.equal(run('REQ.has("OLD")'), false);
   assert.equal(run('REQ.has("NEW")'), true);
 });
+
+// Tag audit, finding 7: evidence an older ingest read kept no tag's role.
+// The viewer says so in the words crates/model/src/lib.rs uses
+// (OLDER_TAGS, Evidence::tag_caveat), from the same reader number; and of
+// an earlier version of the comment reader (EARLIER_TAGS) and a newer one
+// (NEWER_TAGS) in theirs (the tag audit's re-review of 9ebce70).
+test('tags an older ingest read are caveated in the model\'s words; verifies chips say what they are', () => {
+  const { context } = setup(() => ({}));
+  const rust = fs.readFileSync(`${__dirname}/../crates/model/src/lib.rs`, 'utf8');
+  const said = name => rust.match(new RegExp(`pub const ${name}: &str = "([^"]+)";`))[1];
+  const [words, earlier, newer] = ['OLDER_TAGS', 'EARLIER_TAGS', 'NEWER_TAGS'].map(said);
+  const reader = +rust.match(/pub const TAG_READER: u32 = (\d+);/)[1];
+  assert.equal(vm.runInContext('TAG_READER', context), reader, 'one reader number');
+  const { tagCaveat, VERIFIES_CHIP } = vm.runInContext('({ tagCaveat, VERIFIES_CHIP })', context);
+  const ev = (tagReader, f) => ({ provenance: tagReader === undefined ? {} : { tagReader }, functions: [f] });
+  const tagged = { requirements: ['LLR-1'], lineRequirements: {} };
+  assert.equal(tagCaveat(ev(undefined, tagged)), words);
+  assert.equal(tagCaveat(ev(0, { requirements: [], lineRequirements: { 3: ['LLR-1'] } })), words);
+  assert.equal(tagCaveat(ev(reader - 1, { requirements: [], lineRequirements: { 3: ['LLR-1'] } })), earlier);
+  assert.equal(tagCaveat(ev(reader + 1, tagged)), newer);
+  assert.equal(tagCaveat(ev(reader, tagged)), null, 'read by the current reader');
+  assert.equal(tagCaveat(ev(undefined, { requirements: [], lineRequirements: {} })), null, 'no tag to caveat');
+  for (const citation of [{ verifies: ['LLR-1'] }, { lineVerifies: { 3: ['LLR-1'] } }]) {
+    for (const [version, expected] of [[undefined, words], [reader - 1, earlier], [reader, null], [reader + 1, newer]]) {
+      assert.equal(tagCaveat(ev(version, citation)), expected, 'evidence with only a verification citation');
+    }
+  }
+  // Replay genuine false credits saved by readers 7 through 12.
+  for (const [r, saved] of [[7, 'inline'], [7, 'depth'], [8, 'include'], [8, 'paste'], [9, 'name'], [9, 'discard'], [9, 'trigraph'], [10, 'chain'], [11, 'brace'], [12, 'conditional']]) {
+    const file = JSON.parse(fs.readFileSync(`${__dirname}/../crates/cli/tests/fixtures/tag-reader-${r}/${saved}/reader-${r}-evidence.json`, 'utf8'));
+    assert.equal(file.provenance.tagReader, r, saved);
+    assert.deepEqual(file.functions.find(f => f.name === 'innocent').requirements, ['LLR-CHECK'], `${saved}: the false credit`);
+    assert.equal(tagCaveat(file), earlier, saved);
+  }
+  const chip = vm.runInContext('reqChip', context)('LLR-V', VERIFIES_CHIP);
+  assert.equal(chip.attrs['data-role'], 'verifies');
+  assert.match(chip.attrs['aria-label'], /^verifies tag citing requirement LLR-V/);
+  assert.match(chip.attrs.title, /implements nothing/);
+});

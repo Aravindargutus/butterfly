@@ -12,13 +12,15 @@
 //! Field naming is `camelCase` in JSON.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub mod claimcheck;
+pub mod comments;
 pub mod limits;
 pub mod monarch;
 pub mod nesting;
 pub mod object_mcdc;
+pub mod placement;
 pub mod reqmatrix;
 pub mod reqtext;
 pub mod resolutions;
@@ -53,6 +55,12 @@ pub struct Evidence {
     /// the tags alone (#42).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requirements_universe: Vec<String>,
+    /// The requirement tags read from the source that count for no
+    /// function, each with why ([`TagNote`]). Kept so that a tag is never
+    /// dropped in silence. Empty in evidence whose tags an older reader
+    /// read ([`Provenance::tag_reader`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tag_notes: Vec<TagNote>,
     /// Every text symbol in the analysed image (covered or not).
     #[serde(default)]
     pub symbols: Vec<Symbol>,
@@ -784,12 +792,167 @@ pub struct Provenance {
     /// -- it never reads as clean.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_revision: Option<revision::SourceRevision>,
+    /// Which reader read the requirement tags: [`TAG_READER`] for the
+    /// comment reader and placement the trace uses, which keeps each tag's
+    /// role; 0, in evidence written before it was recorded, for the line
+    /// reader before it. That one took a tag from a string, could place one
+    /// on a neighbouring function or carry one out of compiled-out code, and
+    /// filed verifies tags as implementations. Reader 2, the comment reader
+    /// before the tag audit's re-reviews, could still place a tag on a
+    /// function it was not written for (from a prototype beside it, a macro's
+    /// arguments, or a conditional arm the function is not compiled with)
+    /// and count as an implementation a tag a verifies pattern also took.
+    /// Reader 3 could credit a tag in a conditional arm of a function's body
+    /// to a copy compiled without that arm, and a tag inside a declaration a
+    /// macro ends to the function after it. Reader 4 could take a gcov
+    /// function's extent for code on each of its lines, and so credit a tag
+    /// in an arm GCC compiled out; and could give the function after a
+    /// declaration a macro ends a tag written in that declaration, where the
+    /// macro took the next declaration's type with it (`int x /* tag */ END
+    /// f(void)`, `END` being `; int`). Reader 5 could give a function a tag
+    /// before a macro beside its type that holds another declaration whole
+    /// (`int /* tag */ DECLS f(void)`, `DECLS` being `x; int`; `PREV int
+    /// f(void)`, `PREV` being `int x;`), and under gcov, a tag on a line one
+    /// unit's two functions both hold to the one gcov named for it. Reader 6
+    /// kept a definition a file makes across an `#include` or a
+    /// `#pragma pop_macro` that may change it, read a `;` in a string in a
+    /// macro's replacement as the end of a declaration, and read a
+    /// directive whose name runs on over a line splice (`#el\` `se`) as
+    /// another, misplacing the arms of its group. Reader 7 read a keyword
+    /// or calling convention a file defines as a macro (`#define inline
+    /// unrelated; int`) as the keyword, and a macro past 16 aliases deep as
+    /// a name that could pass for a type, so could give a function a tag
+    /// written in the declaration before it; and read an invocation of a
+    /// function-like macro the file defines as an unknown name, so dropped
+    /// a tag after one that defines a whole function. Reader 8 took a word
+    /// an `#include` before it may have made a macro as written (`inline`,
+    /// `__stdcall`, a return type's name), and read the words either side
+    /// of a `##` in a macro's replacement apart (`unsigned ## long`), so
+    /// could give a function a tag written in the declaration before it.
+    /// Reader 9 trusted apparent function names and type keywords after
+    /// an include, missed discarded arguments of opaque macros and
+    /// misread token pasting written with trigraphs.
+    /// Reader 10 could credit a discarded argument in a body or long
+    /// declaration, miss a split or escaped macro name, lose a possible
+    /// call across expansions, or pass a header tag through an include.
+    /// What evidence any other reader read says implements a requirement is
+    /// not established; nor is what a reader newer than this build knows
+    /// says ([`Provenance::tags_trusted`]). Not written when 0, so a
+    /// document that never had it reads and writes back unchanged.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tag_reader: u32,
+    /// How the host ingest ran on spells a path ([`PathSyntax`]). Ingest
+    /// opened every analysed file there, at the path the coverage recorded
+    /// for it, read as that host reads a path, and embedded what it read:
+    /// the text, and the tags in it, are the file that path names there.
+    /// `None` in evidence written before it was recorded, where how the
+    /// recorded paths were read is not established (the claims check reads
+    /// a claim both ways).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_syntax: Option<PathSyntax>,
     /// Human-readable caveats the viewer must show (e.g. "object coverage is
     /// projected from source coverage, not measured").
     pub caveats: Vec<String>,
 }
 
+/// How a host spells a path ([`Provenance::path_syntax`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PathSyntax {
+    /// Only `/` separates directories, and a path is absolute from `/`; a
+    /// `\`, or a leading `C:`, is part of a name.
+    Posix,
+    /// `\` and `/` both separate directories, and a path is absolute from a
+    /// drive (`C:\`), a share (`\\host`) or a root.
+    Windows,
+}
+
+impl PathSyntax {
+    /// The syntax of the host this build runs on.
+    pub fn host() -> Self {
+        if cfg!(windows) {
+            PathSyntax::Windows
+        } else {
+            PathSyntax::Posix
+        }
+    }
+}
+
+/// The tag reader ingest uses now ([`Provenance::tag_reader`]).
+pub const TAG_READER: u32 = 13;
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// What a reader is told of tags an earlier version of the comment reader
+/// read: a [`Provenance::tag_reader`] above 0 and below [`TAG_READER`]
+/// ([`Evidence::tag_caveat`]).
+pub const EARLIER_TAGS: &str = "the requirement tags were read by an earlier version of ingest's tag reader, which could place a tag on a function it was not written for -- from a prototype beside it, from a macro's arguments or a declaration a macro ends, from a block of code that closes before it, or from a conditional arm the function is not compiled with, in its header or its body -- widen a tag in a body whose brace a macro makes to the whole function, and count as an implementation a tag a verifies pattern also took; re-run ingest before relying on what they say implements a requirement";
+
+/// What a reader is told of tags a newer tag reader than this build knows
+/// read: a [`Provenance::tag_reader`] above [`TAG_READER`]
+/// ([`Evidence::tag_caveat`]).
+pub const NEWER_TAGS: &str = "the requirement tags were read by a newer tag reader than this butterfly knows, so what they say implements a requirement is not established here; read this evidence with the butterfly that wrote it, or re-run ingest with this one";
+
+/// What a reader is told of tags an older ingest read ([`Evidence::tag_caveat`]).
+pub const OLDER_TAGS: &str = "the requirement tags were read by an older ingest, which kept no tag's role -- verifies tags are counted as implementations -- and could take a tag from a string, from compiled-out code or from a neighbouring function; re-run ingest before relying on what they say implements a requirement";
+
+impl Evidence {
+    /// The caveat a reader of this evidence's requirement tags needs, where
+    /// any function carries one and this build's reader did not read them:
+    /// [`OLDER_TAGS`] for the line reader, [`EARLIER_TAGS`] for an earlier
+    /// version of the comment reader, [`NEWER_TAGS`] for a reader this build
+    /// does not know; `None` otherwise.
+    pub fn tag_caveat(&self) -> Option<&'static str> {
+        let tagged = self.functions.iter().any(|f| !f.requirements.is_empty() || !f.line_requirements.is_empty() || !f.verifies.is_empty() || !f.line_verifies.is_empty());
+        if !tagged {
+            return None;
+        }
+        match self.provenance.tag_reader {
+            TAG_READER => None,
+            0 => Some(OLDER_TAGS),
+            r if r < TAG_READER => Some(EARLIER_TAGS),
+            _ => Some(NEWER_TAGS),
+        }
+    }
+}
+
+/// A requirement tag read from the source that counts for no function.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagNote {
+    pub file_id: usize,
+    /// Where the tag starts.
+    pub line: u32,
+    /// One-based byte column. Older readers stored only the line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<u32>,
+    /// What it names.
+    pub requirement: String,
+    /// `implements` or `verifies`.
+    pub role: String,
+    /// The functions it would have been on, or may be on.
+    pub functions: Vec<usize>,
+    /// Why it counts for none of them.
+    pub why: String,
+    /// It is in a comment only some of the ways its file may be read, so
+    /// it may be no tag at all: its ID is not checked either. A tag every
+    /// reading finds is checked against the requirements whether or not it
+    /// counts for a function.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disputed: bool,
+}
+
 impl Provenance {
+    /// Were the tags read by this build's reader, so that what they say
+    /// implements a requirement, and where, can be taken as read? Not by an
+    /// earlier one, whose placement this one corrects, nor by a newer one,
+    /// whose this one does not know.
+    pub fn tags_trusted(&self) -> bool {
+        self.tag_reader == TAG_READER
+    }
+
     /// The tool's build, for a report line or a banner: `commit <id>, clean
     /// tree` / `tree modified at build` / `tree state unknown`, `commit
     /// unknown` when the build could not establish it, and `commit not
@@ -953,8 +1116,10 @@ pub struct Function {
     /// instantiated for several types) were merged into this entry.
     #[serde(default = "one")]
     pub instantiations: u32,
-    /// Requirement tags found in the comment block above the function
-    /// (`@satisfies X`, `@verifies X`).
+    /// The requirements the function implements by its tags: implements
+    /// tags (`@satisfies X`) above it, and in its declaration. In evidence an
+    /// older reader read ([`Provenance::tag_reader`] below
+    /// [`TAG_READER`]) verifies tags are here too.
     pub requirements: Vec<String>,
     /// Ids of the tests that entered this function. Empty when no per-test
     /// exports were given, which is not the same as "no test covers it".
@@ -965,6 +1130,14 @@ pub struct Function {
     /// them.
     #[serde(default)]
     pub line_requirements: BTreeMap<u32, Vec<String>>,
+    /// Verifies tags (`@verifies X`) above the function: it cites the
+    /// requirements it verifies, as a test does, and implements none of
+    /// them. Nothing that asks what implements a requirement reads these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verifies: Vec<String>,
+    /// Verifies tags on lines of the body (line -> tags).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub line_verifies: BTreeMap<u32, Vec<String>>,
     pub lines_total: usize,
     pub lines_covered: usize,
     pub branches: Vec<Branch>,
@@ -1019,6 +1192,19 @@ pub struct Function {
     /// every other function.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_lines: Option<Vec<Option<u64>>>,
+    /// The arms of the preprocessor's conditional groups inside the
+    /// function's lines (`#if`, `#ifdef`, `#else` and their kin, each as its
+    /// first and last line) that the evidence shows it was compiled with:
+    /// its own coverage records hold code there -- every one of them, where
+    /// several were merged into it -- or, where it has none, the file's
+    /// lines do and no other function spans the arm. A tag in an arm inside
+    /// its lines that is not here counts for nothing on it: the build
+    /// compiled it without that arm (one body in a header two units compile
+    /// with opposite `#if`s), or nothing shows that it did not (BF-TAGS-002).
+    /// Absent where its lines hold no arm, and in evidence an earlier tag
+    /// reader made ([`Provenance::tag_reader`]), which did not record them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiled_arms: Option<Vec<(u32, u32)>>,
     /// Covered functions called in the source but absent from the object
     /// code (neither a call nor an inline): (name, function id, line).
     #[serde(default)]
@@ -1087,6 +1273,8 @@ impl Default for Function {
             requirements: Vec::new(),
             tests: Vec::new(),
             line_requirements: BTreeMap::new(),
+            verifies: Vec::new(),
+            line_verifies: BTreeMap::new(),
             lines_total: 0,
             lines_covered: 0,
             branches: Vec::new(),
@@ -1103,6 +1291,7 @@ impl Default for Function {
             constructs: BTreeMap::new(),
             inlined: Vec::new(),
             own_lines: None,
+            compiled_arms: None,
             col_start: None,
             col_end: None,
             folded_calls: Vec::new(),
@@ -2899,7 +3088,21 @@ impl Evidence {
         let (mut fx, mut bt, mut bc, mut dt, mut dm, mut ct, mut cc) = (0usize, 0, 0, 0, 0, 0, 0);
         let (mut it, mut ipc, mut ipu, mut iu, mut gaps) = (0usize, 0, 0, 0, 0);
         let mut unrecorded = 0usize;
-        for f in &self.functions {
+        // the copies of each source range that carry their own counts, by
+        // position: what a copy's line the file holds no code on may be
+        // checked against, once, however many copies share a range
+        type Copies<'a> = BTreeMap<(usize, u32, u32), Vec<(usize, &'a [Option<u64>])>>;
+        let mut copies: Copies = BTreeMap::new();
+        // per file, the arms of its conditional groups and their spans: read
+        // once, where a copy's line needs them
+        type Arms = (Vec<(u32, u32)>, BTreeMap<(u32, u32), (u32, u32)>);
+        let mut arms_of_file: HashMap<usize, Arms> = HashMap::new();
+        for (fi, f) in self.functions.iter().enumerate() {
+            if let Some(o) = &f.own_lines {
+                copies.entry((f.file_id, f.line_start, f.line_end)).or_default().push((fi, o.as_slice()));
+            }
+        }
+        for (fi, f) in self.functions.iter().enumerate() {
             // Function.lines_total/lines_covered are caches gate::regressions()
             // reads per function (regression-function). Derive them from the
             // file's line records over the function's range -- ingest's own
@@ -2939,14 +3142,61 @@ impl Evidence {
                 // from its own counts, and those are bound to the file's --
                 // a line a copy ran ran in the file, and a line a copy can
                 // execute is executable there. The file's lines are the sum
-                // over the copies, so neither can be exceeded (#276).
+                // over the copies, so neither can be exceeded (#276) --
+                // except on a line another copy compiled out. One text
+                // compiled twice with opposite `#if`s gives each copy the
+                // other's arm as a skipped region, and llvm-cov's file view
+                // reads a line any copy skipped as no code, whatever another
+                // copy compiled there: the file says nothing of such a line,
+                // and the copy's own count stands. Only where the evidence
+                // shows the copy could hold code there (BF-TAGS-002): the
+                // line lies in an arm of a conditional group the copy was
+                // compiled with, as its compiledArms say -- or on a line of
+                // the directive opening or closing that arm, which Clang
+                // counts as the copy's: every line of it, its continuations
+                // and a comment it runs on over (`Read::arm_spans`, the tag
+                // review of 5c91c6e) -- in no arm of the body the copy was
+                // compiled without, and another copy of the range was
+                // compiled without the arm and holds no code on the line. An
+                // empty line in another copy is not enough: a line under
+                // `#if 0` is empty in every copy, and no copy holds its code
+                // (the tag re-review of c6d2957).
                 let span = (f.line_end - f.line_start) as usize + 1;
                 if own.len() != span {
                     return Err(format!("function `{}` carries {} own line counts for lines {}-{}, which is {span} line(s)", f.name, own.len(), f.line_start, f.line_end));
                 }
+                let others = copies.get(&(f.file_id, f.line_start, f.line_end)).map_or(&[][..], Vec::as_slice);
+                let arms_of = |g: usize| self.functions[g].compiled_arms.as_deref();
+                let mine = arms_of(fi).unwrap_or_default();
+                // the arms of the body, as its text has them: read only where
+                // a line needs them
+                let unsaid = own
+                    .iter()
+                    .enumerate()
+                    .any(|(k, c)| c.is_some() && (f.line_start as usize + k).checked_sub(1).and_then(|i| file.lines.get(i)).is_some_and(|l| l.count.is_none()));
+                let read: Option<&Arms> = (unsaid && !mine.is_empty()).then(|| {
+                    &*arms_of_file.entry(f.file_id).or_insert_with(|| {
+                        let r = crate::comments::read(&file.text, &[]);
+                        (r.arms, r.arm_spans)
+                    })
+                });
+                let body: Vec<(u32, u32)> = read.map(|(arms, _)| arms.iter().copied().filter(|&(a, z)| f.line_start <= a && z <= f.line_end).collect()).unwrap_or_default();
+                // an arm with its directives' lines; one the text does not
+                // have, its own lines alone
+                let spanned = |arm: (u32, u32)| read.and_then(|(_, spans)| spans.get(&arm).copied()).unwrap_or(arm);
+                let compiled_apart = |k: usize, line: u32| {
+                    !body.iter().any(|arm| arm.0 <= line && line <= arm.1 && !mine.contains(arm))
+                        && mine
+                            .iter()
+                            .filter(|&&arm| spanned(arm).0 <= line && line <= spanned(arm).1)
+                            .any(|arm| others.iter().any(|&(g, o)| g != fi && o.len() == span && o[k].is_none() && arms_of(g).is_some_and(|their| !their.contains(arm))))
+                };
                 for (k, c) in own.iter().enumerate() {
                     let line = f.line_start as usize + k;
                     let in_file = file.lines.get(line - 1).and_then(|l| l.count);
+                    if in_file.is_none() && c.is_some() && compiled_apart(k, u32::try_from(line).unwrap_or(u32::MAX)) {
+                        continue;
+                    }
                     if (c.is_some() && in_file.is_none()) || (matches!(c, Some(n) if *n > 0) && !matches!(in_file, Some(n) if n > 0)) {
                         return Err(format!(
                             "function `{}` says line {line} {} but its file's line records say {}: a function's own counts cannot exceed the file's",
@@ -3160,6 +3410,7 @@ mod tests {
             // and has to agree that it lives in this file (#11)
             tests: Vec::new(),
             requirements_universe: Vec::new(),
+            tag_notes: Vec::new(),
             // line 1 is executable and covered, so the function's own line
             // counters must say so (the per-function derivation checks them)
             functions: vec![Function { id: 0, name: "f".into(), file_id: 0, line_start: 1, line_end: 1, lines_total: 1, lines_covered: 1, ..Default::default() }],
@@ -3192,6 +3443,8 @@ mod tests {
             tests: Vec::new(),
             requirements: vec![],
             line_requirements: BTreeMap::new(),
+            verifies: vec![],
+            line_verifies: BTreeMap::new(),
             lines_total: 1,
             lines_covered: 1,
             branches: vec![],
@@ -3207,6 +3460,7 @@ mod tests {
             constructs: BTreeMap::new(),
             inlined: vec![],
             own_lines: None,
+            compiled_arms: None,
             col_start: None,
             col_end: None,
             folded_calls: vec![],
@@ -3421,6 +3675,183 @@ mod tests {
         let mut e = ev.clone();
         e.functions[1].own_lines = Some(vec![Some(1)]);
         assert!(e.check_summary_derivation().unwrap_err().contains("own line counts"));
+    }
+
+    /// Tag re-review of 6d2f071, P2: one header body compiled by two units
+    /// with opposite `#if`s, as examples/c-tags' `arm_body_shared` is. Each
+    /// copy's records skip the other's arm, and llvm-cov's file view reads
+    /// a line either copy skipped as no code, so the file holds none on
+    /// either arm. A copy's own count there stands where another copy of
+    /// the range has no code on the line; where none has, or where the file
+    /// says the line is code that ran no times, it is refused as before.
+    #[test]
+    fn a_line_another_copy_compiled_out_does_not_bound_a_copys_own_count() {
+        let mut ev = tiny();
+        ev.files[0].text = ["static int shared(int x) {", "#if ON", "  x += 2;", "#else", "  x += 4;", "#endif", "  return x; }"].map(String::from).to_vec();
+        // the file view: both arms no code, as llvm-cov reads them
+        let file = |lines: [Option<u64>; 7]| lines.map(|count| LineCov { count }).to_vec();
+        ev.files[0].lines = file([Some(2), None, None, None, None, None, Some(2)]);
+        (ev.files[0].lines_total, ev.files[0].lines_covered) = (2, 2);
+        // each copy with the arm it was compiled with, as ingest records it
+        let copy = |id: usize, name: &str, own: [Option<u64>; 7]| Function {
+            id,
+            name: name.into(),
+            file_id: 0,
+            line_start: 1,
+            line_end: 7,
+            lines_total: own.iter().filter(|c| c.is_some()).count(),
+            lines_covered: own.iter().filter(|c| matches!(c, Some(n) if *n > 0)).count(),
+            own_lines: Some(own.to_vec()),
+            compiled_arms: Some(if name.starts_with("on") { vec![(3, 3)] } else { vec![(5, 5)] }),
+            ..Default::default()
+        };
+        // Clang's own counts: each copy's arm, and the directive it shares
+        // no skipped region with
+        let on = [Some(1), Some(1), Some(1), None, None, None, Some(1)];
+        let off = [Some(1), None, None, None, Some(1), Some(1), Some(1)];
+        ev.functions = vec![copy(0, "on.c:shared", on), copy(1, "off.c:shared", off)];
+        ev.files[0].function_ids = vec![0, 1];
+        ev.summary = Summary { files: 1, functions: 2, lines_total: 2, lines_covered: 2, ..Default::default() };
+        assert!(ev.check_summary_derivation().is_ok(), "{:?}", ev.check_summary_derivation());
+
+        // a line no other copy compiled out: the file's word stands
+        let mut e = ev.clone();
+        e.functions[1] = copy(1, "off.c:shared", [Some(1), Some(1), None, None, Some(1), Some(1), Some(1)]);
+        let err = e.check_summary_derivation().unwrap_err();
+        assert!(err.contains("`on.c:shared` says line 2 ran") || err.contains("`off.c:shared` says line 2 ran"), "{err}");
+        // one copy alone, with no other to have compiled the line out
+        let mut e = ev.clone();
+        e.functions.truncate(1);
+        e.files[0].function_ids = vec![0];
+        e.summary.functions = 1;
+        assert!(e.check_summary_derivation().unwrap_err().contains("line 2"));
+        // code the file says ran no times cannot have run in a copy
+        let mut e = ev.clone();
+        e.files[0].lines = file([Some(2), None, Some(0), None, None, None, Some(2)]);
+        (e.files[0].lines_total, e.summary.lines_total) = (3, 3);
+        assert!(e.check_summary_derivation().unwrap_err().contains("says line 3 ran but its file's line records say it ran 0 time(s)"));
+        // nor stand where neither copy records the arm it was compiled with
+        let mut e = ev.clone();
+        for f in &mut e.functions {
+            f.compiled_arms = None;
+        }
+        assert!(e.check_summary_derivation().unwrap_err().contains("says line 2 ran"));
+        // nor where the other copy records the same arm
+        let mut e = ev.clone();
+        e.functions[1].compiled_arms = Some(vec![(3, 3), (5, 5)]);
+        assert!(e.check_summary_derivation().unwrap_err().contains("`on.c:shared` says line 2 ran"));
+    }
+
+    /// The tag re-review of c6d2957, P2: two units compile one body with
+    /// opposite arms, and a literal `#if 0` group in it too. The evidence as
+    /// Clang's copies give it loads; one copy's count on the line under
+    /// `#if 0` -- where neither copy holds code, as neither's compiledArms
+    /// show -- does not, its totals made to agree; nor does one on a line of
+    /// an `#if 0` group nested in the arm the copy was compiled with.
+    #[test]
+    fn a_copy_holds_no_count_on_a_line_no_arm_it_was_compiled_with_holds() {
+        let mut ev = tiny();
+        let text = ["static inline int value(int x) {", "#if 0", "    x += 1000;", "#endif", "#if ON", "    x += 2;", "#else", "    x += 4;", "#endif", "    return x;", "}"];
+        ev.files[0].text = text.map(String::from).to_vec();
+        ev.files[0].lines = [Some(2), None, None, None, None, None, None, None, None, Some(2), Some(2)].map(|count| LineCov { count }).to_vec();
+        (ev.files[0].lines_total, ev.files[0].lines_covered) = (3, 3);
+        let copy = |id: usize, name: &str, own: [Option<u64>; 11], arm: (u32, u32)| Function {
+            id,
+            name: name.into(),
+            file_id: 0,
+            line_start: 1,
+            line_end: 11,
+            lines_total: own.iter().filter(|c| c.is_some()).count(),
+            lines_covered: own.iter().filter(|c| matches!(c, Some(n) if *n > 0)).count(),
+            own_lines: Some(own.to_vec()),
+            compiled_arms: Some(vec![arm]),
+            ..Default::default()
+        };
+        // as the reviewer's Clang build gave them
+        let left = [Some(1), None, None, None, Some(1), Some(1), None, None, None, Some(1), Some(1)];
+        let right = [Some(1), None, None, None, None, None, None, Some(1), Some(1), Some(1), Some(1)];
+        ev.functions = vec![copy(0, "left.c:value", left, (6, 6)), copy(1, "right.c:value", right, (8, 8))];
+        ev.files[0].function_ids = vec![0, 1];
+        ev.summary = Summary { files: 1, functions: 2, lines_total: 3, lines_covered: 3, ..Default::default() };
+        assert!(ev.check_summary_derivation().is_ok(), "{:?}", ev.check_summary_derivation());
+
+        // a hit under `#if 0`, the copy's totals 5/5 made 6/6
+        let mut e = ev.clone();
+        let mut forged = left;
+        forged[2] = Some(1);
+        e.functions[0] = copy(0, "left.c:value", forged, (6, 6));
+        let err = e.check_summary_derivation().unwrap_err();
+        assert!(err.contains("`left.c:value` says line 3 ran but its file's line records say it is not executable"), "{err}");
+
+        // `#if 0` inside the arm the copy was compiled with: its line is in
+        // that arm, and in one the copy was not compiled with
+        let mut e = ev.clone();
+        let nested = ["static inline int value(int x) {", "#if ON", "    x += 2;", "#if 0", "    x += 1000;", "#endif", "#else", "    x += 4;", "#endif", "    return x;", "}"];
+        e.files[0].text = nested.map(String::from).to_vec();
+        let on = [Some(1), Some(1), Some(1), None, None, None, None, None, None, Some(1), Some(1)];
+        let off = [Some(1), None, None, None, None, None, None, Some(1), Some(1), Some(1), Some(1)];
+        e.functions = vec![copy(0, "left.c:value", on, (3, 6)), copy(1, "right.c:value", off, (8, 8))];
+        assert!(e.check_summary_derivation().is_ok(), "{:?}", e.check_summary_derivation());
+        let mut forged = on;
+        forged[4] = Some(1);
+        e.functions[0] = copy(0, "left.c:value", forged, (3, 6));
+        let err = e.check_summary_derivation().unwrap_err();
+        assert!(err.contains("`left.c:value` says line 5 ran"), "{err}");
+    }
+
+    /// The tag review of 5c91c6e: Clang counts every line of the directive
+    /// opening or closing a copy's arm as the copy's -- its continuations,
+    /// and a comment it runs on over -- and a directive's name may run on
+    /// over a splice (`#el\` `s\` `e`). Each genuine export, as the
+    /// reviewer's Clang build gave it, opens; the hit under `#if 0`, its
+    /// totals reconciled, still does not.
+    #[test]
+    fn a_copys_count_on_every_line_of_its_arms_directives_stands() {
+        let base = "static inline int value(int x) {\n#if 0\n    x += 1000;\n#endif\n#if ON\n    x += 2;\n#else\n    x += 4;\n#endif\n    return x;\n}";
+        let (n, y) = (None, Some(1));
+        let wide_if = [y, n, n, n, y, y, y, y, n, n, n, y, y];
+        let off_after = [y, n, n, n, n, n, n, n, n, y, y, y, y];
+        let cases = [
+            ("multiline-if", base.replace("#if ON", "#if ON \\\n  && 1 \\\n  && 1"), wide_if, (8, 8), off_after, (10, 10)),
+            ("multiline-comment", base.replace("#if ON", "#if /* one\n      two\n      */ ON"), [y, n, n, n, y, n, n, y, n, n, n, y, y], (8, 8), off_after, (10, 10)),
+            ("continued-else", base.replace("#else", "#el\\\ns\\\ne"), [y, n, n, n, y, y, n, n, n, n, n, y, y], (6, 6), off_after, (10, 10)),
+            (
+                "continued-endif",
+                base.replace("#endif\n    return", "#en\\\ndi\\\nf\n    return"),
+                [y, n, n, n, y, y, n, n, n, n, n, y, y],
+                (6, 6),
+                [y, n, n, n, n, n, n, y, y, y, y, y, y],
+                (8, 8),
+            ),
+        ];
+        let copy = |id: usize, name: &str, own: [Option<u64>; 13], arm: (u32, u32)| Function {
+            id,
+            name: name.into(),
+            file_id: 0,
+            line_start: 1,
+            line_end: 13,
+            lines_total: own.iter().filter(|c| c.is_some()).count(),
+            lines_covered: own.iter().filter(|c| matches!(c, Some(n) if *n > 0)).count(),
+            own_lines: Some(own.to_vec()),
+            compiled_arms: Some(vec![arm]),
+            ..Default::default()
+        };
+        for (what, text, left, l_arm, right, r_arm) in cases {
+            let mut ev = tiny();
+            ev.files[0].text = text.split('\n').map(String::from).collect();
+            assert_eq!(ev.files[0].text.len(), 13, "{what}");
+            ev.files[0].lines = (1..=13).map(|l| LineCov { count: matches!(l, 1 | 12 | 13).then_some(2) }).collect();
+            (ev.files[0].lines_total, ev.files[0].lines_covered) = (3, 3);
+            ev.functions = vec![copy(0, "left.c:value", left, l_arm), copy(1, "right.c:value", right, r_arm)];
+            ev.files[0].function_ids = vec![0, 1];
+            ev.summary = Summary { files: 1, functions: 2, lines_total: 3, lines_covered: 3, ..Default::default() };
+            assert!(ev.check_summary_derivation().is_ok(), "{what}: {:?}", ev.check_summary_derivation());
+            let mut forged = left;
+            forged[2] = y;
+            ev.functions[0] = copy(0, "left.c:value", forged, l_arm);
+            let err = ev.check_summary_derivation().unwrap_err();
+            assert!(err.contains("`left.c:value` says line 3 ran but its file's line records say it is not executable"), "{what}: {err}");
+        }
     }
 
     /// #22: a source-to-object review is keyed by the function's name while

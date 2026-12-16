@@ -240,6 +240,12 @@ jobs:
       - name: Build the per-test example
         run: ./examples/c-per-test/build.sh
 
+      # The tag audit's cases, compiled and run per test, and once more with
+      # LIMIT defined: what ingest and claims make of each requirement tag
+      # (crates/cli/tests/tag_audit.rs).
+      - name: Build the requirement-tag example
+        run: ./examples/c-tags/build.sh
+
       # Depth, recursion, mutual recursion, an indirect call and an external
       # one, so the expandable Calls graph has every node state to draw.
       # Every other C example is flat, so none of them exercise it (#100).

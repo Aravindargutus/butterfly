@@ -1526,8 +1526,12 @@ fn load_requirements(
 
     // Both directions of "unmatched", said once at startup rather than left
     // for a reader to notice a blank tooltip and wonder.
-    let tagged: std::collections::BTreeSet<&str> =
-        ev.functions.iter().flat_map(|f| f.requirements.iter().chain(f.line_requirements.values().flatten())).map(String::as_str).collect();
+    let tagged: std::collections::BTreeSet<&str> = ev
+        .functions
+        .iter()
+        .flat_map(|f| f.requirements.iter().chain(f.line_requirements.values().flatten()).chain(&f.verifies).chain(f.line_verifies.values().flatten()))
+        .map(String::as_str)
+        .collect();
     let missing = tagged.iter().filter(|id| reqs.get(id).is_none()).count();
     if missing > 0 {
         eprintln!("butterfly: variant `{variant}`: {missing} requirement(s) tagged in the source have no text in {}", p.display());

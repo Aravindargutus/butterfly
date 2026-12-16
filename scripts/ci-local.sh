@@ -163,6 +163,9 @@ else
   fail=1
 fi
 step "./examples/c-per-test/build.sh"       ./examples/c-per-test/build.sh
+# the tag audit's cases, per test, and once more with LIMIT defined: what
+# ingest and claims make of each requirement tag (tag_audit.rs)
+step "./examples/c-tags/build.sh"           ./examples/c-tags/build.sh
 # The call-graph fixture: depth, recursion, mutual recursion, an indirect
 # call and an external one, so the expandable Calls graph has every node
 # state to draw. Every other C example is flat (#100).

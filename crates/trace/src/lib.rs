@@ -32,7 +32,6 @@
 
 pub mod check;
 pub mod code;
-mod comments;
 pub mod config;
 pub mod export;
 pub mod finding;

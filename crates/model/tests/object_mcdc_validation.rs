@@ -271,6 +271,7 @@ fn a_v1_file_holds_no_object_mcdc() {
         functions: vec![],
         tests: vec![],
         requirements_universe: vec![],
+        tag_notes: vec![],
         symbols: vec![],
         globals: vec![],
         image: None,

@@ -42,7 +42,8 @@ use crate::check::{Counts, Report};
 use crate::code::{CodeScope, Edge, Resolution, Role, Source};
 use crate::model::{Class, Kind, Obligation};
 use crate::obligations::reverse_of;
-use butterfly_ingest::config::{tag_line, SourceCode};
+use butterfly_model::comments::{self, Read};
+use butterfly_model::placement::tag_line;
 use butterfly_model::reqmatrix::{scoped_lines, Scope};
 use butterfly_model::Evidence;
 use serde::Serialize;
@@ -208,12 +209,12 @@ fn claims_of(
     fid: usize,
     edges: &[usize],
     requirements: &[String],
-    sources: &mut BTreeMap<usize, SourceCode>,
+    sources: &mut BTreeMap<usize, Read>,
 ) -> BTreeMap<String, Claim> {
     let mut out = BTreeMap::new();
     let Some(func) = ev.functions.get(fid).filter(|f| f.id == fid) else { return out };
     let Some(file) = ev.files.get(func.file_id) else { return out };
-    let code = sources.entry(func.file_id).or_insert_with(|| SourceCode::of(&file.text));
+    let code = sources.entry(func.file_id).or_insert_with(|| comments::read(&file.text, &[]));
     let end = func.line_end.min(u32::try_from(file.text.len()).unwrap_or(u32::MAX));
     let has_code = |l: u32| l > 0 && file.lines.get((l - 1) as usize).is_some_and(|c| c.count.is_some());
     for req in requirements {
@@ -304,7 +305,7 @@ pub fn build_with(r: &Report, ev: Option<&Evidence>) -> View {
 
     // ---- the functions ----
     // each file's code, comments taken out, read once for the tags in it
-    let mut sources: BTreeMap<usize, SourceCode> = BTreeMap::new();
+    let mut sources: BTreeMap<usize, Read> = BTreeMap::new();
     let mut functions: Vec<FnTrace> = r
         .functions
         .iter()

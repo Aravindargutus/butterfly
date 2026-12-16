@@ -7,6 +7,7 @@
 #   body   = inside the function, so a tag can mark one specific line
 #   both   = both of the above
 [requirements]
-patterns = ['@satisfies\s+([A-Za-z0-9_.:/-]+)', '@verifies\s+([A-Za-z0-9_.:/-]+)']
+patterns = ['@satisfies\s+([A-Za-z0-9_.:/-]+)']
+verifies = ['@verifies\s+([A-Za-z0-9_.:/-]+)']
 scope = "both"
 lookback = 30

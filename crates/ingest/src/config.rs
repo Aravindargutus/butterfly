@@ -10,8 +10,12 @@
 //! lookback = 30          # comment lines above the function to scan
 //! ```
 use anyhow::{Context, Result};
+use butterfly_model::comments;
+use butterfly_model::placement::{self, Placed};
+use butterfly_model::{nesting, Function};
 use regex::Regex;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -52,8 +56,13 @@ fn default_ticket_patterns() -> Vec<String> {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Requirements {
+    /// The tags that implement a requirement: group 1 is its ID.
     #[serde(default = "default_patterns")]
     pub patterns: Vec<String>,
+    /// The tags that cite a requirement a test verifies, which implement
+    /// nothing.
+    #[serde(default = "default_verifies")]
+    pub verifies: Vec<String>,
     #[serde(default = "default_scope")]
     pub scope: String,
     #[serde(default = "default_lookback")]
@@ -70,7 +79,7 @@ pub struct Requirements {
 }
 impl Default for Requirements {
     fn default() -> Self {
-        Self { patterns: default_patterns(), scope: default_scope(), lookback: default_lookback(), keys: Keys::default() }
+        Self { patterns: default_patterns(), verifies: default_verifies(), scope: default_scope(), lookback: default_lookback(), keys: Keys::default() }
     }
 }
 
@@ -170,7 +179,10 @@ impl Default for Keys {
     }
 }
 fn default_patterns() -> Vec<String> {
-    vec![r"@satisfies\s+([A-Za-z0-9_.:/-]+)".into(), r"@verifies\s+([A-Za-z0-9_.:/-]+)".into(), r"@req(?:uirement)?\s+([A-Za-z0-9_.:/-]+)".into()]
+    vec![r"@satisfies\s+([A-Za-z0-9_.:/-]+)".into(), r"@req(?:uirement)?\s+([A-Za-z0-9_.:/-]+)".into()]
+}
+fn default_verifies() -> Vec<String> {
+    vec![r"@verifies\s+([A-Za-z0-9_.:/-]+)".into()]
 }
 fn default_scope() -> String {
     "header".into()
@@ -218,12 +230,120 @@ fn toml_position(text: &str, e: &toml::de::Error) -> Option<String> {
     Some(format!("line {line}, column {column}"))
 }
 
-pub struct TagFinder {
-    pub res: Vec<Regex>,
-    pub scope: String,
-    pub lookback: usize,
-    pub patterns: Vec<String>,
+/// How far a requirement tag reaches (`[requirements] scope`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// A tag above a function, or on its declaration, claims the whole of
+    /// it; a tag in its body claims its line.
+    Header,
+    /// A tag in the body claims the whole function; tags above it, and on
+    /// its declaration, are not read.
+    Body,
+    /// Tags above the function, on its declaration and in its body all claim
+    /// the whole of it.
+    Both,
 }
+
+impl Scope {
+    /// The scope a configuration names; anything else is refused, so that a
+    /// misspelt scope never reads tags some other way in silence.
+    pub fn parse(s: &str) -> Result<Scope> {
+        match s {
+            "header" => Ok(Scope::Header),
+            "body" => Ok(Scope::Body),
+            "both" => Ok(Scope::Both),
+            other => anyhow::bail!("[requirements] scope {other:?} is none of \"header\", \"body\" and \"both\""),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scope::Header => "header",
+            Scope::Body => "body",
+            Scope::Both => "both",
+        }
+    }
+
+    /// Tags above a function and on its declaration are read.
+    fn reads_headers(self) -> bool {
+        self != Scope::Body
+    }
+
+    /// A tag in the body claims the whole function, not its line: a test
+    /// that reached any line of it reaches what the tag claims, which does
+    /// not show that it reached the tagged line.
+    pub fn widens(self) -> bool {
+        self != Scope::Header
+    }
+}
+
+impl std::fmt::Display for Scope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The requirement tags of a project's source, read as the trace reads them:
+/// from the comments of each file, every way it may have been compiled
+/// ([`butterfly_model::comments`]), and placed on functions by the one rule
+/// the trace places them by ([`butterfly_model::placement`]).
+pub struct TagFinder {
+    /// The implements patterns, then the verifies patterns, compiled.
+    pub res: Vec<Regex>,
+    /// How many of `res` are implements patterns.
+    pub implements: usize,
+    pub scope: Scope,
+    pub lookback: usize,
+    /// The implements patterns as written.
+    pub patterns: Vec<String>,
+    /// The verifies patterns as written.
+    pub verifies: Vec<String>,
+}
+
+/// What a file's tags give one of its functions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FnTags {
+    /// Implements tags claiming the whole function.
+    pub requirements: Vec<String>,
+    /// Implements tags in the body, by the line each is about.
+    pub line_requirements: BTreeMap<u32, Vec<String>>,
+    /// Verifies tags above the function or on its declaration.
+    pub verifies: Vec<String>,
+    /// Verifies tags in the body, by the line each is about.
+    pub line_verifies: BTreeMap<u32, Vec<String>>,
+    /// The arms of conditional groups inside its lines that it was compiled
+    /// with ([`placement::compiled_arms`]); `None` where they hold none.
+    pub compiled_arms: Option<Vec<(u32, u32)>>,
+}
+
+/// A tag that counts for no function, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unplaced {
+    pub line: u32,
+    pub column: u32,
+    pub requirement: String,
+    /// `implements` or `verifies`.
+    pub role: &'static str,
+    /// The functions it would have been on, or may be on: indices into the
+    /// list read.
+    pub functions: Vec<usize>,
+    pub why: String,
+    /// It is in a comment only some of the ways the file may be read: it
+    /// may be no tag, so its ID is not checked either.
+    pub disputed: bool,
+}
+
+/// What a file's tags give its functions, in the order they were given, and
+/// the tags that count for none of them.
+#[derive(Debug, Clone, Default)]
+pub struct FileTags {
+    pub functions: Vec<FnTags>,
+    pub notes: Vec<Unplaced>,
+}
+
+/// A sample verifies tag: an implements pattern that matches it would file
+/// verifies tags as implementations.
+const VERIFIES_SAMPLE: &str = "@verifies X-1";
 
 impl Config {
     /// Parse a config that has already been read.
@@ -255,430 +375,221 @@ impl Config {
         let t = butterfly_model::limits::read_bounded_string(path, butterfly_model::limits::Kind::Auxiliary, &lim).map_err(|e| anyhow::anyhow!("{e}"))?;
         Self::parse(&t, path)
     }
+    /// The tag finder `[requirements]` describes. Refused: a pattern that
+    /// does not compile; a scope that is none of the three; and an
+    /// implements pattern that matches a verifies tag, which would file what
+    /// a test cites as what the code implements.
     pub fn finder(&self) -> Result<TagFinder> {
+        let r = &self.requirements;
+        let scope = Scope::parse(&r.scope)?;
         let mut res = Vec::new();
-        for p in &self.requirements.patterns {
-            res.push(Regex::new(p).with_context(|| format!("requirement pattern {p:?}"))?);
+        for p in &r.patterns {
+            let re = Regex::new(p).with_context(|| format!("requirement pattern {p:?}"))?;
+            if re.is_match(VERIFIES_SAMPLE) {
+                anyhow::bail!(
+                    "requirement pattern {p:?} matches the verifies tag `{VERIFIES_SAMPLE}`: [requirements] patterns are the tags that implement a requirement, \
+                     and a verifies tag cites the requirement a test verifies; list its pattern under [requirements] verifies"
+                );
+            }
+            res.push(re);
         }
-        Ok(TagFinder { res, scope: self.requirements.scope.clone(), lookback: self.requirements.lookback, patterns: self.requirements.patterns.clone() })
+        for p in &r.verifies {
+            res.push(Regex::new(p).with_context(|| format!("verifies pattern {p:?}"))?);
+        }
+        Ok(TagFinder { res, implements: r.patterns.len(), scope, lookback: r.lookback, patterns: r.patterns.clone(), verifies: r.verifies.clone() })
     }
 }
 
 impl TagFinder {
-    fn tags_in(&self, line: &str, out: &mut Vec<String>) {
-        for re in &self.res {
-            for c in re.captures_iter(line) {
-                let tag = c.get(1).map(|m| m.as_str()).unwrap_or_else(|| c.get(0).unwrap().as_str()).to_string();
-                if !tag.is_empty() && !out.contains(&tag) {
-                    out.push(tag);
-                }
-            }
-        }
-    }
-
-    /// Tags on individual lines of the body, regardless of scope: the object
-    /// code of those lines implements them. `has_code(l)` says whether line
-    /// `l` holds instrumented code.
+    /// The tags of `fns`, the functions of one file, read from `text`, the
+    /// file's lines; `instrumented(l)` says the build compiled code from
+    /// line `l`.
     ///
-    /// A tag on a comment line of its own is the next line's that holds
-    /// source code, when that line holds instrumented code: on the comment
-    /// line it claimed 0 of 0 lines, a requirement no test could verify
-    /// (#13). It moves over blank and comment lines only. When the next
-    /// source line holds no instrumented code (compiled out, or a declaration
-    /// with nothing to run), or is a preprocessor line or a closing brace, or
-    /// there is none in the function, the tag stays where it is: moving past
-    /// such a line would credit it to code it was not written for.
-    pub fn find_lines(&self, text: &[String], line_start: u32, line_end: u32, has_code: impl Fn(u32) -> bool) -> std::collections::BTreeMap<u32, Vec<String>> {
-        self.find_lines_in(text, &SourceCode::of(text), line_start, line_end, has_code)
+    /// Each tag is placed by [`placement::place_tag`]: above a function or
+    /// on its declaration, on the whole of it; in its body, on the line
+    /// [`placement::tag_line`] makes it about. Copies of one declaration
+    /// (one function compiled more than once) take the same tags, but for
+    /// an arm of a conditional group one of them was compiled without. A tag
+    /// counts for no function, and is noted with why, where it may be on
+    /// several functions none within another, where it is in an arm of a
+    /// conditional group that holds no code the build compiled, where it
+    /// heads a function outside the arm it is in, which the build may
+    /// compile without it ([`placement::outside_arm`]), where it is in an arm
+    /// of the function's body it was compiled without
+    /// ([`placement::without_arm`]), or where it is in a
+    /// comment only some of the ways the file may be read. An
+    /// implements tag whose text a verifies pattern matches too counts for
+    /// no function, and is noted with both patterns
+    /// ([`placement::both_roles`]); the verifies tag stands.
+    pub fn read_file(&self, text: &[String], instrumented: &dyn Fn(u32) -> bool, fns: &[&Function]) -> FileTags {
+        self.read_file_with(text, instrumented, fns, &|_| None)
     }
 
-    /// [`find_lines`](Self::find_lines) with the file's [`SourceCode`] read
-    /// once for all its functions.
-    pub fn find_lines_in(
-        &self,
-        text: &[String],
-        code: &SourceCode,
-        line_start: u32,
-        line_end: u32,
-        has_code: impl Fn(u32) -> bool,
-    ) -> std::collections::BTreeMap<u32, Vec<String>> {
-        let mut m: std::collections::BTreeMap<u32, Vec<String>> = std::collections::BTreeMap::new();
-        let last = text.len().min(u32::MAX as usize) as u32;
-        let Some(start) = line_start.checked_add(1) else { return m };
-        let end = line_end.min(last);
-        if start > end {
-            return m;
-        }
-        for l in start..=end {
-            if let Some(s) = text.get((l - 1) as usize) {
-                let mut tags = Vec::new();
-                self.tags_in(s, &mut tags);
-                if tags.is_empty() {
-                    continue;
-                }
-                let on = m.entry(tag_line(code, l, end, &has_code)).or_default();
-                for t in tags {
-                    if !on.contains(&t) {
-                        on.push(t);
-                    }
-                }
+    /// [`read_file`](Self::read_file), where `own(k)` gives, line by line
+    /// (index 0 is line 1), whether every coverage record of `fns[k]` holds
+    /// code there; `None` where it has none. A tag in an arm of a
+    /// conditional group inside a function's lines is the function's only
+    /// where they show it compiled with the arm ([`placement::arm_withholds`]),
+    /// each copy of a declaration as its own records show: one text compiled
+    /// twice with opposite `#if`s holds the tag in one copy only. Each
+    /// function's arms are returned ([`FnTags::compiled_arms`]).
+    pub fn read_file_with(&self, text: &[String], instrumented: &dyn Fn(u32) -> bool, fns: &[&Function], own: &dyn Fn(usize) -> Option<Vec<bool>>) -> FileTags {
+        let read = comments::read(text, &self.res);
+        let arms: Vec<Option<Vec<(u32, u32)>>> = (0..fns.len())
+            .map(|k| {
+                placement::body_arms(&read, fns[k]).next()?;
+                let lines = own(k);
+                let at = lines.as_ref().map(|v| move |l: u32| l >= 1 && v.get((l - 1) as usize).copied().unwrap_or(false));
+                placement::compiled_arms(&read, fns, k, instrumented, at.as_ref().map(|f| f as &dyn Fn(u32) -> bool))
+            })
+            .collect();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (i, f) in fns.iter().enumerate() {
+            match groups.iter_mut().find(|g| nesting::same_declaration(fns[g[0]], f)) {
+                Some(g) => g.push(i),
+                None => groups.push(vec![i]),
             }
         }
-        m
-    }
-
-    /// Tags for the function at `line_start..=line_end` (1-based). With the
-    /// header scope, the comment block above the function -- above its first
-    /// line, or above its declaration when that first line is an opening
-    /// brace of its own -- and the declaration itself: the first line (a K&R
-    /// signature line), and with an Allman brace the declaration's lines and
-    /// any comment between them and the brace (#13).
-    pub fn find(&self, text: &[String], line_start: u32, line_end: u32) -> Vec<String> {
-        self.find_in(text, &SourceCode::of(text), line_start, line_end)
-    }
-
-    /// [`find`](Self::find) with the file's [`SourceCode`] read once for all
-    /// its functions.
-    pub fn find_in(&self, text: &[String], code: &SourceCode, line_start: u32, line_end: u32) -> Vec<String> {
-        let mut tags = Vec::new();
-        if self.scope == "header" || self.scope == "both" {
-            let mut header = Vec::new();
-            let mut l = line_start as usize;
-            let mut looked = 0;
-            // A C function's coverage region starts at its opening brace. On
-            // a line of its own (Allman style) the declaration sits between
-            // that line and the comment above it, so the scan below stopped
-            // at the signature and the tag was never seen. Skip back over the
-            // declaration first: its lines, however many, up to a blank or
-            // comment line or one ending a previous statement or block.
-            // Bounded on its own, so `lookback` still counts only the comment
-            // lines above.
-            //
-            // The declaration is the function's, so a tag on it is too: the
-            // first line read by neither this scan nor `find_lines` (a K&R
-            // signature ending in `{   /* @satisfies X */`), the declaration's
-            // lines, and comments between them and the brace or among them
-            // (#13).
-            //
-            // Lines are judged by their code with comments taken out, so a
-            // trailing comment neither hides a `;` or `}` that ends the line
-            // above nor makes one, and a line of code that starts with `*`
-            // or `--` is code (review of 134b5ff).
-            let mut first = Vec::new();
-            if let Some(line) = text.get(l.wrapping_sub(1)) {
-                self.tags_in(line, &mut first);
+        let firsts: Vec<&Function> = groups.iter().map(|g| fns[g[0]]).collect();
+        let headers: Vec<Option<(u32, u32)>> = firsts.iter().map(|f| placement::header(&read, f.line_start, self.lookback)).collect();
+        let members = |ks: &[usize]| -> Vec<usize> { ks.iter().flat_map(|&k| groups[k].iter().copied()).collect() };
+        let add = |v: &mut Vec<String>, id: &str| {
+            if !v.iter().any(|x| x == id) {
+                v.push(id.to_string());
             }
-            let mut declared: std::collections::BTreeMap<usize, Vec<String>> = std::collections::BTreeMap::new();
-            // A line continuing a macro definition (`#define F(x) \`) is
-            // the macro's, never a declaration's or a header's. Judged by
-            // the code of the line above, so a comment ending in `\` (a
-            // doc comment's hard line break) continues nothing.
-            let in_macro = |n: usize| n >= 2 && code.line(n - 1).ends_with('\\');
-            if l >= 2 && code.line(l).starts_with('{') {
-                let code_of = |n: usize| code.line(n);
-                // Blank, and not inside a block comment.
-                let blank = |n: usize| !code.in_comment(n) && text.get(n - 1).is_none_or(|t| t.trim().is_empty());
-                let mut skipped = 0;
-                while l > 1 && skipped < DECLARATION_LINES {
-                    let n = l - 1;
-                    if blank(n) || in_macro(n) {
-                        break;
-                    }
-                    if code_of(n).is_empty() {
-                        // A block of comment lines: the declaration's when
-                        // the line above it continues a declaration, else the
-                        // header above the declaration.
-                        let mut top = n;
-                        while top > 1 && code_of(top - 1).is_empty() && !blank(top - 1) && skipped + (n - top + 1) <= DECLARATION_LINES {
-                            top -= 1;
-                        }
-                        if top <= 1 || skipped + (n - top + 1) > DECLARATION_LINES || in_macro(top - 1) || !continues_declaration(code_of(top - 1)) {
-                            break;
-                        }
-                        for k in top..=n {
-                            self.tags_in(&text[k - 1], declared.entry(k).or_default());
-                        }
-                        skipped += n - top + 1;
-                        l = top;
-                        continue;
-                    }
-                    if !continues_declaration(code_of(n)) {
-                        break;
-                    }
-                    self.tags_in(&text[n - 1], declared.entry(n).or_default());
-                    l = n;
-                    skipped += 1;
-                }
-            }
-            while l > 1 && looked < self.lookback {
-                l -= 1;
-                looked += 1;
-                // `line_start` comes from the coverage export and the text
-                // from the file on disk, and the two need not agree: a stale
-                // export, evidence handed over from another build, or a file
-                // edited since ingest all name lines the file no longer has.
-                // The two body loops in this file already ask with `get`;
-                // this one indexed directly and panicked mid-ingest, before
-                // `Evidence::validate` exists to have an opinion.
-                let Some(line) = text.get(l - 1) else { continue };
-                let s = line.trim();
-                // Comment or blank by its code, comments taken out, so a
-                // statement that starts with a comment or a `*` ends the
-                // header, and a block comment's lines with no leading `*` do
-                // not (review of 7374ce1). An attribute or preprocessor line
-                // is read through, as before, judged by its code so a comment
-                // before it does not change that; a `--` comment by how it
-                // starts.
-                if !code.line(l).is_empty() && (in_macro(l) || !(code.line(l).starts_with('#') || s.starts_with("--"))) {
-                    break;
-                }
-                self.tags_in(s, &mut header);
-            }
-            header.reverse();
-            for t in header.into_iter().chain(declared.into_values().flatten()).chain(first) {
-                if !tags.contains(&t) {
-                    tags.push(t);
-                }
-            }
-        }
-        if self.scope == "body" || self.scope == "both" {
-            let last = text.len().min(u32::MAX as usize) as u32;
-            for l in line_start.max(1)..=line_end.min(last) {
-                if let Some(s) = text.get((l - 1) as usize) {
-                    self.tags_in(s, &mut tags);
-                }
-            }
-        }
-        tags
-    }
-}
-
-/// The most lines of a declaration skipped back over to reach the comment
-/// above a function whose opening brace is on a line of its own.
-const DECLARATION_LINES: usize = 32;
-
-/// Whether `code`, a line's code with its comments taken out, can be a line of
-/// a declaration above an opening brace: not empty, not a preprocessor line,
-/// not ending a statement or opening a block, and not an access specifier,
-/// label or case (`public:`). A line ending in `}` is a C++ member
-/// initialiser (`: value{x}`, `b{y}`) and still the declaration's, unless it
-/// closes a block (`}`) or is a body on one line (`int a(void) { return 1; }`,
-/// `void f() {}`).
-fn continues_declaration(code: &str) -> bool {
-    if code.is_empty() || code.starts_with('#') || code.ends_with(';') || code.ends_with('{') {
-        return false;
-    }
-    if code.ends_with(':') && !code.contains(['(', ')']) {
-        return false;
-    }
-    if code.ends_with('}') {
-        // An initialiser's braces follow its name or type with nothing
-        // between (`value{x}`, `data{{0, 0}}`, `vector<int>{}`); a body's
-        // follow a `)`, a qualifier or a space (`f() {}`, `f() const{}`,
-        // `fn a() -> P { P{x: 0} }`), and a namespace's its name. The braces
-        // are the line's last group, matched from its end.
-        let b = code.as_bytes();
-        let mut depth = 0usize;
-        let mut open = None;
-        for (k, &c) in b.iter().enumerate().rev() {
-            match c {
-                b'}' => depth += 1,
-                b'{' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        open = Some(k);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let Some(open) = open else { return false };
-        let word_start = b[..open].iter().rposition(|&c| !(c.is_ascii_alphanumeric() || c == b'_')).map_or(0, |k| k + 1);
-        let word = &code[word_start..open];
-        let named = match b[..open].last() {
-            Some(b'>') => true,
-            Some(c) if c.is_ascii_alphanumeric() || *c == b'_' => !["const", "volatile", "noexcept", "override", "final", "mutable"].contains(&word),
-            _ => false,
         };
-        return named && !code.starts_with("namespace") && !code.starts_with('}') && !code.contains(';');
-    }
-    true
-}
-
-/// A source file's lines with their comments taken out, read once per file
-/// from its first line so every block comment is followed from where it
-/// opens (review of c9b5ca9).
-pub struct SourceCode(Vec<(String, bool)>);
-
-impl SourceCode {
-    pub fn of(text: &[String]) -> Self {
-        SourceCode(code_parts(text))
-    }
-    /// Whether line `n` (1-based) starts inside a block comment.
-    fn in_comment(&self, n: usize) -> bool {
-        n.checked_sub(1).and_then(|i| self.0.get(i)).is_some_and(|c| c.1)
-    }
-    /// Line `n`'s code (1-based); empty for a blank or comment-only line, or
-    /// one the file does not have.
-    fn line(&self, n: usize) -> &str {
-        n.checked_sub(1).and_then(|i| self.0.get(i)).map_or("", |c| c.0.as_str())
-    }
-}
-
-/// The line an in-body requirement tag on line `l` is about: its own where
-/// it holds code; on a comment line of its own, the next line with code up to
-/// `end`, where the compiler emitted code for it (`has_code`) and it neither
-/// closes a block nor is a preprocessor line; else its own. One rule for the
-/// ingest's line tags and the trace view's (T3), so that the two never
-/// place one tag on two lines.
-pub fn tag_line(code: &SourceCode, l: u32, end: u32, has_code: impl Fn(u32) -> bool) -> u32 {
-    let code_of = |n: u32| code.line(n as usize);
-    if !code_of(l).is_empty() {
-        return l;
-    }
-    let Some(next) = l.checked_add(1) else { return l };
-    match (next..=end).find(|&n| !code_of(n).is_empty()) {
-        Some(n) if has_code(n) && !code_of(n).starts_with(['}', '#']) => n,
-        _ => l,
-    }
-}
-
-/// Every line of `text` with comments taken out and trimmed: `//` to the end
-/// of the line, and `/* */` followed across lines. String literals are kept
-/// whole, so a `//` or `/*` in one is not a comment, and followed across
-/// lines: a string continued on the next line (Rust, or C with a `\`), a C++
-/// raw string (`R"delim(...)delim"`) and a Rust raw string (`r#"..."#`). A
-/// line of comment only, or blank, is empty. Each line comes with whether it
-/// starts inside a block comment, so a blank line there is comment.
-fn code_parts(text: &[String]) -> Vec<(String, bool)> {
-    /// Where a line starts: in code, in a block comment, or in a string that
-    /// ends at `end` (`None`: a `"` not escaped by `\`).
-    enum In {
-        Code,
-        Comment,
-        Str(Option<Vec<u8>>),
-    }
-    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    let mut out: Vec<(String, bool)> = Vec::with_capacity(text.len());
-    let mut state = In::Code;
-    for line in text {
-        let starts_in_comment = matches!(state, In::Comment);
-        let b = line.as_bytes();
-        let mut code = Vec::new();
-        let mut i = 0;
-        while i < b.len() {
-            match &state {
-                In::Comment => {
-                    if b[i..].starts_with(b"*/") {
-                        state = In::Code;
-                        i += 2;
-                    } else {
-                        i += 1;
+        let mut out = FileTags { functions: vec![FnTags::default(); fns.len()], notes: Vec::new() };
+        for tag in &read.tags {
+            let verifies = tag.pattern >= self.implements;
+            let role = if verifies { "verifies" } else { "implements" };
+            let on = match placement::place_tag(&read, &firsts, &headers, tag.line, tag.col) {
+                // a tag still, whose ID the claims check reads: it is noted,
+                // and counts for nothing (the tag re-review of reader 11)
+                Placed::Nowhere => {
+                    out.notes.push(Unplaced {
+                        line: tag.line,
+                        column: tag.col,
+                        requirement: tag.id.clone(),
+                        role,
+                        functions: Vec::new(),
+                        why: "it stands in no function's code, header or declaration".into(),
+                        disputed: false,
+                    });
+                    continue;
+                }
+                Placed::Withheld(ws) => {
+                    let mut by_why: Vec<(String, Vec<usize>)> = Vec::new();
+                    for (k, why) in ws {
+                        match by_why.iter_mut().find(|w| w.0 == why) {
+                            Some(w) => w.1.push(k),
+                            None => by_why.push((why, vec![k])),
+                        }
+                    }
+                    for (why, ks) in by_why {
+                        out.notes.push(Unplaced { line: tag.line, column: tag.col, requirement: tag.id.clone(), role, functions: members(&ks), why, disputed: false });
                     }
                     continue;
                 }
-                In::Str(end) => {
-                    match end {
-                        None if b[i] == b'\\' => {
-                            code.extend_from_slice(&b[i..(i + 2).min(b.len())]);
-                            i += 2;
-                        }
-                        None if b[i] == b'"' => {
-                            code.push(b'"');
-                            state = In::Code;
-                            i += 1;
-                        }
-                        Some(e) if b[i..].starts_with(e) => {
-                            code.extend_from_slice(e);
-                            i += e.len();
-                            state = In::Code;
-                        }
-                        _ => {
-                            code.push(b[i]);
-                            i += 1;
-                        }
-                    }
+                Placed::Ambiguous(ks) => {
+                    let names: Vec<&str> = ks.iter().map(|&k| firsts[k].name.as_str()).collect();
+                    out.notes.push(Unplaced {
+                        line: tag.line,
+                        column: tag.col,
+                        requirement: tag.id.clone(),
+                        role,
+                        functions: members(&ks),
+                        why: format!("it may be in {}, and the evidence shows none of them to lie within another", names.join(" or ")),
+                        disputed: false,
+                    });
                     continue;
                 }
-                In::Code => {}
-            }
-            if b[i..].starts_with(b"//") {
-                break;
-            }
-            if b[i..].starts_with(b"/*") {
-                state = In::Comment;
-                code.push(b' ');
-                i += 2;
-                continue;
-            }
-            let free = |k: usize| k == 0 || !ident(b[k - 1]);
-            // A Rust raw string: r"..", r#".."#, br#".."#, cr#".."#.
-            if b[i] == b'r' && (free(i) || (matches!(b[i - 1], b'b' | b'c') && free(i - 1))) {
-                let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
-                if b.get(i + 1 + hashes) == Some(&b'"') {
-                    let mut end = vec![b'"'];
-                    end.extend(std::iter::repeat_n(b'#', hashes));
-                    code.extend_from_slice(&b[i..i + 2 + hashes]);
-                    i += 2 + hashes;
-                    state = In::Str(Some(end));
-                    continue;
-                }
-            }
-            // A C++ raw string: R"delim(..)delim", with an encoding prefix
-            // (u8R, uR, UR, LR) or none.
-            if b[i] == b'R'
-                && b.get(i + 1) == Some(&b'"')
-                && (free(i) || [&b"u8"[..], b"u", b"U", b"L"].iter().any(|p| i >= p.len() && &b[i - p.len()..i] == *p && free(i - p.len())))
-            {
-                // The delimiter is at most 16 characters, none of them a
-                // space, `(`, `)`, `\` or `"`; otherwise this is not a raw
-                // string (`R` a macro before an ordinary one).
-                let open = b[i + 2..].iter().take(17).position(|&c| c == b'(');
-                if let Some(open) = open.filter(|&o| !b[i + 2..i + 2 + o].iter().any(|c| c.is_ascii_whitespace() || matches!(c, b')' | b'\\' | b'"'))) {
-                    let delim = &b[i + 2..i + 2 + open];
-                    let mut end = vec![b')'];
-                    end.extend_from_slice(delim);
-                    end.push(b'"');
-                    code.extend_from_slice(&b[i..i + 3 + open]);
-                    i += 3 + open;
-                    state = In::Str(Some(end));
-                    continue;
-                }
-            }
-            if b[i] == b'"' {
-                code.push(b'"');
-                i += 1;
-                state = In::Str(None);
-                continue;
-            }
-            // A character literal: one byte ('x'), an escape ('\n', '\'',
-            // '\x41'), or one UTF-8 character. A lone ' (a Rust lifetime) is
-            // code.
-            let close = if b[i] == b'\'' {
-                match b.get(i + 1) {
-                    Some(b'\\') => (i + 3..b.len().min(i + 13)).find(|&j| b[j] == b'\''),
-                    Some(c) if *c >= 0x80 => (i + 2..b.len().min(i + 6)).find(|&j| b[j] == b'\''),
-                    Some(_) => (b.get(i + 2) == Some(&b'\'')).then_some(i + 2),
-                    None => None,
-                }
-            } else {
-                None
+                Placed::In(on) => on,
             };
-            match close {
-                Some(j) => {
-                    code.extend_from_slice(&b[i..=j]);
-                    i = j + 1;
+            // the same text taken as a verifies tag too: it may be a test's
+            // citation, and implements nothing
+            if !verifies {
+                let cited = read.tags.iter().chain(read.disputed.iter().map(|d| &d.0)).find(|v| v.pattern >= self.implements && v.overlaps(tag));
+                if let Some(v) = cited {
+                    let ks: Vec<usize> = on.iter().map(|o| o.0).collect();
+                    let why = placement::both_roles(&self.patterns[tag.pattern], &self.verifies[v.pattern - self.implements]);
+                    out.notes.push(Unplaced { line: tag.line, column: tag.col, requirement: tag.id.clone(), role, functions: members(&ks), why, disputed: false });
+                    continue;
                 }
-                None => {
-                    code.push(b[i]);
-                    i += 1;
+            }
+            // the conditional groups around it, each copy as the evidence
+            // shows it compiled: in an arm with no compiled code, a header in
+            // an arm the function lies outside, or in an arm of its body it
+            // was compiled without, the tag counts for nothing there
+            let mut withheld: Vec<(String, Vec<usize>)> = Vec::new();
+            let mut kept: Vec<(usize, bool)> = Vec::new();
+            for &(k, whole) in &on {
+                for &i in &groups[k] {
+                    match placement::arm_withholds(&read, fns, &arms, i, tag.line, whole, instrumented) {
+                        Some(why) => match withheld.iter_mut().find(|w| w.0 == why) {
+                            Some(w) => w.1.push(i),
+                            None => withheld.push((why, vec![i])),
+                        },
+                        None => kept.push((i, whole)),
+                    }
+                }
+            }
+            for (why, functions) in withheld {
+                out.notes.push(Unplaced { line: tag.line, column: tag.col, requirement: tag.id.clone(), role, functions, why, disputed: false });
+            }
+            for (i, whole) in kept {
+                let t = &mut out.functions[i];
+                if whole {
+                    if self.scope.reads_headers() {
+                        add(if verifies { &mut t.verifies } else { &mut t.requirements }, &tag.id);
+                    }
+                    continue;
+                }
+                let l = placement::tag_line(&read, tag.line, fns[i].line_end, instrumented);
+                add((if verifies { &mut t.line_verifies } else { &mut t.line_requirements }).entry(l).or_default(), &tag.id);
+                if !verifies && self.scope.widens() {
+                    add(&mut t.requirements, &tag.id);
                 }
             }
         }
-        out.push((String::from_utf8_lossy(&code).trim().to_string(), starts_in_comment));
+        for (t, a) in out.functions.iter_mut().zip(arms) {
+            t.compiled_arms = a;
+        }
+        for (tag, without) in &read.disputed {
+            let ks: Vec<usize> = match placement::place_tag(&read, &firsts, &headers, tag.line, tag.col) {
+                Placed::Nowhere => continue,
+                Placed::In(on) => on.iter().map(|o| o.0).collect(),
+                Placed::Ambiguous(ks) => ks,
+                Placed::Withheld(ws) => ws.into_iter().map(|w| w.0).collect(),
+            };
+            out.notes.push(Unplaced {
+                line: tag.line,
+                column: tag.col,
+                requirement: tag.id.clone(),
+                role: if tag.pattern >= self.implements { "verifies" } else { "implements" },
+                functions: members(&ks),
+                why: format!("it is in a comment only some of the ways the file may be compiled: not when it is read as {without}"),
+                disputed: true,
+            });
+        }
+        out
     }
-    out
+
+    /// The tags claiming the whole of a function alone in `text`, at
+    /// `line_start..=line_end` with no columns and its lines all compiled:
+    /// [`read_file`](Self::read_file) for one function.
+    pub fn find(&self, text: &[String], line_start: u32, line_end: u32) -> Vec<String> {
+        let f = Function { line_start, line_end, ..Default::default() };
+        let compiled = |l: u32| line_start <= l && l <= line_end;
+        self.read_file(text, &compiled, &[&f]).functions.swap_remove(0).requirements
+    }
+
+    /// The implements tags in the body of a function alone in `text`, at
+    /// `line_start..=line_end` with no columns, by the line each is about;
+    /// `has_code(l)` says the build compiled code from line `l`.
+    pub fn find_lines(&self, text: &[String], line_start: u32, line_end: u32, has_code: impl Fn(u32) -> bool) -> BTreeMap<u32, Vec<String>> {
+        let f = Function { line_start, line_end, ..Default::default() };
+        self.read_file(text, &has_code, &[&f]).functions.swap_remove(0).line_requirements
+    }
 }
 
 #[cfg(test)]
@@ -686,6 +597,175 @@ mod tests {
     use super::*;
     fn lines(src: &str) -> Vec<String> {
         src.lines().map(str::to_string).collect()
+    }
+
+    /// Tag audit, finding 10: a scope is one of three, and anything else is
+    /// refused rather than read some other way.
+    #[test]
+    fn the_scope_is_one_of_three() {
+        for (scope, ok) in [("header", true), ("body", true), ("both", true), ("hedaer", false), ("Header", false), ("", false)] {
+            let mut c = Config::default();
+            c.requirements.scope = scope.into();
+            match c.finder() {
+                Ok(f) => assert!(ok && f.scope.as_str() == scope, "{scope}"),
+                Err(e) => assert!(!ok && e.to_string().contains("is none of \"header\", \"body\" and \"both\""), "{scope}: {e}"),
+            }
+        }
+    }
+
+    /// Tag audit, finding 7: implements and verifies patterns are kept apart,
+    /// and an implements pattern that would take a verifies tag is refused.
+    #[test]
+    fn a_verifies_tag_is_never_an_implementation() {
+        for p in [r"@verifies\s+(\S+)", r"@\w+\s+(\S+)", r"(X-1)"] {
+            let mut c = Config::default();
+            c.requirements.patterns.push(p.into());
+            let e = c.finder().err().unwrap_or_else(|| panic!("{p} accepted")).to_string();
+            assert!(e.contains("matches the verifies tag") && e.contains("[requirements] verifies"), "{e}");
+        }
+        let f = Config::default().finder().unwrap();
+        let text = lines("/* @verifies REQ-V */\n/* @satisfies REQ-S */\nint f(void) {\n    x(); /* @verifies REQ-L */\n    y(); /* @req REQ-R */\n}\n");
+        let func = Function { line_start: 3, line_end: 6, ..Default::default() };
+        let t = f.read_file(&text, &|_| true, &[&func]).functions.remove(0);
+        assert_eq!(t.requirements, ["REQ-S"]);
+        assert_eq!(t.verifies, ["REQ-V"]);
+        assert_eq!(t.line_requirements, BTreeMap::from([(5, vec!["REQ-R".to_string()])]));
+        assert_eq!(t.line_verifies, BTreeMap::from([(4, vec!["REQ-L".to_string()])]));
+    }
+
+    /// Tag audit re-review, finding 7: an implements pattern that takes the
+    /// text of a verifies tag too, from its start or from within it, credits
+    /// nothing with it: the tag is noted with both patterns, and the
+    /// verifies tag stands. Two tags written apart keep each its role.
+    #[test]
+    fn a_tag_both_roles_match_implements_nothing() {
+        let text = lines("int f(void) {\n    return 7; /* @verifies LLR-CHECK */\n}\n");
+        let func = Function { line_start: 1, line_end: 3, ..Default::default() };
+        for p in [r"@verifies\s+(LLR-[A-Z]+)", r"(LLR-[A-Z]+)"] {
+            let mut c = Config::default();
+            c.requirements.patterns = vec![p.into()];
+            let f = c.finder().unwrap_or_else(|e| panic!("{p}: {e}"));
+            let r = f.read_file(&text, &|_| true, &[&func]);
+            let t = &r.functions[0];
+            assert!(t.requirements.is_empty() && t.line_requirements.is_empty(), "{p}: {t:?}");
+            assert_eq!(t.line_verifies, BTreeMap::from([(2, vec!["LLR-CHECK".to_string()])]), "{p}");
+            assert_eq!(r.notes.len(), 1, "{p}: {:?}", r.notes);
+            let n = &r.notes[0];
+            assert_eq!((n.line, n.requirement.as_str(), n.role, n.functions.clone()), (2, "LLR-CHECK", "implements", vec![0]), "{p}");
+            assert!(n.why.contains(&format!("the implements pattern `{p}` and the verifies pattern `@verifies")), "{}", n.why);
+        }
+        let f = Config::default().finder().unwrap();
+        let text = lines("int f(void) {\n    return 7; /* @satisfies LLR-CHECK @verifies LLR-CHECK */\n}\n");
+        let r = f.read_file(&text, &|_| true, &[&func]);
+        assert!(r.notes.is_empty(), "{:?}", r.notes);
+        assert_eq!(r.functions[0].line_requirements, BTreeMap::from([(2, vec!["LLR-CHECK".to_string()])]));
+        assert_eq!(r.functions[0].line_verifies, BTreeMap::from([(2, vec!["LLR-CHECK".to_string()])]));
+    }
+
+    /// One function compiled twice (two template instantiations, written at
+    /// one place) takes its tags twice; two functions on one line without
+    /// columns take none, and the tag is noted with both.
+    #[test]
+    fn copies_share_their_tags_and_neighbours_without_columns_take_none() {
+        let f = Config::default().finder().unwrap();
+        let at = |name: &str, cols: Option<(u32, u32)>| Function {
+            name: name.into(),
+            line_start: 2,
+            line_end: 2,
+            col_start: cols.map(|c| c.0),
+            col_end: cols.map(|c| c.1),
+            ..Default::default()
+        };
+        let text = lines("/// @satisfies REQ-T\ntemplate <int N> int f() { return N; /* @satisfies REQ-L */ }\n");
+        let (a, b) = (at("int f<1>()", Some((25, 52))), at("int f<2>()", Some((25, 52))));
+        let r = f.read_file(&text, &|_| true, &[&a, &b]);
+        for t in &r.functions {
+            assert_eq!(t.requirements, ["REQ-T"]);
+            assert_eq!(t.line_requirements, BTreeMap::from([(2, vec!["REQ-L".to_string()])]));
+        }
+        assert!(r.notes.is_empty());
+        // and so without columns (gcov), where only the name says they are
+        // one function's copies, not two functions on one line
+        let (a, b) = (at("int f<1>()", None), at("int f<1>()", None));
+        let r = f.read_file(&text, &|_| true, &[&a, &b]);
+        for t in &r.functions {
+            assert_eq!(t.requirements, ["REQ-T"]);
+        }
+        assert!(r.notes.is_empty(), "{:?}", r.notes);
+        let text = lines("int a() { return 1; } int b() { return 2; /* @satisfies REQ-X */ }\n");
+        let (a, b) = (at("a", None), at("b", None));
+        let (a, b) = (Function { line_start: 1, line_end: 1, ..a }, Function { line_start: 1, line_end: 1, ..b });
+        let r = f.read_file(&text, &|_| true, &[&a, &b]);
+        assert!(r.functions.iter().all(|t| *t == FnTags::default()), "{:?}", r.functions);
+        assert_eq!(r.notes.len(), 1);
+        assert_eq!((r.notes[0].requirement.as_str(), r.notes[0].functions.clone()), ("REQ-X", vec![0, 1]));
+        assert!(r.notes[0].why.contains("it may be in a or b"), "{}", r.notes[0].why);
+    }
+
+    /// Tag audit re-review of 9ebce70, P1 on conditional groups: a header in
+    /// an arm the function lies outside credits nothing, though every arm
+    /// shows compiled code (a shared header two units compile, one each
+    /// way): the tag is noted, and why.
+    #[test]
+    fn a_header_in_an_arm_the_function_lies_outside_credits_nothing() {
+        let f = Config::default().finder().unwrap();
+        let func = |name: &str, line: u32| Function { name: name.into(), line_start: line, line_end: line, ..Default::default() };
+        let (anchor, target) = (func("anchor_on", 2), func("shared_target", 5));
+        let untagged = |t: &FnTags| t.requirements.is_empty() && t.line_requirements.is_empty() && t.verifies.is_empty() && t.line_verifies.is_empty();
+        for (src, arms) in [
+            // the other arm, which is the target's own: compiled, as every
+            // line is here, and no other function spans it
+            (
+                "#if ENABLED\nstatic inline int anchor_on(void) { return 1; }\n/* @satisfies REQ-1 */\n#else\nstatic inline int shared_target(void) { return 7; }\n#endif\n",
+                [None, Some(vec![(5, 5)])],
+            ),
+            // after the group
+            ("#if ENABLED\nstatic inline int anchor_on(void) { return 1; }\n/* @satisfies REQ-1 */\n#endif\nstatic inline int shared_target(void) { return 7; }\n", [None, None]),
+        ] {
+            let r = f.read_file(&lines(src), &|_| true, &[&anchor, &target]);
+            assert!(r.functions.iter().all(untagged), "{src}: {:?}", r.functions);
+            let got: Vec<Option<Vec<(u32, u32)>>> = r.functions.iter().map(|t| t.compiled_arms.clone()).collect();
+            assert_eq!(got, arms, "{src}");
+            assert_eq!(r.notes.len(), 1, "{src}: {:?}", r.notes);
+            assert_eq!((r.notes[0].line, r.notes[0].functions.clone()), (3, vec![1]), "{src}");
+            assert!(r.notes[0].why.contains("(lines 2-3) that the function below it lies outside"), "{}", r.notes[0].why);
+        }
+        // in the function's own arm it is the function's
+        let src = "#if ENABLED\n/* @satisfies REQ-1 */\nstatic inline int shared_target(void) { return 7; }\n#else\nstatic inline int anchor_on(void) { return 1; }\n#endif\n";
+        let r = f.read_file(&lines(src), &|_| true, &[&func("shared_target", 3), &func("anchor_on", 5)]);
+        assert_eq!(r.functions[0].requirements, ["REQ-1"]);
+        assert!(r.notes.is_empty(), "{:?}", r.notes);
+    }
+
+    /// Tag audit re-review of b32b892, P1 on conditional bodies: a header
+    /// two units compile with opposite `#if`s holds two copies of one body.
+    /// A tag in an arm of it is the copy's whose own records show code
+    /// compiled from the arm, and only that copy's; the other is noted, and
+    /// why. The file's lines need show neither: one copy's skipped region
+    /// may lie over the other's code.
+    #[test]
+    fn a_tag_in_an_arm_of_a_body_is_only_the_copys_compiled_with_it() {
+        let f = Config::default().finder().unwrap();
+        let text = lines("#if ENABLED\nstatic inline int on(int x) {\n#else\nstatic inline int off(int x) {\n#endif\n#if ENABLED\n    x += 2; /* @satisfies REQ-1 */\n#else\n    x += 4;\n#endif\n    return x;\n}\n");
+        // as Clang records them: from each `{` to the one `}`
+        let func = |name: &str, line: u32, col: u32| Function { name: name.into(), line_start: line, line_end: 12, col_start: Some(col), col_end: Some(2), ..Default::default() };
+        let (on, off) = (func("on", 2, 29), func("off", 4, 30));
+        let file = |l: u32| matches!(l, 2 | 4 | 9 | 11);
+        let own = |k: usize| -> Option<Vec<bool>> {
+            let mine: &[u32] = if k == 0 { &[2, 7, 11] } else { &[4, 9, 11] };
+            Some((1..=text.len() as u32).map(|l| mine.contains(&l)).collect())
+        };
+        let r = f.read_file_with(&text, &file, &[&on, &off], &own);
+        assert_eq!(r.functions[0].line_requirements, BTreeMap::from([(7, vec!["REQ-1".to_string()])]), "on: {:?}", r.notes);
+        assert!(r.functions[1].line_requirements.is_empty() && r.functions[1].requirements.is_empty(), "{:?}", r.functions[1]);
+        assert_eq!(r.notes.len(), 1, "{:?}", r.notes);
+        assert_eq!((r.notes[0].line, r.notes[0].functions.clone()), (7, vec![1]));
+        assert!(r.notes[0].why.contains("compiled code from, but not into this function"), "{}", r.notes[0].why);
+        assert_eq!(r.functions.iter().map(|t| t.compiled_arms.clone()).collect::<Vec<_>>(), [Some(vec![(2, 2), (7, 7)]), Some(vec![(4, 4), (9, 9)])]);
+        // without the copies' records, the arm both span is neither's
+        let r = f.read_file(&text, &file, &[&on, &off]);
+        assert!(r.functions.iter().all(|t| t.line_requirements.is_empty()), "{:?}", r.functions);
+        assert_eq!(r.notes.len(), 1, "{:?}", r.notes);
     }
 
     /// Aravindargutus/butterfly#12: a tag above a function whose opening
@@ -722,13 +802,18 @@ mod tests {
     }
 
     /// Aravindargutus/butterfly#13, the signature line: a tag at the end of
-    /// a K&R signature line is the function's. It was read by neither the
-    /// header scan (lines above the first) nor `find_lines` (lines after it).
+    /// a K&R signature line is read. It was read by neither the header scan
+    /// (lines above the first) nor `find_lines` (lines after it). After the
+    /// opening brace it is in the body, on its line, as the trace places it:
+    /// a statement may come first (`{ if (x < 0) return 0; /* tag */`), and
+    /// the line runs whenever the function does (tag audit, finding 5).
     #[test]
     fn a_tag_on_the_declaration_is_the_functions() {
         let f = Config::default().finder().unwrap();
         let text = lines("int limit(int x, int lo, int hi) {   /* @satisfies REQ-A */\n    if (x < lo) return lo;   /* @satisfies REQ-C */\n    return x;\n}\n");
-        assert_eq!(f.find(&text, 1, 4), ["REQ-A"], "the signature line; REQ-C is line-level only");
+        assert!(f.find(&text, 1, 4).is_empty(), "the signature line is in the body; REQ-C is line-level only");
+        let m = f.find_lines(&text, 1, 4, |_| true);
+        assert_eq!(m.into_iter().collect::<Vec<_>>(), [(1, vec!["REQ-A".to_string()]), (2, vec!["REQ-C".to_string()])]);
         // Allman: on the signature line, on a declaration line, and in a
         // comment between the signature and its brace; the header comment
         // still comes first
@@ -780,9 +865,10 @@ mod tests {
     fn a_comment_lines_tag_does_not_move_past_the_next_source_line() {
         let f = Config::default().finder().unwrap();
         let at = |src: &str, end: u32, code: &dyn Fn(u32) -> bool| f.find_lines(&lines(src), 1, end, code).into_keys().collect::<Vec<_>>();
-        // the code under it is compiled out: the tag is not the live line's
+        // the code under it is compiled out: the tag is not the live line's,
+        // and, in an arm that shows nothing compiled, counts for nothing
         let src = "void control_step(int x) {\n#ifdef ENABLE_LIMITER\n    /* @satisfies REQ-LIM */\n    apply_limit(x);\n#endif\n    send_output(x);\n}\n";
-        assert_eq!(at(src, 7, &|l| l == 1 || l >= 6), [3]);
+        assert!(at(src, 7, &|l| l == 1 || l >= 6).is_empty());
         // a declaration with nothing to run
         assert_eq!(at("void g(void) {\n    // @satisfies REQ-1\n    int y;\n    y = h();\n}\n", 5, &|l| l != 2 && l != 3), [2]);
         // a preprocessor line, and a closing brace
@@ -797,8 +883,8 @@ mod tests {
         ] {
             assert_eq!(at(src, 4, &|l| l != 2), [2], "{src}");
         }
-        // a `//` inside a string is not a comment
-        assert_eq!(at("void g(void) {\n    puts(\"// @satisfies REQ-3\");\n    done();\n}\n", 4, &|l| l != 2), [2]);
+        // a `//` inside a string is not a comment, and the tag in it no tag
+        assert!(at("void g(void) {\n    puts(\"// @satisfies REQ-3\");\n    done();\n}\n", 4, &|l| l != 2).is_empty());
     }
 
     /// The declaration skip judges lines by their code, comments taken out
@@ -897,9 +983,10 @@ mod tests {
         // a block comment's lines with no leading `*` are comment
         assert_eq!(find("/*\n   Clamp input to range.\n   @satisfies REQ-1\n*/\nint f(int x)\n{\n    return x;\n}\n", 6, 8), ["REQ-1"]);
         assert_eq!(find("/*\n   @satisfies REQ-1\n*/\nint f(int x) {\n    return x;\n}\n", 4, 6), ["REQ-1"]);
-        // attributes and `--` comments are still read through
+        // attributes are still read through; `--` opens no comment in C,
+        // C++ or Rust, so the tag after it is code and names nothing
         assert_eq!(find("/// @satisfies REQ-1\n#[inline]\nfn f() {\n}\n", 3, 4), ["REQ-1"]);
-        assert_eq!(find("-- @satisfies REQ-1\nfunction f\n", 2, 2), ["REQ-1"]);
+        assert!(find("-- @satisfies REQ-1\nfunction f\n", 2, 2).is_empty());
         // one-line bodies above are a previous function's
         for body in ["void a(void) /* stub */ {}", "void a() const {}", "void a() noexcept {}", "void a() const{}", "Widget::Widget(int x) : v(x) {}", "namespace detail {}"] {
             assert!(find(&format!("/* @satisfies REQ-1 */\n{body}\nvoid b(void)\n{{\n    return;\n}}\n"), 4, 6).is_empty(), "{body}");

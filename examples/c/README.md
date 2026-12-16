@@ -50,7 +50,8 @@ which is what DO-178C §4.4.2 asks you to be able to show.
 
 ```toml
 [requirements]
-patterns = ['@satisfies\s+([A-Za-z0-9_.:/-]+)', '@verifies\s+([A-Za-z0-9_.:/-]+)']
+patterns = ['@satisfies\s+([A-Za-z0-9_.:/-]+)']
+verifies = ['@verifies\s+([A-Za-z0-9_.:/-]+)']
 scope    = "header"
 lookback = 30
 ```

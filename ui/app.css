@@ -257,6 +257,10 @@ button.danger { border-color: var(--unc); color: var(--unc); background: transpa
 .req.has-text { cursor: help; border-style: dashed; }
 .req.has-text:hover, .req.has-text:focus-visible { background: rgba(108,179,255,.22); border-style: solid; outline: none; }
 .req.has-text:focus-visible { box-shadow: 0 0 0 2px var(--accent); }
+/* a verifies tag cites the requirement and implements nothing: said in
+   words, not by colour alone */
+.req[data-role="verifies"] { background: transparent; color: var(--unk); border-color: var(--line); }
+.req[data-role="verifies"]::before { content: 'verifies '; }
 
 /* The statement itself. Fixed, like .metric .tip, because #main clips and a
    tag can sit anywhere across the source pane. */

@@ -394,3 +394,139 @@ fn the_no_branch_caveat_speaks_for_the_whole_export() {
     let e = gcov::parse(&format!("{branchless}\n{branchless}")).expect("parses");
     assert!(e.caveats.iter().any(|c| c.contains("carries no branch records")));
 }
+
+/// Tag re-review of 6d2f071, P1: gcov gives a function one region, from its
+/// first line to its last, which spans a line GCC compiled out (`#if 0`) as
+/// it spans a blank one. The lines its unit states for it are what says
+/// where its code is. As GCC 16 writes them for
+/// `int sensor(int n) {` / `#if E` / `n += 2;` / `#endif` / `return n;` /
+/// `}`: line 3 is there with `#if 1`, and absent with `#if 0`.
+#[test]
+fn a_function_record_holds_the_lines_its_unit_states_and_no_others() {
+    let unit = |enabled: bool| {
+        let arm = if enabled { r#"{"line_number":3,"function_name":"sensor","count":1,"unexecuted_block":false,"block_ids":[],"calls":[],"conditions":[]},"# } else { "" };
+        format!(
+            r#"{{"format_version":"2","gcc_version":"16.2.0","current_working_directory":"/w","data_file":"unit.gcda",
+              "files":[{{"file":"src/sensor.c",
+                "functions":[{{"name":"sensor","demangled_name":"sensor","start_line":1,"start_column":5,"end_line":6,"end_column":1,"blocks":2,"blocks_executed":2,"execution_count":1}},
+                             {{"name":"main","demangled_name":"main","start_line":7,"start_column":5,"end_line":7,"end_column":38,"blocks":3,"blocks_executed":3,"execution_count":1}}],
+                "lines":[{{"line_number":1,"function_name":"sensor","count":1,"unexecuted_block":false,"block_ids":[],"calls":[],"conditions":[]}},
+                         {arm}
+                         {{"line_number":5,"function_name":"sensor","count":1,"unexecuted_block":false,"block_ids":[2],"calls":[],"conditions":[]}},
+                         {{"line_number":7,"function_name":"main","count":1,"unexecuted_block":false,"block_ids":[2,3],"calls":[],"conditions":[]}}]}}]}}"#
+        )
+    };
+    for enabled in [false, true] {
+        let e = gcov::parse(&unit(enabled)).expect("parses");
+        let sensor = e.functions.iter().find(|f| f.name == "sensor").expect("sensor");
+        let stated: Vec<(u32, u64)> = sensor.lines.as_ref().expect("gcov states its lines").iter().map(|(&l, &c)| (l, c)).collect();
+        let want: Vec<(u32, u64)> = if enabled { vec![(1, 1), (3, 1), (5, 1)] } else { vec![(1, 1), (5, 1)] };
+        assert_eq!(stated, want, "enabled {enabled}: main's line 7 is not sensor's, and the region's other lines hold no code");
+        // and so its own line counts, which the arms of its body are read by
+        let own = butterfly_ingest::coverage::records_line_counts([sensor], "/w/src/sensor.c", 7);
+        assert_eq!(own[2], enabled.then_some(1), "enabled {enabled}: line 3");
+        assert_eq!((own[1], own[5]), (None, None), "a line in the region gcov states no code on is none");
+    }
+}
+
+/// The same header function from two units, one compiled with the arm and
+/// one without: each unit's record holds that unit's lines, though the
+/// file's are summed. And a line gcov gives one instantiation of a
+/// template is not another's.
+#[test]
+fn each_units_record_holds_its_own_lines() {
+    let unit = |arm: u32| {
+        format!(
+            r#"{{"format_version":"2","gcc_version":"16","current_working_directory":"/w",
+              "files":[{{"file":"arms.h",
+                "functions":[{{"name":"shared","demangled_name":"shared","start_line":1,"end_line":8,"execution_count":1}}],
+                "lines":[{{"line_number":1,"function_name":"shared","count":1}},{{"line_number":{arm},"function_name":"shared","count":1}},{{"line_number":7,"function_name":"shared","count":1}}]}}]}}"#
+        )
+    };
+    let e = gcov::parse(&format!("{}\n{}", unit(3), unit(5))).expect("parses");
+    let held: Vec<Vec<u32>> = e.functions.iter().map(|f| f.lines.as_ref().unwrap().keys().copied().collect()).collect();
+    assert_eq!(held, [vec![1, 3, 7], vec![1, 5, 7]]);
+    let file = e.files[0].direct_lines.as_ref().unwrap();
+    assert!(file.contains_key(&3) && file.contains_key(&5), "the file's lines are both units'");
+
+    let template = r#"{"format_version":"2","gcc_version":"16","current_working_directory":"/w",
+      "files":[{"file":"t.hpp",
+        "functions":[{"name":"_Z5limitIiET_S0_","demangled_name":"int limit<int>(int)","start_line":1,"end_line":4,"execution_count":1},
+                     {"name":"_Z5limitIlET_S0_","demangled_name":"long limit<long>(long)","start_line":1,"end_line":4,"execution_count":1}],
+        "lines":[{"line_number":2,"function_name":"_Z5limitIiET_S0_","count":1},{"line_number":3,"function_name":"_Z5limitIiET_S0_","count":1},
+                 {"line_number":2,"function_name":"_Z5limitIlET_S0_","count":1},{"line_number":3,"function_name":"_Z5limitIlET_S0_","count":0}]}]}"#;
+    let e = gcov::parse(template).expect("parses");
+    let ran: Vec<Option<u64>> = e.functions.iter().map(|f| f.lines.as_ref().unwrap().get(&3).copied()).collect();
+    assert_eq!(ran, [Some(1), Some(0)], "each instantiation its own count on line 3");
+}
+
+/// The tag re-review of c6d2957, P1: one unit includes a header twice, with
+/// `ENABLED` 1 and then 0, compiling `on` from line 2 and `off` from line 4
+/// of one body (`#if ENABLED` / `x += 2;` / `#else` / `x += 4;`). GCC 16's
+/// export, as it wrote it: every line of the body named `off`, line 8 too,
+/// which the preprocessor gives `on` alone. gcov keeps such lines once for
+/// the file and names them for the last function begun before them, so a
+/// line two functions of one unit hold is neither one's -- named, or with
+/// its name taken away. One function holding a line, it is that one's.
+#[test]
+fn a_line_two_functions_of_one_unit_hold_is_neither_ones() {
+    // `body`: the name gcov gives the body's lines, or none; `both`: `off`
+    // compiled too
+    let export = |body: Option<&str>, both: bool| {
+        let name = |f: Option<&str>| f.map(|f| format!(r#","function_name":"{f}""#)).unwrap_or_default();
+        let first = |f: &str| name(body.map(|_| f));
+        let off = if both {
+            r#",{"name":"off","demangled_name":"off","start_line":4,"start_column":19,"end_line":14,"end_column":1,"blocks":3,"blocks_executed":3,"execution_count":1}"#
+        } else {
+            ""
+        };
+        let off_line = if both { format!(r#"{{"line_number":4{},"count":1}},"#, first("off")) } else { String::new() };
+        let b = name(body);
+        format!(
+            r#"{{"format_version":"2","gcc_version":"16.2.0","current_working_directory":"/w","data_file":"unit.gcda",
+              "files":[{{"file":"sensor.h",
+                "functions":[{{"name":"on","demangled_name":"on","start_line":2,"start_column":19,"end_line":14,"end_column":1,"blocks":4,"blocks_executed":4,"execution_count":1}}{off}],
+                "lines":[{{"line_number":2{},"count":1}},{off_line}{{"line_number":7{b},"count":1}},{{"line_number":8{b},"count":1}},{{"line_number":11{b},"count":1}},{{"line_number":13{b},"count":2}}]}}]}}"#,
+            first("on")
+        )
+    };
+    let own =
+        |e: &butterfly_ingest::coverage::CovExport, f: &str| -> Vec<u32> { e.functions.iter().find(|x| x.name == f).unwrap().lines.as_ref().unwrap().keys().copied().collect() };
+    for body in [Some("off"), Some("on"), None] {
+        let e = gcov::parse(&export(body, true)).expect("parses");
+        assert_eq!(own(&e, "on"), [2], "{body:?}: only `on`'s first line is `on`'s alone");
+        assert!(own(&e, "off").is_empty(), "{body:?}: `off` begins inside `on`'s lines, so no line is its alone");
+        let file = e.files[0].direct_lines.as_ref().unwrap();
+        assert_eq!(file.keys().copied().collect::<Vec<_>>(), [2, 4, 7, 8, 11, 13], "the file's lines are all gcov stated");
+        let on = e.functions.iter().find(|x| x.name == "on").unwrap();
+        assert_eq!(butterfly_ingest::coverage::records_line_counts([on], "/w/sensor.h", 14)[7], None, "{body:?}: line 8 is not shown `on`'s");
+    }
+    // the control: `on` alone in its unit, every line it holds its own,
+    // named for it or for nothing; a line named for a function the unit
+    // does not have is not
+    for body in [Some("on"), None] {
+        assert_eq!(own(&gcov::parse(&export(body, false)).expect("parses"), "on"), [2, 7, 8, 11, 13], "{body:?}");
+    }
+    assert_eq!(own(&gcov::parse(&export(Some("off"), false)).expect("parses"), "on"), [2]);
+}
+
+/// A lambda's lines are its own, though the function it is written in
+/// holds them too: its name continues that function's. That function's
+/// other lines are its own, after the lambda too, where gcov names them
+/// for the lambda, the last function begun before them.
+#[test]
+fn a_lambdas_lines_are_its_own_and_the_rest_its_functions() {
+    let lambda = "_ZZ4mainENKUliE_clEi";
+    let doc = format!(
+        r#"{{"format_version":"2","gcc_version":"16.2.0","current_working_directory":"/w","data_file":"main.gcda",
+          "files":[{{"file":"main.cpp",
+            "functions":[{{"name":"main","demangled_name":"main","start_line":1,"start_column":5,"end_line":6,"end_column":1,"blocks":3,"blocks_executed":3,"execution_count":1}},
+                         {{"name":"{lambda}","demangled_name":"main::{{lambda(int)#1}}::operator()(int) const","start_line":2,"start_column":14,"end_line":4,"end_column":5,"blocks":2,"blocks_executed":2,"execution_count":1}}],
+            "lines":[{{"line_number":1,"function_name":"main","count":1}},{{"line_number":2,"function_name":"{lambda}","count":2}},{{"line_number":3,"function_name":"{lambda}","count":1}},
+                     {{"line_number":5,"function_name":"{lambda}","count":1}},{{"line_number":6,"function_name":"{lambda}","count":1}}]}}]}}"#
+    );
+    let e = gcov::parse(&doc).expect("parses");
+    let own = |f: &str| -> Vec<u32> { e.functions.iter().find(|x| x.name == f).unwrap().lines.as_ref().unwrap().keys().copied().collect() };
+    assert_eq!(own("main"), [1, 5, 6]);
+    assert_eq!(own(lambda), [2, 3]);
+}

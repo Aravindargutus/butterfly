@@ -60,12 +60,148 @@ this one.
 
 ### Changed
 
+- **Ingest reads requirement tags as trace does.** One reader and one
+  placement rule, in `butterfly_model::comments` and `::placement`, serve
+  both. A tag is read from comments only, every way the file may have been
+  compiled; it is placed among all of a file's functions at once, so a tag
+  in one function's body is never its neighbour's; and a tag that counts
+  for none (in compiled-out code, in an arm of a conditional group above a
+  function outside that arm, on either of two functions, in a comment
+  only some readings find, matched as an implements and a verifies tag at
+  once) is kept in the evidence as `tagNotes`, with why, and listed by
+  `ingest`. A `;` ends a declaration wherever on a line it stands, so a tag
+  in a prototype written beside a definition is the prototype's, and one
+  after the `;` is the definition's though its name is on the next line;
+  a parenthesised group after a name that closes before the function's own
+  parameter list ends a declaration as well, since a macro there
+  (`END_DECL`, `DECLARE(g)`) may expand to one, and so does a macro after
+  a variable or after a prototype's attribute, seen by the second type or
+  parameter list that follows it; an object-like macro the file defines is
+  read as what it stands for, through every arm of the conditional groups
+  around its definitions and not past an `#include` or a `pop_macro` that
+  may change it, a literal in it being no token (`annotate("a;b")` ends
+  nothing), and before it is read as a keyword or a calling convention
+  (`#define inline unrelated; int`), a `##` in it joining the words on
+  its sides into one (`in ## t` is `int`); a function-like macro the file
+  defines one way is read through its invocation, at its `)`, so a tag
+  after `HELPERS()` defining a whole function is the next function's and a
+  tag in its arguments is no function's, and one taking `...`, naming a
+  parameter twice or holding `#` or `##` is read as an end; a use past
+  256 macros deep, 4096
+  uses or 65536 tokens within it is read as an end, never as a name; and
+  any other name
+  before the function's own,
+  besides its type where no keyword names one, is read as a macro that may
+  end another declaration and hold its name (`int /* tag */ DECLS f`,
+  `DECLS` being `x; int`), so a tag above `int WINAPI f`, `LIB_API int f`
+  or `__STATIC_INLINE uint32_t f` now counts for none where the file does
+  not define the macro; after an `#include`, even the apparent
+  function name, a qualifier or a type keyword may hide another declaration.
+  Put whole-function tags after the signature (`int f(void) /* tag */ {`).
+  Both tag roles exclude arguments of known or possible macros, including
+  long and chained calls and calls in a function body. A declaration tag
+  cannot cross an include. Split names, numeric universal character names
+  and trigraph pastes are read in dialects that support them. Explicit and deduced C++ specializations
+  follow the same rule. A tag in a body whose brace a macro makes
+  (`int f(int x) OPEN`) claims its line, not the whole function; a tag in a
+  block that closes before a function on its line (an unused `static
+  inline` function, a namespace, an `extern "C"` block) is not that
+  function's; a macro whose replacement leaves a `(` open (`#define START
+  DROP(`) opens a possible argument list where it is used; and where a
+  word an include may define, or a `{` in a possible macro call's
+  arguments, leaves it unknown whether a tag is in the body, it counts for
+  none. A tag withheld so, or on no function at all, is kept in `tagNotes`
+  with why, reported by trace (`TR-K-11`), and its ID still checked:
+  `TR-K-05`, `TR-K-04` or `TR-L-02` in the trace, `tag-not-in-document`
+  in `claims`. A tag in an arm of a
+  conditional group inside a function's body is the function's only where
+  its own coverage records show it compiled with the arm -- under gcov, the
+  lines its unit states for it, not the extent gcov gives the function,
+  and none of a line two of one unit's functions hold, neither written
+  inside the other as a lambda is in its function, which gcov names for
+  one by position alone -- so one text two units compile with opposite
+  `#if`s credits only the copy that holds the tag, the copies of a
+  header's `static` being one declaration in the trace (a Rust generic's
+  instances, a `':'` in their names, staying apart), and evidence keeps
+  each function's arms (`compiledArms`) and loads again where llvm-cov's
+  file view shows no code on a line one copy compiled with its arm, or on
+  any line of the directive opening or closing it, and the other compiled
+  without it, and only there; a directive whose name runs on over a line
+  splice (`#el\` `se`) is the directive it spells; and a
+  comment is white space inside a directive, so `# /* c */ if 0` opens a
+  group as `#if 0` does. Two placements change: a tag after the opening
+  brace, on the signature line too, claims that line, not the whole
+  function; and a tag after `--` is no longer read, since no language
+  butterfly reads opens a comment with it (BF-TAGS-001, 002).
+- **Reader 13 keeps requirement tags with their source.** Conditional arms
+  and alternative brace tokens preserve line scope. A tag in a discarded
+  argument or a previous definition cannot claim the following function.
+  Trace checks IDs even in excluded code and headers with no function,
+  keeps unplaced citations visible and distinguishes comments on the same
+  line by byte column. Re-ingest older evidence and rebuild its trace.
+- **`@verifies` is a verifies tag in the evidence too.** It moves from
+  `[requirements] patterns` to its own `[requirements] verifies` list, is
+  recorded as `verifies` / `lineVerifies`, and is never counted as code
+  implementing a requirement; an implements pattern that matches
+  `@verifies X-1` is refused, and a tag an implements pattern and a
+  verifies pattern both match counts as a verifies tag only, noted with
+  both patterns (`TR-K-10` in the trace). Update a `butterfly.toml` that
+  lists it under `patterns`. Evidence now names the reader that read its
+  tags (`tagReader`, 13); for evidence that names none, or an earlier
+  reader, the viewer, the report and the summary say its tags may be
+  misplaced or their roles not kept, even when the file contains only
+  verification citations. `claims` reports what rests on
+  them as not checked, `tags-from-older-ingest`, until it is ingested
+  again; for a reader newer than the butterfly reading it,
+  `tags-from-newer-ingest` (BF-TAGS-003).
+- **`butterfly claims` resolves a path to one file.** An absolute path
+  names only the file recorded at exactly that path, and a shorter path
+  that ends two files' paths is `code-ambiguous`, naming both; a relative
+  path longer than the one the coverage recorded names another file under
+  the source root, and is `code-not-found`; two recorded paths that start
+  apart (`/w/a.c`, `w/a.c`) are two files. A `\` separates directories
+  only where the host that ran ingest reads a path so, which the evidence
+  now records (`pathSyntax`): ingest opened every analysed file there.
+  Elsewhere than Windows it is part of a file's name, and a leading `C:` a
+  directory's; no recorded path decides it. In evidence that does not
+  record it, a claim whose two readings name different code is
+  `code-path-unclear`, not checked. A space at either end of a file's
+  name, beside the `::` too, is part of it, in `claims` and the trace
+  alike, and a CSV `code` cell keeps it inside quotes; white space a cell
+  does not settle (beside the list separator, or at the edge of a cell
+  without quotes) is refused when the document is read. A test
+  reaches a requirement only through the claiming function's own code: a
+  line it shares with a function the test entered instead is no reach, and
+  one both ran on is `test-reach-unclear`, not checked (BF-TAGS-004).
 - The evidence schema is `butterfly-evidence/2`; `/1` files are still read.
 - serde_json is 1.0.157: `cargo audit` fails on 1.0.151 since
   RUSTSEC-2026-0649 and RUSTSEC-2026-0650 were published (2026-12-06).
 
 ### Fixed
 
+- **A requirement tag credits only the code it was written for** (the tag
+  audit of `fa161ed`). Ingest took tags from strings, raw strings and a
+  macro's string, and a prefix from an ID cut by a line splice; tagged both
+  functions on one line, or both overloads; promoted a tag after a
+  statement on the opening line to the whole function, and attached one
+  after a closing brace to the function before it; carried a tag in `#if 0`
+  or a dead `#else` arm to the live function below; and read `@verifies` as
+  an implementation. Trace, and ingest, lost the header of an Allman or a
+  multi-line definition depending on where the compiler starts it, and a
+  first-line header behind a UTF-8 byte-order mark. A tag in an arm of a
+  conditional group that shows no compiled code is now `TR-K-09` in the
+  trace, a note in the evidence, and credits nothing. A misspelt
+  `[requirements] scope` is refused; `body` and `both` are said in a caveat
+  and in `claims`. `butterfly claims` agreed with an absolute path naming
+  another file, with a short path matching two, and with a test whose only
+  hit was a neighbour's on a shared line. The re-review of `2a0027f` found
+  four more: a tag in a prototype written beside a definition credited the
+  definition; a comment inside a directive (`# /* c */ if 0`) hid its
+  group; an implements pattern that took the ID of `@verifies LLR-1`
+  credited it as an implementation; and `src\sensor.c`, a file of its own
+  outside Windows, matched `src/sensor.c`. `examples/c-tags` is each case,
+  compiled, and `crates/cli/tests/tag_audit.rs` holds ingest and `claims`
+  to it.
 - **The image's code without source-coverage evidence is counted once per
   address.** An address with several names, such as an ELF C1 that is its
   C2, or functions the compiler or the linker folded into one body (an

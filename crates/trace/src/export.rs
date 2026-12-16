@@ -164,9 +164,9 @@ pub fn links(r: &Report) -> Vec<Link> {
         }
     }
     for e in &r.edges {
-        let (source, line) = match &e.source {
-            Source::Yaml { claim, .. } => (format!("claim {claim}"), None),
-            Source::Tag { pattern, line, .. } => (format!("tag {pattern}"), Some(*line)),
+        let (source, detail) = match &e.source {
+            Source::Yaml { claim, .. } => (format!("claim {claim}"), String::new()),
+            Source::Tag { pattern, file, line, column } => (format!("tag {pattern}"), format!("{file}:{line}:{column}")),
         };
         // a resolved link that credits nothing says so: the requirement it
         // names is undefined or retired, the link is disputed, or
@@ -178,7 +178,6 @@ pub fn links(r: &Report) -> Vec<Link> {
             Resolution::OutOfScope { reason } => (String::new(), format!("out of scope: {reason}")),
         };
         let req_kind = by_id.get(e.requirement.as_str()).map_or("undefined".to_string(), |t| kind_name(t.kind));
-        let detail = line.map_or(String::new(), |l| format!("line {l}"));
         out.push(match e.role {
             Role::Implements => Link { role: "implements", from: e.requirement.clone(), from_kind: req_kind, to: place, to_kind: "code".into(), source, resolution, detail },
             Role::Verifies => Link { role: "verifies", from: place, from_kind: "code".into(), to: e.requirement.clone(), to_kind: req_kind, source, resolution, detail },
@@ -444,7 +443,7 @@ pub fn html(side: &Sidecar, checked: &Checked, r: &Report) -> String {
         let _ = writeln!(s, "<h2>Findings</h2><table><tr><th>Code</th><th>Severity</th><th>Where</th><th>What</th></tr>");
         for f in &r.findings {
             let at = match (&f.file, f.line) {
-                (Some(file), Some(l)) => format!("{file}:{l}"),
+                (Some(file), Some(l)) => f.column.map_or_else(|| format!("{file}:{l}"), |c| format!("{file}:{l}:{c}")),
                 (Some(file), None) => file.clone(),
                 _ => String::new(),
             };

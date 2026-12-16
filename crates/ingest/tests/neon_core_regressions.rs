@@ -148,7 +148,9 @@ fn invalid_coverage_function_line_ranges_are_rejected_without_panic_or_oom() {
     let mut cfg = config::Config::default();
     cfg.requirements.scope = "body".into();
     let finder = cfg.finder().unwrap();
-    let text = vec!["// @satisfies REQ-1".to_string(), "int f() {}".to_string()];
+    // a tag in the body, after the brace: before it, it would be the
+    // declaration's, which the body scope does not read
+    let text = vec!["int f() {".to_string(), "    x(); // @satisfies REQ-1".to_string(), "}".to_string()];
     assert_eq!(finder.find(&text, 0, u32::MAX), vec!["REQ-1".to_string()]);
     assert!(finder.find_lines(&text, u32::MAX, u32::MAX, |_| true).is_empty());
     assert_eq!(finder.find_lines(&text, 0, u32::MAX, |_| true).len(), 1);
@@ -346,6 +348,7 @@ fn line_counts_survives_line_zero_segment_and_inverted_regions() {
         branches: vec![],
         mcdc: vec![],
         filenames: vec!["a.c".into()],
+        lines: None,
     };
     assert_eq!(coverage::records_line_counts([&rec], "a.c", 3), vec![Some(7), Some(7), Some(7)]);
 }

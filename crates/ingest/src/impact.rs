@@ -343,9 +343,17 @@ pub fn compute(ev: &Evidence, res: &Resolutions) -> Result<Impact, String> {
         } else if f.count == 0 {
             add("blocker", "not-exercised", fi, None, None, None, None, "changed, and never executed in the coverage run: the change has no test evidence at all".into());
         }
+        // every requirement the changed code names, whether it implements
+        // it or, like a test, cites it as one it verifies: a change to either
+        // leaves that requirement to be tested again
         let reqs: Vec<String> = {
             let mut v: Vec<String> = f.requirements.clone();
-            for rs in f.line_requirements.values() {
+            for r in &f.verifies {
+                if !v.contains(r) {
+                    v.push(r.clone());
+                }
+            }
+            for rs in f.line_requirements.values().chain(f.line_verifies.values()) {
                 for r in rs {
                     if !v.contains(r) {
                         v.push(r.clone());

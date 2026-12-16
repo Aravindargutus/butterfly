@@ -38,6 +38,8 @@ pub fn function(id: usize, name: &str, ls: u32, le: u32) -> Function {
         tests: Vec::new(),
         requirements: vec![],
         line_requirements: BTreeMap::new(),
+        verifies: Vec::new(),
+        line_verifies: BTreeMap::new(),
         lines_total: 0,
         lines_covered: 0,
         branches: vec![],
@@ -53,6 +55,7 @@ pub fn function(id: usize, name: &str, ls: u32, le: u32) -> Function {
         constructs: BTreeMap::new(),
         inlined: vec![],
         own_lines: None,
+        compiled_arms: None,
         col_start: None,
         col_end: None,
         folded_calls: vec![],
@@ -69,8 +72,10 @@ pub fn evidence(files: Vec<SourceFile>, functions: Vec<Function>) -> Evidence {
     Evidence {
         tests: Vec::new(),
         requirements_universe: Vec::new(),
+        tag_notes: Vec::new(),
         schema: SCHEMA.into(),
-        provenance: Provenance { tool: "test".into(), tool_version: "0".into(), ..Default::default() },
+        // tags as the current reader reads them: their roles kept
+        provenance: Provenance { tool: "test".into(), tool_version: "0".into(), tag_reader: butterfly_model::TAG_READER, ..Default::default() },
         summary: Summary { files: files.len(), functions: functions.len(), ..Default::default() },
         files,
         functions,

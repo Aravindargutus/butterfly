@@ -241,7 +241,7 @@ pub fn render(r: &Report) -> String {
                 Severity::Warning => "warning",
             };
             let at = match (&f.file, f.line) {
-                (Some(file), Some(l)) => format!(" ({file}:{l})"),
+                (Some(file), Some(l)) => f.column.map_or_else(|| format!(" ({file}:{l})"), |c| format!(" ({file}:{l}:{c})")),
                 (Some(file), None) => format!(" ({file})"),
                 _ => String::new(),
             };
