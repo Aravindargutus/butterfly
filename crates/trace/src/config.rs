@@ -17,6 +17,7 @@
 //! default_profile = "development"  # for `trace check`; --profile overrides
 //! code_link = "either"        # either | both
 //! retries = "all"             # all | last
+//! derived_parents = "refuse"  # refuse | allow
 //!
 //! [trace.files]               # name = globs; every glob is required to match
 //! requirements = ["reqs/*.yaml"]
@@ -32,6 +33,9 @@
 //!
 //! [trace.status]              # a class named here replaces its default list
 //! active = ["approved", "baselined"]
+//!
+//! [trace.status.high-level]   # for that kind only; others fall back above
+//! active = ["specified"]
 //!
 //! [trace.profile.release]
 //! obligations = { "O-HLR-DOWN" = "required" }
@@ -51,7 +55,7 @@
 
 use crate::model::{Class, Kind, Level, Obligation, Profile, Setting};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// How a requirement's code link is established (§7.3; used from T2).
@@ -169,11 +173,19 @@ pub struct Config {
     pub profile: Profile,
     pub code_link: CodeLink,
     pub retries: Retries,
+    /// `[trace] derived_parents = "allow"`: a derived requirement may name
+    /// parents, and is judged up against them like any other. Default
+    /// `"refuse"`: TR-I-05, as DO-178C's derived requirements are often
+    /// read as having none.
+    pub derived_parents: bool,
     pub files: Vec<FileGroup>,
     pub containers: Containers,
     pub ids: Ids,
     /// Every status the project uses, and its class.
     pub status: BTreeMap<String, Class>,
+    /// `[trace.status.<kind>]`: a status listed there takes that class for
+    /// records of that kind only; every other falls back to `status`.
+    pub status_by_kind: BTreeMap<Kind, BTreeMap<String, Class>>,
     pub development: ProfileSettings,
     pub release: ProfileSettings,
     /// What claim paths are relative to (§7.2): `[trace] source_root`,
@@ -217,6 +229,21 @@ impl Config {
         self.status.get(status).copied().unwrap_or(Class::Unknown)
     }
 
+    /// The class of `status` on a record of `kind`: its kind's table first
+    /// (`[trace.status.<kind>]`), then `[trace.status]`.
+    pub fn class_for(&self, kind: Option<Kind>, status: &str) -> Class {
+        kind.and_then(|k| self.status_by_kind.get(&k)).and_then(|m| m.get(status)).copied().unwrap_or_else(|| self.class_of(status))
+    }
+
+    /// The statuses a record of `kind` may take, sorted.
+    pub fn statuses_for(&self, kind: Option<Kind>) -> Vec<&str> {
+        let mut v: BTreeSet<&str> = self.status.keys().map(String::as_str).collect();
+        if let Some(m) = kind.and_then(|k| self.status_by_kind.get(&k)) {
+            v.extend(m.keys().map(String::as_str));
+        }
+        v.into_iter().collect()
+    }
+
     /// The effective configuration -- every setting, defaults filled in --
     /// as one canonical JSON value (§9.2): what a sidecar's configuration
     /// digest is taken over. Locations on this machine are not in it; what
@@ -229,7 +256,7 @@ impl Config {
                 "acceptWaivers": p.accept_waivers,
             })
         };
-        serde_json::json!({
+        let mut v = serde_json::json!({
             "level": self.level.name(),
             "defaultProfile": self.profile.name(),
             "codeLink": self.code_link,
@@ -244,7 +271,19 @@ impl Config {
             "tags": self.tags,
             "results": self.results,
             "implicit": self.implicit,
-        })
+        });
+        // only when set, so a configuration written before the key existed
+        // keeps its digest, and its sidecars stay current
+        if self.derived_parents {
+            v["derivedParents"] = serde_json::json!("allow");
+        }
+        // only when set, so a configuration written before the tables
+        // existed keeps its digest, and its sidecars stay current
+        if !self.status_by_kind.is_empty() {
+            let by: BTreeMap<&str, BTreeMap<&String, &str>> = self.status_by_kind.iter().map(|(k, m)| (k.name(), m.iter().map(|(s, c)| (s, c.name())).collect())).collect();
+            v["statusByKind"] = serde_json::json!(by);
+        }
+        v
     }
 
     /// The SHA-256 of [`Config::effective`], in hex.
@@ -268,6 +307,7 @@ struct Raw {
     default_profile: Option<String>,
     code_link: Option<String>,
     retries: Option<String>,
+    derived_parents: Option<String>,
     #[serde(default)]
     files: BTreeMap<String, toml::Value>,
     #[serde(default)]
@@ -382,6 +422,27 @@ struct RawStatus {
     planned: Option<Vec<String>>,
     draft: Option<Vec<String>>,
     retired: Option<Vec<String>>,
+    system: Option<RawKindStatus>,
+    #[serde(rename = "high-level")]
+    high_level: Option<RawKindStatus>,
+    #[serde(rename = "low-level")]
+    low_level: Option<RawKindStatus>,
+    #[serde(rename = "test-case")]
+    test_case: Option<RawKindStatus>,
+    #[serde(rename = "test-procedure")]
+    test_procedure: Option<RawKindStatus>,
+    /// Refused with a hint: a derived requirement is high- or low-level.
+    derived: Option<toml::Value>,
+}
+
+/// `[trace.status.<kind>]`: only the statuses it lists; no defaults.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawKindStatus {
+    active: Option<Vec<String>>,
+    planned: Option<Vec<String>>,
+    draft: Option<Vec<String>>,
+    retired: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -392,6 +453,33 @@ struct RawProfile {
     accept_declared: Option<Vec<String>>,
     #[serde(default)]
     accept_waivers: bool,
+}
+
+/// The values under `[trace]` that are read as tables, with where they are,
+/// as far as they are written: each must be a table, not an array.
+fn tables_where_written(trace: &toml::Value) -> Vec<(String, &toml::Value)> {
+    let mut out = Vec::new();
+    for key in ["containers", "ids", "status", "tags", "results", "procedures", "files", "profile"] {
+        if let Some(v) = trace.get(key) {
+            out.push((format!("trace.{key}"), v));
+        }
+    }
+    if let Some(st) = trace.get("status").and_then(toml::Value::as_table) {
+        for k in ["system", "high-level", "low-level", "test-case", "test-procedure", "derived"] {
+            if let Some(v) = st.get(k) {
+                out.push((format!("trace.status.{k}"), v));
+            }
+        }
+    }
+    if let Some(pr) = trace.get("profile").and_then(toml::Value::as_table) {
+        for (k, v) in pr {
+            out.push((format!("trace.profile.{k}"), v));
+        }
+    }
+    if let Some(v) = trace.get("procedures").and_then(|p| p.get("implicit")) {
+        out.push(("trace.procedures.implicit".to_string(), v));
+    }
+    out
 }
 
 /// Is trace opted in by this `butterfly.toml`? Only a `[trace]` section
@@ -423,6 +511,14 @@ pub fn parse(text: &str, path: &Path) -> Result<Option<Config>, String> {
     let shown = path.display();
     let file: File = toml::from_str(text).map_err(|e| format!("parsing {shown}: {}", butterfly_ingest::config::toml_error(text, &e)))?;
     let Some(trace) = file.trace else { return Ok(None) };
+    // A table read into a struct would also take an array, by position:
+    // `status = [["proposed"]]` would make `proposed` active with no class
+    // named (review of aa24a4b). Each must be written as a table.
+    for (path, v) in tables_where_written(&trace) {
+        if !v.is_table() {
+            return Err(format!("{shown}: [{path}] must be a table (keys and values), not {}", v.type_str()));
+        }
+    }
     let raw: Raw = trace.try_into().map_err(|e: toml::de::Error| format!("{shown}: [trace]: {}", e.message()))?;
 
     let level = match raw.level.as_deref() {
@@ -442,6 +538,11 @@ pub fn parse(text: &str, path: &Path) -> Result<Option<Config>, String> {
         None | Some("all") => Retries::All,
         Some("last") => Retries::Last,
         Some(o) => return Err(format!("{shown}: [trace] retries {o:?} is not one of all, last")),
+    };
+    let derived_parents = match raw.derived_parents.as_deref() {
+        None | Some("refuse") => false,
+        Some("allow") => true,
+        Some(o) => return Err(format!("{shown}: [trace] derived_parents {o:?} is not one of refuse, allow")),
     };
 
     let mut files = Vec::new();
@@ -502,6 +603,53 @@ pub fn parse(text: &str, path: &Path) -> Result<Option<Config>, String> {
     }
 
     let s = raw.status;
+    let twice = |table: &str, n: &str, prev: Class, class: Class| {
+        if prev == class {
+            format!("{shown}: [{table}] {n:?} is listed twice as {}", class.name())
+        } else {
+            format!("{shown}: [{table}] {n:?} is listed as both {} and {}", prev.name(), class.name())
+        }
+    };
+    // every status table, by its name, with its four lists
+    let kinds = [("system", &s.system), ("high-level", &s.high_level), ("low-level", &s.low_level), ("test-case", &s.test_case), ("test-procedure", &s.test_procedure)];
+    let tables: Vec<(String, [&Option<Vec<String>>; 4])> = std::iter::once(("trace.status".to_string(), [&s.active, &s.planned, &s.draft, &s.retired]))
+        .chain(kinds.iter().filter_map(|(k, t)| t.as_ref().map(|t| (format!("trace.status.{k}"), [&t.active, &t.planned, &t.draft, &t.retired]))))
+        .collect();
+    for (table, lists) in &tables {
+        for n in lists.iter().copied().flatten().flatten() {
+            // a record's status is read trimmed: a name with spaces around
+            // it, or none at all, would never match, and leave the status in
+            // another class (review of aa24a4b)
+            if n.trim().is_empty() || n.trim() != n {
+                return Err(format!("{shown}: [{table}] status {n:?} is blank or has spaces around it; a record's status is read trimmed"));
+            }
+            // the implicit procedure's status, always active: a table that
+            // classed it otherwise would contradict it (review of aa24a4b)
+            if n == "implicit" && raw.procedures.implicit.is_some() {
+                return Err(format!("{shown}: [{table}] lists \"implicit\": that is the status of the implicit procedure ([trace.procedures.implicit]), which is always active"));
+            }
+        }
+    }
+    if s.derived.is_some() {
+        return Err(format!(
+            "{shown}: [trace.status.derived] is not a kind: a derived requirement is high-level or low-level, so its statuses are set in [trace.status.high-level] or [trace.status.low-level]"
+        ));
+    }
+    let mut status_by_kind: BTreeMap<Kind, BTreeMap<String, Class>> = BTreeMap::new();
+    for (kind, table) in
+        [(Kind::System, s.system), (Kind::HighLevel, s.high_level), (Kind::LowLevel, s.low_level), (Kind::TestCase, s.test_case), (Kind::TestProcedure, s.test_procedure)]
+    {
+        let Some(t) = table else { continue };
+        let mut m = BTreeMap::new();
+        for (class, names) in [(Class::Active, t.active), (Class::Planned, t.planned), (Class::Draft, t.draft), (Class::Retired, t.retired)] {
+            for n in names.unwrap_or_default() {
+                if let Some(prev) = m.insert(n.clone(), class) {
+                    return Err(twice(&format!("trace.status.{}", kind.name()), &n, prev, class));
+                }
+            }
+        }
+        status_by_kind.insert(kind, m);
+    }
     let lists = [
         (Class::Active, s.active.unwrap_or_else(|| strings(&["approved", "accepted", "implemented", "verified"]))),
         (Class::Planned, s.planned.unwrap_or_else(|| strings(&["planned"]))),
@@ -512,7 +660,7 @@ pub fn parse(text: &str, path: &Path) -> Result<Option<Config>, String> {
     for (class, names) in lists {
         for n in names {
             if let Some(prev) = status.insert(n.clone(), class) {
-                return Err(format!("{shown}: [trace.status] {n:?} is listed as both {} and {}", prev.name(), class.name()));
+                return Err(twice("trace.status", &n, prev, class));
             }
         }
     }
@@ -624,10 +772,12 @@ pub fn parse(text: &str, path: &Path) -> Result<Option<Config>, String> {
         profile,
         code_link,
         retries,
+        derived_parents,
         files,
         containers,
         ids,
         status,
+        status_by_kind,
         development,
         release,
         source_root,

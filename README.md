@@ -1142,6 +1142,12 @@ but not together with `parents`. A test case `verifies` requirements and
 says whether it is `normal` or `robustness`. A procedure `implements` cases
 and lists the tests it `executes`, each with the cases it exercises.
 
+A derived requirement names no parents by default (TR-I-05). Where the
+project's derived requirements add behaviour under a parent (DO-178C's
+glossary counts those as derived too), `[trace] derived_parents = "allow"`
+lets one name its parents: it then traces up to them like any requirement,
+still needs its `rationale`, and is still shown as derived.
+
 ```sh
 butterfly trace check                     # ./butterfly.toml, development profile
 butterfly trace check --profile release   # a release baseline
@@ -1176,6 +1182,12 @@ of each outcome, so a passing check states what it did not look at:
   (`proposed`, `in-work`) or retired (`deleted`, `rejected`, `obsolete`). A
   draft is shown and discharges nothing. A retired record is a tombstone,
   and a link to one is an error. Set your own statuses in `[trace.status]`.
+  Where one word means another class for another kind (a high-level
+  requirement `specified` is in force; a low-level one `specified` has no
+  code yet), give that kind its own table, e.g. `[trace.status.high-level]`
+  `active = ["specified"]`. A status listed there takes that class for that
+  kind only; every other falls back to `[trace.status]`. The kinds are
+  `system`, `high-level`, `low-level`, `test-case` and `test-procedure`.
 - **`development`** fails on record and link errors and on required gaps.
   It lowers the robustness-case and undocumented-code obligations to
   warnings. A planned item, and an active one waiting only on planned

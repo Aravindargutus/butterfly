@@ -668,10 +668,14 @@ fn read_record(cfg: &Config, family: Family, rel: &str, n: usize, item: &Node, o
             Class::Unknown
         }
         Some(s) => {
-            let c = cfg.class_of(s);
+            let c = cfg.class_for(kind, s);
             if c == Class::Unknown {
-                let known: Vec<&str> = cfg.status.keys().map(String::as_str).collect();
-                f("TR-I-04", format!("{id}: unknown status {s:?}; the statuses are {} ([trace.status])", known.join(", ")), item.get("status").map_or(line, |s| s.line));
+                let known = cfg.statuses_for(kind);
+                let table = match kind.filter(|k| cfg.status_by_kind.contains_key(k)) {
+                    Some(k) => format!("[trace.status], [trace.status.{}]", k.name()),
+                    None => "[trace.status]".to_string(),
+                };
+                f("TR-I-04", format!("{id}: unknown status {s:?}; the statuses are {} ({table})", known.join(", ")), item.get("status").map_or(line, |s| s.line));
             }
             c
         }
@@ -780,7 +784,7 @@ fn read_record(cfg: &Config, family: Family, rel: &str, n: usize, item: &Node, o
     // A tombstone needs only its id, type and status (§5.2).
     if class != Class::Retired {
         if let Some(k) = kind {
-            check_fields(&record, k, item, &mut f);
+            check_fields(cfg, &record, k, item, &mut f);
         }
     }
     Some(record)
@@ -830,7 +834,7 @@ fn verified_by_of(n: &Node) -> Result<DocRef, String> {
 
 pub(crate) const METHODS: [&str; 3] = ["test", "analysis", "review"];
 
-fn check_fields(r: &Record, k: Kind, item: &Node, f: &mut dyn FnMut(&'static str, String, usize)) {
+fn check_fields(cfg: &Config, r: &Record, k: Kind, item: &Node, f: &mut dyn FnMut(&'static str, String, usize)) {
     let id = &r.id;
     let line = r.line;
     let missing = |field: &str| !item.get(field).is_some_and(Node::is_filled);
@@ -878,8 +882,8 @@ fn check_fields(r: &Record, k: Kind, item: &Node, f: &mut dyn FnMut(&'static str
                 let clause = if k == Kind::HighLevel { "5.1.2.h" } else { "5.2.2.b" };
                 f("TR-I-05", format!("{id}: a derived requirement needs a `rationale`, the reason it exists (DO-178C {clause})"), line);
             }
-            if r.derived && !r.parents.is_empty() {
-                f("TR-I-05", format!("{id}: a derived requirement has no parents; drop them, or drop `derived`"), r.parents[0].line);
+            if r.derived && !r.parents.is_empty() && !cfg.derived_parents {
+                f("TR-I-05", format!("{id}: a derived requirement has no parents; drop them, or drop `derived`, or set [trace] derived_parents = \"allow\""), r.parents[0].line);
             }
             for field in ["verifies", "implements", "executes"] {
                 if has(field) {
