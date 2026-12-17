@@ -263,7 +263,7 @@ test('the outcome cell leads with the worst outcome and lists the rest', () => {
 test('the matrix lists the hierarchy, then derived, unparented and unclaimed functions, each under its heading', () => {
   const p = reqPage();
   const seq = p.rows.map(r => r.attrs['data-id'] || (r.attrs.class || '').split(' ')[0] + ':' + r.textContent.slice(0, 40));
-  assert.deepEqual(seq.slice(0, 5), ['SYS-1', 'HLR-1', 'LLR-1', 'LLR-2', 't-sect:Derived: no parent, each with the reason']);
+  assert.deepEqual(seq.slice(0, 5), ['SYS-1', 'HLR-1', 'LLR-1', 'LLR-2', 't-sect:Derived, with no parent: each starts a t']);
   assert.equal(seq[5], 'LLR-3');
   assert.match(seq[6], /^t-sect:Unparented/);
   assert.equal(seq[7], 'HLR-2');
@@ -296,6 +296,17 @@ test('each cell names its items, and a link not in force says why', () => {
   assert.equal(cellText(p, 'LLR-1', 6), '1 fail · 1 passfailed');
   assert.equal(cellText(p, 'LLR-2', 2), 'no code yet');
   assert.equal(cellText(p, 'LLR-3', 1), 'derived');
+  // a derived requirement with a parent ([trace] derived_parents = "allow")
+  // shows the parent, as any requirement does
+  const q = reqPage({ mutate: d => { const r = d.view.rows.find(x => x.id === 'LLR-3'); r.up = [{ id: 'HLR-1', record: 1 }]; } });
+  assert.equal(cellText(q, 'LLR-3', 1), '↑HLR-1');
+  // under a tree whose top has no parent, a row with its own parent is not
+  // said to have none: the heading names where the tree starts (review of
+  // d8b568a)
+  const u = reqPage({ mutate: d => { const r = d.view.rows.find(x => x.id === 'LLR-3'); r.group = 'unparented'; r.depth = 1; r.up = [{ id: 'HLR-2', record: 8 }]; } });
+  const heads = u.rows.filter(r => /^t-sect/.test(r.attrs.class || '')).map(r => r.textContent);
+  assert.ok(heads.includes('Unparented: each tree starts from a requirement with no parent in force, not derived'), heads.join(' | '));
+  assert.equal(cellText(u, 'LLR-3', 1), '↑HLR-2');
   // a retired parent is named as retired; one with no record says so
   // and with no parent that counts, its own O-HLR-UP gap beside them
   assert.equal(cellText(p, 'HLR-2', 1), '↑SYS-OLD · obsolete: not in forceSYS-GONE · no recordgap');
@@ -597,13 +608,13 @@ test('a derived requirement ends its chain with its rationale', () => {
     delete d.report.records.find(r => r.id === 'LLR-3').rationale;
   } });
   const last = byClass(bare.body, 't-link').map(l => l.textContent.replace(/\s+/g, ' ').trim()).pop();
-  assert.equal(last, '↑ derived : no parent, and no reason given for it (TR-I-05)');
+  assert.equal(last, '↑ derived : no reason given for it (TR-I-05)');
 });
 
 test('the derived heading claims what the trace holds, and cites what DO-178C asks', () => {
   const p = reqPage();
   const sect = p.rows.find(r => /^Derived/.test(r.textContent));
-  assert.equal(sect.textContent, 'Derived: no parent, each with the reason it exists');
+  assert.equal(sect.textContent, 'Derived, with no parent: each starts a tree, with the reason it exists');
   const title = sect.children[0].attrs.title;
   for (const clause of ['5.1.2.h', '5.2.2.b', '5.1.1.b', '5.2.1.b']) assert.ok(title.includes(clause), clause);
   assert.match(title, /the trace does not record that/);

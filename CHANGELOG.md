@@ -31,6 +31,23 @@ this one.
 
 ### Added
 
+- **A derived requirement may name its parents, where the project allows**
+  **it.** `[trace] derived_parents = "allow"` (default `"refuse"`): a derived
+  requirement that names parents is no longer TR-I-05; it traces up to them
+  for O-HLR-UP / O-LLR-UP like any requirement, still needs a rationale and
+  is still shown as derived. A configuration without the key keeps its
+  digest, so existing sidecars stay current (BF-TRACE-002, BF-TRACE-004).
+
+- **Status classes per kind of record.** `[trace.status.<kind>]` (system,
+  high-level, low-level, test-case, test-procedure) gives a status its own
+  class for that kind only; every other status falls back to
+  `[trace.status]`. A high-level requirement `specified` can be in force
+  while a low-level one `specified` is still planned. TR-I-04 lists the
+  statuses known for the record's kind. A configuration without such a
+  table keeps its digest. A status table written as an array, a status name
+  that is blank or has spaces around it, and `implicit` where an implicit
+  procedure is declared are refused (BF-TRACE-002, BF-TRACE-003).
+
 - **Object-code MC/DC on the command line and in the evidence.**
   `butterfly omcdc plugin` builds the QEMU trace plugin; `butterfly omcdc
   plan` maps a project's declared decisions in a flight ELF and prepares a
