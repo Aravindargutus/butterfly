@@ -481,7 +481,7 @@ by any hosted run.
 | Analysis baseline: what changed in flags, sources and object code since a recorded build<br><code>feature.baseline</code> | Handled, with caveats | Flag and object-code changes are proven on hand-built evidence only; on the example, crates/ingest/tests/baseline_discovery_e2e.rs plants a changed source hash in a copied baseline and asserts the function is reported source-changed. CI also runs `butterfly baseline` and `butterfly changes --baseline` on the example and checks only that they exit cleanly. Tracked in #192. | `c` | `crates/ingest/tests/synthetic.rs::baseline_compare_detects_flags_and_source_changes` |
 | Go to definition, from a ctags index<br><code>feature.go-to-definition</code> | Supported |  Tracked in #193. | `c-lib` | `crates/ingest/tests/tags.rs::produce_indexes_functions_headers_and_types` |
 | Provenance: every input named and hashed, with the caveats that apply<br><code>feature.provenance</code> | Supported |  Tracked in #194. | `c` | `crates/ingest/tests/e2e_demo_c.rs::provenance_names_every_input_of_the_example_and_carries_the_projection_caveat` |
-| Source revision: the git commit or SVN revision, and whether the files the build used are that revision's, judged by their hashes where the VCS allows it<br><code>feature.source-revision</code> | Not supported | Not yet demonstrated: ingest records it for git and SVN, and it is tested on temporary repositories (git: clean, modified, submodules, SHA-256, fsmonitor; SVN: mixed revisions, switched, sparse, externals, keywords and eol-style, a locked or newer-format working copy), but no example shows a clean and a modified build. SVN files with svn:keywords, svn:eol-style or svn:special are judged by svn status, not by hash. Tracked in #304. | — |  |
+| Source revision: the git commit or SVN revision, and whether the files the build used are that revision's, judged by their hashes where the VCS allows it<br><code>feature.source-revision</code> | Not supported | Not yet demonstrated: ingest records it for git and SVN, and it is tested on temporary repositories (git: clean, modified, submodules, SHA-256, fsmonitor; SVN: mixed revisions, switched, sparse, externals, keywords and eol-style, a locked or newer-format working copy), but no example shows a clean and a modified build. V1 requires a stable checkout and literal coverage paths. Debug-only remapping requires a verified origin map for credit. Declared coverage remapping refuses ingestion of source coverage. Untracked nested repositories and incomplete inventories withhold credit. SVN checks expanded keywords, line endings, scheduled replacements and links against BASE. See the source revision eligibility table in README.md. Tracked in #304. | — |  |
 | Security posture: loopback by default, tokens, read-only network listeners<br><code>feature.security</code> | Handled, with caveats | The proof needs no fixture and opens no example: `butterfly serve` refuses a plain-HTTP network listener before any evidence is read, so the test has no fixture to skip for. The example is named for the other half -- a token demanded on API requests, exercised against examples/c in crates/cli/tests/serve_auth.rs on the evidence and variant-listing routes -- and that test skips where the example has not been built. Tracked in #195. | `c` | `crates/cli/tests/serve_exposure.rs::a_network_listener_refuses_to_start_without_insecure_http` |
 | Dead-code candidates in the linked image<br><code>feature.dead-code</code> | Supported |  Tracked in #196. | `c` | `crates/ingest/tests/e2e_demo_c.rs::demo_c_end_to_end` |
 | The source-to-object review record<br><code>feature.source-to-object-review</code> | Handled, with caveats | Saving and removing a review is proven in a real browser, which ci-local runs only where Playwright is installed. The construct inventory that guides the review picks its vocabulary from the file extension, so C++ written in a `.h` header is read with the C vocabulary. Tracked in #196, #162. | `c-per-test` | `ui/browser/checks/review.cjs::a-review-saves-reloads-and-can-be-removed` |
@@ -572,9 +572,9 @@ instead, with `"passed": false`.
 
 Three gates judge requirements-based test results from Monarch, ingested with
 `--monarch-results`. `--require-test-results` needs them present and bound to
-this build: Monarch's executable or target image has the SHA-256 of an object
-Butterfly analysed, and Monarch's commit is Butterfly's source revision, with
-neither side carrying uncommitted changes. `--max-requirements-without-passing-test N`
+this build. The controlled `--build-record` must cover the measured inputs
+and the exact executable or target image that Monarch ran. Monarch and
+Butterfly must agree on the clean Git revision. `--max-requirements-without-passing-test N`
 bounds the requirements (tagged in code, or in the `--requirements` universe)
 that no passing Monarch test cites, and `--max-failed-requirements N` those
 cited by a test that did not pass and that no disposition explains (one with
@@ -662,9 +662,12 @@ design.
 
 ### Per-test coverage from a Monarch run
 
+Build and run from the same snapshot. See [Test-result credit in V1](#test-result-credit-in-v1)
+for the capture step. A new test run cannot prove when a cached binary was built.
+
 ```sh
 butterfly ingest build --source-root . \
-  --monarch-results monarch.jsonl --monarch-profiles coverage-profiles
+  --build-record ../new-build/build-record.json --monarch-results monarch.jsonl --monarch-profiles coverage-profiles
 ```
 
 A Monarch run made with `--coverage-profiles DIR` keeps each test's LLVM profile in
@@ -1900,12 +1903,12 @@ the reason, never a file judged on a guess. The file an absolute name gives
 is judged only by bytes with the MD5 the line tables record for it, where
 they record one: a file edited since the build, or edited for it and put
 back, is not what the build read, and is a doubt, as an absolute name the
-units record different MD5s for is. A file outside the working copy is not
-judged at all. An absolute name that is a directory names no file, and is a
+units record different MD5s for is. An external file must resolve to a regular file and match any DWARF
+checksum. Butterfly lists it outside version control. Only the checksum
+is compared for an external debug source, without embedding its contents. An absolute name that is a directory names no file, and is a
 doubt too. Names that share a reason make one doubt, naming the first five
 and counting the rest, and so do the files that could not be read, each
-named with why. For a definite state, build the analysis image without the
-prefix map, or with clang's DWARF 5. An unlinked ELF object's (`.o`) line
+named with why. For remapped sources, supply the build manifest described below. An unlinked ELF object's (`.o`) line
 tables are read with its relocations applied, as a linker applies them; an
 object whose line tables hold a relocation that is not applied is not
 analysed (see `c.unlinked-object` in the support matrix).
@@ -1939,15 +1942,16 @@ without `-g`, stripped, or a linked Mach-O image without its dSYM beside it),
 or with compressed debug sections (`-gz`, or a linker's
 `--compress-debug-sections`), which butterfly does not read. `ingest` says so
 in a caveat naming the image, and the record is `unknown`, naming such images
-with why, unless a file is `modified`. The coverage export's own names are as
-`llvm-cov` gives them, with `..` already folded by its text: a `..` after a
-symlink is resolved only where the line tables name the file.
+with why, unless a file is `modified`. Coverage exporters can retain or discard
+`..`. When the export retains it, Butterfly follows the original path.
+When it does not, a second possible physical source makes the coverage
+ambiguous and ingest refuses it.
 
 The state is one of three, never two:
 
 | state | means |
 |---|---|
-| `clean` | every file the build used that is in the working copy matched HEAD byte for byte |
+| `clean` | the recorded working-copy inputs matched the revision and ingest found no unexplained changes in the checkout |
 | `modified` | at least one did not: it differs (`content`, or only in `lineEndings`), HEAD does not hold it (`notInRevision`: untracked, or added but not committed), it is gone from disk (`missing`), or a submodule is not at the commit HEAD records (`submoduleCommit`); a symlink on a path the build named, a directory a `..` there left, or a file a `..` came after, that is not as the revision holds it is `content`, and a link or file the revision holds there that is gone, with a `..` after it, is `missing` |
 | `unknown` | it could not be established, with the reason: git missing, a repository git refuses (dubious ownership, `safe.directory`), no commits yet, a timeout, a corrupt repository, a file that could not be read, a relative line-table name no MD5 places, a file an absolute line-table name gives whose bytes are not what the build read, a line-table name with a `..` after a name no directory is at now, an image whose line tables were not read (none, or compressed), an SVN working copy that is locked or too new for the client (see [SVN](#svn)), or no git or SVN working copy at all |
 
@@ -1957,18 +1961,304 @@ count), a separate count of changed paths the evidence does not name
 (`outsideBuild`: an edited README, or a header included only for its types or
 macros, which the build did use), the files outside the working copy (a vendored SDK, system
 headers), listed as not under version control rather than as modified, each
-submodule holding build files with its checked-out and recorded commits, the
+submodule examined with its checked-out and recorded commits, the
 `origin` remote with any credentials removed, and the git that ran. A change
 in permissions alone is not a change: the build read the same bytes.
 
 Git runs through the bounded helper policy (#246) as
-`git --no-optional-locks -c core.fsmonitor=false`, with `GIT_DIR`,
+`git --no-replace-objects --no-optional-locks -c core.fsmonitor=false`, with `GIT_DIR`,
 `GIT_WORK_TREE`, `GIT_INDEX_FILE` and `GIT_CONFIG_*` cleared from its
 environment, and paths read NUL-separated. Changes outside the build are
 counted by content too, never through git's index, whose content filters can
-run programs a repository names.
+run programs a repository names. A successful Git exit can still omit
+an unreadable directory. Ingest treats an inventory diagnostic or broken
+record framing as incomplete evidence.
+
+### Test-result credit in V1
+
+| Build | Eligibility for credit |
+|---|---|
+| C with Clang and Make or CMake, C++ with Clang and CMake, stable Rust with Cargo | Controlled fresh Git snapshot, trusted builder record, matching run, verified sources and artifacts |
+| Ignored output directory or external output reached directly | Supported. Keep products separate from source inputs |
+| External selector, ambiguous parent traversal, VFS redirection, coverage remap, unexpanded options or outbound directory link | Rebuild from direct paths. An origins map alone cannot prove the build |
+| SVN, GCC/gcov, Bazel, nightly Rust, other routes or missing build record | Inspection only where source attribution is safe. No V1 test credit |
+
+A clean checkout and a matching executable do not prove when the executable
+was compiled. Pass the **original trusted CI record** with
+`ingest --build-record FILE`. Butterfly never discovers it from the build
+directory. Without it, raw results are diagnostic, the results-required
+gate exits 3, and Monarch profile ingest stops. Rebuild old evidence that
+claimed a positive binding. Generic and JUnit trace results need the same
+independent build identity. Use both `--require-test-results` and
+`--max-failed-requirements 0` to check binding and failure separately.
+
+A CI job with Python 3.11 or newer can run the following example from the
+project checkout. Replace the recipe and artifact names with yours.
+
+```sh
+python3 /path/to/butterfly/scripts/record_build.py \
+  --work ../new-build --builder "$PINNED_BUILDER_ID" \
+  --language c --system make --compiler clang \
+  --object app --executable tests-instr ci/build-clean
+```
+
+The helper checks out the pinned commit in a new directory. The reviewed
+executable recipe runs at its root. Write all products to
+`$BUTTERFLY_PRODUCTS`, including build-info.txt with expanded
+`flags_target` and `flags_instr`. Use the selected CC, CXX or RUSTC.
+For Cargo, pass the actual compiler from `rustup which rustc`. Keep the C++
+driver name when selecting clang++.
+Repeat `--object` in ingest order. For an aggregate export add
+`--coverage coverage.json` and name the tested analysis executable. For
+profiles, omit that flag and name the instrumented executable. Use the
+same snapshot for tests and ingest. For profiles, supply the products directory
+as the positional argument so ingest can find the instrumented executable.
+Pass at least one non-instrumented analysis object with `--object`.
+Pass the matching `--origins` file
+during capture if using a debug map. Keep the build record separately
+from the artifacts under CI control.
+
+The `butterfly-build/1` record is a trusted statement, **not signed**.
+The builder ID must identify the controlled environment, including SDKs
+and external inputs. Require a reviewed recipe that compiles all project
+units from the snapshot, uses committed generated inputs and imports no cached
+objects. Keep those inputs stable throughout the build. Do not let a
+project supply its own proof or run unreviewed recipes. The helper cannot
+enforce isolation or verify what an arbitrary script read. It declines
+submodules and directory symlinks in the tracked snapshot. Use a separately
+controlled build to pin submodule inputs recursively.
+Never stamp an old executable with a new checkout revision.
+
+For a controlled build or Monarch run, commit generated project files
+before capture. This includes a header or Rust module that only defines a
+threshold. A product checksum, read permission and a debug path map cannot
+establish ownership of external project code. Butterfly refuses an unsafe
+overlay. The verified Rust toolchain exception is described below.
+
+The controlled worker must pin and verify its installed SDK. For debug-only
+dependencies Butterfly recognises headers in the system Xcode macOS SDK
+by their exact CodeResources entry and SHA-256, or in the native Debian
+libc6-dev package by its installed file inventory and checksum. A package
+checksum is a consistency check within that trusted installation. For
+physical rust-src files it requires the matching target compiler and a
+rustup component entry. Other installations can lose credit. Measured
+external project files cannot use the debug-only exception.
+
+Re-ingest older snapshots with a build record. The current reader checks
+a digest of the source and index audit, build inputs and measurements on
+load. It never upgrades an old result from the current checkout. This
+consistency check assumes a trusted producer and evidence store.
+
+For independent `--tests` exports, keep one readable export per test ID.
+Butterfly strips the final extension and trailing `.coverage`, `-coverage`
+and `.cov` suffixes in that order. Two files with the same resulting ID
+leave reach unchecked for that test, even if only one file parses. A
+failed bound verdict still counts. If the Monarch run is unbound, its
+known tests remain unchecked even when a separate export reports a hit.
+
+
+### Source revision eligibility for V1 (frozen)
+
+This table covers source inspection for C, C++ and Rust. A clean source
+revision alone grants no test credit. The narrower test-result table
+above governs that decision. Platform qualification is separate. Use a controlled,
+unchanged checkout and record all compiler path options in build-info.txt.
+
+| Input | V1 decision | Evidence needed or action |
+|---|---|---|
+| Literal source paths in Git or SVN | Eligible | At least one verified in-tree input, a complete inventory, and agreement with the revision or BASE |
+| Rust toolchain or vendor source | Conditional | Matching target, compiler, unit and file ownership. Install matching libraries and rust-src where needed |
+| Clang or GCC, including C++ | Eligible | Supply the effective arguments and literal source names. Use matching LLVM or gcov tools |
+| Stable rustc | Eligible | Keep source paths literal. The standard prefix map is refused with coverage, including scoped use |
+| Rust nightly | Conditional | The supported unstable option is `-Zcoverage-options=condition` (also `-Z coverage-options=condition`). Other `-Z` options, including working-directory remapping, are refused |
+| Clang virtual files or substituted contents | Refused | Remove VFS overlays and frontend file redirection. A valid DWARF map cannot identify a different coverage input |
+| Unexpanded response or compiler configuration file | Refused | Record expanded options instead of `@file` or `--config` |
+| Debug-only path remapping | Conditional | Use a complete origin map and keep coverage paths literal |
+| Tracked link | Conditional | Verify the link and file. A collapsed coverage path with two possible physical sources is refused, even when the link is above `--source-root` |
+| Loose, staged or ignored link | Conditional | Bind every use to its original spelling, physical destination and bytes. A map cannot disambiguate a shortened coverage name with two possible owners |
+| Directory link out of the checkout | No release credit | Remove outbound links before ingest. An external selector is refused even with an exact map. Diagnostic checks also require a verified origin for every retained crossing |
+| Returning external selector in debug data | Conditional | An unverified link outside the checkout selecting a project file prevents clean revision credit |
+| Ordinary directories called `.git` or `.svn` | Inspected | Only the active version-control directory at the confirmed root is exempt from the inventory |
+| Recorded Git submodule | Conditional | Verify its checkout, recorded commit and inputs recursively |
+| Untracked nested Git repository | Unknown | Move it outside the checkout or record and verify it as a submodule |
+| Missing, partial or inconsistent VCS inventory | Unknown | Correct the diagnostic or incomplete response and ingest again |
+| Declared option that can rewrite coverage paths | Refused with source coverage | Rebuild with literal coverage paths. A DWARF map cannot prove which unit supplied the hits |
+| Ambiguous, stale or incomplete supplied origin map | Refused | Regenerate the map from the actual build or rebuild without path remapping |
+| Unreported flags, hidden build inputs or concurrent changes | Outside the guarantee | Use a controlled build, preserve all inputs, finish writes and ingest from a stable tree |
+
+Eligible and conditional inputs still have to pass all comparisons.
+A proven modification takes precedence over a doubt. An unknown revision
+cannot satisfy a revision-dependent gate. Refusal stops ingest before new
+evidence is published. A previously saved report describes its own run.
+
+### Remapped source paths
+
+For a remapped build, pass `--source-origins origins.json` to `butterfly ingest`.
+Have the build producer record the original paths and SHA-256 digests when
+compiling, with the ordered digests of the analyzed objects and any separate
+debug inputs when linking. Keep this file with the build. A matching file
+found later at the remapped name may be a different copy.
+
+```json
+{
+  "schema": "butterfly-source-origins/1",
+  "artifacts": ["<object SHA-256>", "<separate debug file SHA-256 if present>"],
+  "files": [
+    {"recorded": "/build/sensor.c", "source": "/work/src/sensor.c", "sha256": "<source SHA-256>"}
+  ]
+}
+```
+
+Use lowercase hex digests. List artifacts in ingest order, each object
+followed by its separate debug file if present. Use the exact DWARF names
+and absolute original paths. A plain `source` is the physical path recorded
+during the build. For a symlink, also supply `"resolved": "/work/src/sensor.c"`
+with the absolute physical destination observed during compilation. If the
+alias now names another file, even an identical copy, re-ingest refuses it.
+
+A loose or newly staged link inside the checkout cannot establish which
+tracked file the build selected. Without this binding the selection is
+unknown. A committed link is checked against the recorded target.
+
+Include headers and other source entries even when they have no line rows.
+An unused DWARF 5 primary entry repeating a referenced path and checksum in
+the same unit counts once. An unused Rust codegen label at index zero
+can also describe that unit when the source itself has a separate row.
+Each mapped name must have one contributor across all
+units and objects. Version 1 cannot distinguish two identical contributors.
+This also rules out a mapped header shared by several units. Rebuild with
+distinct mappings or use literal paths in a clean working copy. Include
+external sources only with explicit `--allow-external-source` authorization.
+Avoid a directory symlink followed by `..` in a compiler input. For example,
+if `b/link` points to `../a/sub`, the compiler can read `b/link/../f.c`
+from `a/f.c` and export its counts as `b/f.c`. A clean checkout can
+contain both files. Butterfly checks the original and recorded paths
+in the map, the versioned links, and links actually in the checkout.
+It checks directory entries even under ignored build folders because
+a unit without debug information can still supply counts. The inventory
+skips only the active root's Git or SVN administrative directory. It
+never descends through links or reads file contents. An incomplete
+inventory stops coverage ingest. The default budget is 100,000 entries.
+For a large generated tree, put build outputs outside the checkout.
+
+**Directory links that leave the checkout.** A second link in that
+external directory could return to a different project source. The
+compiler can remove both links from an exported name. Butterfly does
+not scan the external tree. V1 rejects this layout for release. Diagnostic coverage also requires that
+every exported file retains every outbound directory link and has a
+matching build-time origin. An external selector is always refused. Even an unrelated link to an external build
+folder can trigger this restriction. Use a checkout without those links
+and point the build at the output directory directly. An SDK file
+reached directly outside the checkout still uses the external-source
+policy. Debug-only inputs selected through an unverified external link
+cannot establish a clean revision.
+
+Butterfly refuses ambiguous coverage even if one candidate has no
+debug rows or both files have the same bytes. When the
+export has lost that distinction, a literal build of `b/f.c` can also
+be refused. Remove the ambiguity from the build checkout and rebuild.
+The check resolves each directory prefix before looking for alternatives.
+It still applies when an earlier alias leads to the directory and another
+alias redirects the rest of the path. A coverage spelling that keeps
+`link/..` follows the filesystem. An unrelated DWARF entry for the shorter
+spelling cannot claim those hits.
+
+Narrowing `--source-root` limits the sources Butterfly reads. It does
+not remove a tracked link from the identity check. A path can even leave
+the checkout by name and come back while resolving to a different file
+inside it.
+
+Functions use the file names in the coverage export. Two Rust functions
+whose paths shorten to the same name keep their own files, counts and
+source text when both original spellings are present. Duplicate file
+records and ambiguous shortened references are refused. A missing
+function source cannot borrow a file just because the basename matches.
+The same rule applies when projecting coverage onto instructions. If an
+inlined helper in `a/common.h` has no counters, the counts in `b/common.h`
+cannot supply its file ID or projected status. Its unmatched instructions
+remain unknown. This does not change measured execution data.
+
+The map applies to DWARF paths. A directory link used by two sources
+needs separate proof for both. A recorded name shared with coverage must
+open the same physical file with the same bytes, even if a second file
+looks identical. Butterfly checks this before writing evidence.
+
+For a debug-only remap, keep coverage paths pointing to the originals.
+V1 refuses source coverage when the build information declares file,
+coverage or Rust path remapping (a flag counts only as an argument of its
+own, `-ffile-prefix-map=...` or `--remap-path-prefix ...`, never as text
+inside a path), including compilation-directory overrides
+that can rewrite coverage. This applies with or without a manifest, even
+when a rule happens to leave a path unchanged. One unit can supply counts
+under another unit's genuine debug name. Version 1 records only DWARF
+origins and cannot distinguish those contributors. Prefer literal paths,
+or use only debug-specific remapping with a map.
+In `build-info.txt`, record the expanded arguments in `flags_target` and
+`flags_instr`, one list per line. Use spaces or tabs between arguments.
+Quote paths with spaces, for example `-I"/tmp/a --remap-path-prefix more"`.
+Single and double quotes, adjacent quoted parts and backslash escapes
+preserve argument boundaries. A quoted flag still counts, including with
+`-Xclang FLAG`, `-Xclang=FLAG`, `-Wp,FLAG` and `/clang:FLAG` or
+`-clang:FLAG`. Ingest accepts a single UTF-8 byte-order mark at the
+start of the record and hashes the original bytes. It rejects misplaced
+marks, unfinished quotes and unfinished escapes. It never runs a shell or reads response files. Build adapters
+must supply the effective options, including any hidden by wrappers.
+File redirection includes `-ivfsoverlay`, `-vfsoverlay` and Clang's
+`-remap-file`, including forwarded forms. Rust's `-Zremap-cwd-prefix`
+is refused with any path scope. These inputs stop ingest even with an
+origin map. Use a literal build and regenerate the coverage export.
+
+The supported configurations assume ordinary driver options that leave
+source selection visible. Record every effective argument list for the
+participating units. A missing record asserts a literal build under this
+contract. Butterfly cannot discover unreported options, new compiler
+semantics, arbitrary compiler plugins or preprocessing hidden by a build
+wrapper. Do not use such builds for revision credit.
+
+Butterfly records the manifest digest and rejects stale or incomplete maps. The build producer is trusted. Digests alone do not authenticate it.
+
+Virtual Rust files can be omitted when every referring unit matches the
+installed Rust libraries and their debug metadata. Dependency code emitted
+in an application unit also needs a matching crate identity for that file
+and the checksummed source in the matching `rust-src` component. Install
+the original compiler, target libraries and `rust-src` on the review host.
+
+Without a map, use a controlled build with literal paths. Declared prefix
+maps prevent a clean verdict or cause refusal as described above. A map covers only recorded names. Linking a
+file compiled without debug information can leave its source unnamed.
+With or without a map, unexplained edits outside the recorded paths yield
+`unknown`, including in submodules and unversioned SVN directories. This
+can include an unrelated README. An independently established modification
+still takes precedence.
+
+Use a clean checkout and keep build products in a separate output tree.
+Ingest checks the full Git index against HEAD as well as the working
+files, including staged edits, additions, removals, type changes, conflicts
+and visible untracked entries. A staged edit still withholds credit when
+the working file matches HEAD. Changing only the execute bit of a regular
+file after capture leaves its content identity unchanged. A file that looks like a compiler
+output or coverage export could also be embedded in the program. Keep
+generated products outside the checkout or in ignored build directories.
+Butterfly never excludes a directory on its own, its own output included,
+and never edits `.gitignore`. When a stray file withholds credit, the
+note keeps the first blocking entry even when more directories follow.
+If a file could not be checked, review read permissions and verification
+limits and retry. Commit or restore a confirmed edit. For an untracked
+file or directory, add its directory to `.gitignore`
+(`svn:ignore`) if it holds only generated files, or build outside the
+working copy. A file in an ignored directory that the build itself
+compiled is still judged, and is never clean for being ignored.
+Finish concurrent builds before ingest. Git replacement refs are disabled
+so the recorded commit always names the tree used for comparison.
+A clean tree alone cannot identify an undeclared remap, an
+ignored source or a build from a different checkout. Preserve the original
+build manifest when that distinction matters.
 
 ### SVN
+
+The comparison includes changelists and the parents of each source. A
+copied replacement directory changes the selected subtree even if SVN
+reports its children as normal and their checksums match the copy source.
 
 For an SVN working copy the revision is `svnversion`'s — `1234`, or
 `1230:1234` for a mixed-revision working copy — with the repository's UUID
@@ -1984,8 +2274,12 @@ the proof where it can be:
   `svn:eol-style` or `svn:special` is compared with its base checksum by the
   bytes ingest read (`svn.hashVerified`). An edit of the same length with its
   timestamp put back, which `svn status` does not see, is found;
-- a file with any of them legitimately differs from its base copy on disk, so
-  it is judged by `svn status` alone (`svn.statusOnly`), and a note says so.
+- line endings alone are normalised to LF for checksum comparison.
+  For keyword-expanded files, including files outside the named inputs,
+  ingest compares bytes with the local `svn cat -r BASE` output.
+  For a versioned link it compares the literal `link TARGET` bytes with
+  the BASE checksum, independently of the destination file. If comparison
+  is unavailable the revision remains uncertain.
 
 `svn status` also gives the rest: `modified`, `conflicted` and `obstructed`
 are `content`; `added`, `replaced`, unversioned and ignored files the build

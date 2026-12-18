@@ -224,15 +224,26 @@ fn a_line_count_beyond_the_aggregate_is_refused() {
 
 /// Two exports named t_clamp must not become two indistinguishable tests.
 #[test]
-fn a_duplicate_test_name_is_disambiguated() {
+fn a_duplicate_test_name_is_withheld() {
     let Some(r) = root() else { return };
     let d = scratch("dupname");
     let orig = r.join("build/tests/t_clamp.json");
     let copy = d.join("t_clamp.json");
     std::fs::copy(&orig, &copy).unwrap();
+    let malformed = d.join("t_clamp.coverage.json");
+    std::fs::write(&malformed, "{").unwrap();
+    for paths in [[&orig, &malformed], [&malformed, &orig], [&orig, &orig]] {
+        let ev = ingest_with(&r, &paths.map(PathBuf::clone));
+        assert!(ev.tests.is_empty());
+        assert!(ev.provenance.unavailable_tests["t_clamp"].contains("ambiguous"));
+    }
     let ev = ingest_with(&r, &[orig, copy]);
-    let names: Vec<&str> = ev.tests.iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(names, ["t_clamp", "t_clamp (2)"], "same stem, two identities");
+    assert!(ev.tests.is_empty());
+    assert!(ev.provenance.unavailable_tests["t_clamp"].contains("ambiguous"));
+    assert!(ev.functions.iter().all(|f| f.tests.is_empty()));
+    let saved = serde_json::to_string(&ev).unwrap();
+    let restored: butterfly_model::Evidence = serde_json::from_str(&saved).unwrap();
+    assert_eq!(restored.provenance.unavailable_tests, ev.provenance.unavailable_tests);
     ev.validate().expect("and the document validates");
     let _ = std::fs::remove_dir_all(&d);
 }

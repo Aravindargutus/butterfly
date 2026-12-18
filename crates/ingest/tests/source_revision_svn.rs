@@ -9,11 +9,9 @@
 //! Where Subversion is not installed the suite is a named skip -- a failure
 //! wherever the fixtures are required (#227), since CI installs it.
 //!
-//! SVN's base checksums are of each file's normal form (keywords unexpanded,
-//! LF line endings), so a file with `svn:keywords`, `svn:eol-style` or
-//! `svn:special` is judged by `svn status`; every other file the build used
-//! is compared with its base checksum by content. The controls show plain
-//! `svn status` missing an edit that the hash comparison finds.
+//! Check normalised line endings by hash and expanded keywords against
+//! the local BASE. Both comparisons must detect same-size, same-time
+//! edits that plain `svn status` misses.
 
 use butterfly_ingest::helper::Bounds;
 use butterfly_ingest::revision::{inspect, BuildFile, Recorded, Request};
@@ -722,12 +720,18 @@ fn keyword_and_eol_style_properties_on_an_unmodified_file_leave_it_clean() {
     let r = run(d, &files, &[]);
     assert_eq!(r.state, SourceState::Clean, "{r:#?}");
     let svn = r.svn.as_ref().unwrap();
-    // e.c's only translating property is svn:eol-style: it is compared by
-    // its normal form, LF line endings (#315); k.c's keyword is svn status's
-    assert_eq!((svn.hash_verified, svn.status_only), (2, 1), "{svn:?}");
-    assert!(r.notes.iter().any(|n| n.contains("svn status") && n.contains("svn:keywords")), "the record says how they were judged: {:?}", r.notes);
+    // e.c uses the normal form. k.c uses the locally expanded BASE.
+    assert_eq!((svn.hash_verified, svn.status_only), (2, 0), "{svn:?}");
+    assert!(r.notes.iter().any(|n| n.contains("svn cat -r BASE")), "{:?}", r.notes);
+    let p = d.join("src/k.c");
+    let when = fs::metadata(&p).unwrap().modified().unwrap();
+    let body = fs::read_to_string(&p).unwrap();
+    write(d, "src/k.c", body.replace("int k;", "int z;"));
+    fs::File::options().write(true).open(&p).unwrap().set_modified(when).unwrap();
+    assert_eq!(fx.svn(&["status", "src/k.c"]), "");
+    assert_eq!(changes(&run(d, &files, &[])), vec![("src/k.c".to_string(), Change::Content)]);
 
-    // and an edit to one is still seen, by svn status
+    // A visible edit is still detected.
     write(d, "src/k.c", "/* $Id$ */\nint k = 2;\n");
     let r = run(d, &files, &[]);
     assert_eq!(changes(&r), vec![("src/k.c".to_string(), Change::Content)]);
@@ -1061,7 +1065,7 @@ fn a_clean_svn_record_says_what_its_checksums_and_status_rest_on() {
     let r = run(d, &[d.join("src/a.c"), d.join("src/k.c")], &[]);
     assert_eq!(r.state, SourceState::Clean, "{r:#?}");
     let c = caveat(&r);
-    assert!(c.contains("svn status alone") && c.contains("timestamp"), "{c:?}");
+    assert!(!c.contains("svn status alone"), "{c:?}");
     // the checksum caveat counts only the files compared by hash
     assert!(c.contains("1 file(s) the build used were compared with the base checksums"), "{c:?}");
 }
@@ -1358,4 +1362,332 @@ fn a_link_that_cannot_be_followed_leaves_the_name_ambiguous() {
             assert!(matches!(&r.state, SourceState::Unknown(why) if why.contains("lib/util.c (unread)")), "{}: {r:#?}", d.display());
         }
     }
+}
+
+#[test]
+fn a_remapped_copy_cannot_hide_an_edited_original() {
+    let Some(fx) = repo_with("origin", &[("caller.c", "a"), ("orig.c", "b"), ("copy.c", "b")]) else { return };
+    let d = &fx.wc;
+    let run = || {
+        run_recorded_with(d, &[d.join("caller.c")], &[(d.join("copy.c"), Recorded::Nothing)], |req| {
+            req.line_units.entry(d.join("copy.c")).or_default();
+        })
+    };
+    assert_eq!(run().state, SourceState::Clean);
+    let original = d.join("orig.c");
+    let time = fs::metadata(&original).unwrap().modified().unwrap();
+    fs::write(&original, "c").unwrap();
+    fs::File::options().write(true).open(&original).unwrap().set_modified(time).unwrap();
+    assert!(matches!(run().state, SourceState::Unknown(_)));
+}
+
+#[test]
+fn revision_audit_covers_unversioned_subtrees_and_unusual_suffixes() {
+    let Some(fx) = standard() else { return };
+    let d = &fx.wc;
+    let inspect = || {
+        inspect_req(d, &[], &[d.join("src/a.c")], |q| {
+            q.line_units.entry(d.join("src/a.c")).or_default();
+        })
+    };
+    assert_eq!(inspect().state, SourceState::Clean);
+    write(d, "pkg/fault.c", "int is_fault(int n) { return n > 0; }");
+    assert!(unknown_reason(&inspect()).contains("pkg"));
+    fs::remove_file(d.join("pkg/fault.c")).unwrap();
+    fs::remove_dir(d.join("pkg")).unwrap();
+    assert_eq!(inspect().state, SourceState::Clean);
+    write(d, "fault.in", "fn is_fault(n: i32) -> bool { n > 0 }");
+    assert!(unknown_reason(&inspect()).contains("fault.in"));
+}
+
+#[test]
+fn an_unversioned_selector_cannot_establish_a_build_destination() {
+    let Some(fx) = repo_with("loose-selector", &[("aaa.c", "a"), ("bbb.c", "b")]) else { return };
+    let d = &fx.wc;
+    let link = d.join("active.c");
+    let audit = || inspect_req(d, &[], std::slice::from_ref(&link), |q| q.audit_checkout = true);
+    for target in ["aaa.c", "bbb.c"] {
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        assert!(unknown_reason(&audit()).contains("active.c"));
+        fs::remove_file(&link).unwrap();
+    }
+    std::os::unix::fs::symlink("aaa.c", &link).unwrap();
+    fx.svn(&["add", "active.c"]);
+    assert!(unknown_reason(&audit()).contains("active.c"));
+}
+
+#[test]
+fn a_versioned_selector_is_compared_even_when_its_length_and_time_match() {
+    let Some(fx) = repo_with("cached-selector", &[("aaa.c", "a"), ("bbb.c", "b")]) else { return };
+    let d = &fx.wc;
+    let link = d.join("active.c");
+    std::os::unix::fs::symlink("aaa.c", &link).unwrap();
+    fx.svn(&["add", "active.c"]);
+    fx.svn(&["commit", "-q", "-m", "record link"]);
+    fx.svn(&["update", "-q"]);
+    let audit = || inspect_req(d, &[], std::slice::from_ref(&link), |q| q.audit_checkout = true);
+    let before = audit();
+    assert_eq!(before.state, SourceState::Clean);
+    assert_eq!(before.svn.unwrap().status_only, 0);
+    let stamp = scratch("link-stamp").join("time");
+    let time = fs::symlink_metadata(&link).unwrap().modified().unwrap();
+    fs::File::create(&stamp).unwrap().set_modified(time).unwrap();
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("bbb.c", &link).unwrap();
+    assert!(Command::new("touch").args(["-h", "-r"]).arg(&stamp).arg(&link).status().unwrap().success());
+    assert_eq!(fx.svn(&["status", "active.c"]), "");
+    assert_eq!(changes(&audit()), vec![("active.c".to_string(), Change::Content)]);
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("aaa.c", &link).unwrap();
+    assert_eq!(audit().state, SourceState::Clean);
+}
+
+#[test]
+fn unrelated_keyword_file_is_compared_with_expanded_base() {
+    let Some(fx) = repo_with("outside-keywords", &[("a.c", "a"), ("LICENSE", "release $Id$\n")]) else { return };
+    let d = &fx.wc;
+    fx.svn(&["propset", "svn:keywords", "Id", "LICENSE"]);
+    fx.svn(&["commit", "-q", "-m", "expand Id"]);
+    fx.svn(&["update", "-q"]);
+    let audit = || inspect_req(d, &[], &[d.join("a.c")], |q| q.audit_checkout = true);
+    assert_eq!(audit().state, SourceState::Clean);
+    let file = d.join("LICENSE");
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains("$Id:"));
+    let time = fs::metadata(&file).unwrap().modified().unwrap();
+    write(d, "LICENSE", text.replace("release", "Release"));
+    fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+    assert_eq!(fx.svn(&["status", "LICENSE"]), "");
+    assert!(unknown_reason(&audit()).contains("LICENSE"));
+    write(d, "LICENSE", &text);
+    assert_eq!(audit().state, SourceState::Clean);
+}
+
+#[test]
+fn svn_changelist_cannot_hide_a_copied_replacement() {
+    let Some(fx) = repo_with("changelist", &[("a.c", "negative"), ("b.c", "positive")]) else { return };
+    let inspect = |path: &str| inspect_req(&fx.wc, &[], &[fx.wc.join(path)], |q| q.audit_checkout = true);
+    fx.svn(&["changelist", "review", "a.c"]);
+    assert_eq!(inspect("a.c").state, SourceState::Clean);
+    fx.svn(&["delete", "a.c"]);
+    fx.svn(&["copy", "b.c", "a.c"]);
+    fx.svn(&["changelist", "review", "a.c"]);
+    let xml = fx.svn(&["status", "--xml"]);
+    assert!(xml.contains("<changelist") && xml.contains("item=\"replaced\""), "{xml}");
+    assert_eq!(changes(&inspect("a.c")), vec![("a.c".into(), Change::NotInRevision)]);
+    assert!(unknown_reason(&inspect("b.c")).contains("a.c"));
+    fx.svn(&["changelist", "--remove", "a.c"]);
+    assert_eq!(inspect("a.c").state, SourceState::Modified);
+    fx.svn(&["revert", "a.c"]);
+    assert_eq!(inspect("a.c").state, SourceState::Clean);
+}
+
+#[test]
+fn svn_copied_parent_cannot_verify_its_own_descendants() {
+    let Some(fx) = repo_with("changed-parent", &[("code/sub/a.c", "negative"), ("code/sub/b.c", "negative"), ("code2/sub/a.c", "positive"), ("code2/sub/b.c", "positive")]) else {
+        return;
+    };
+    let audit = |names: &[&str]| inspect_req(&fx.wc, &[], &names.iter().map(|s| fx.wc.join(s)).collect::<Vec<_>>(), |q| q.audit_checkout = true);
+    let children = ["code/sub/a.c", "code/sub/b.c"];
+    assert_eq!(audit(&children).state, SourceState::Clean);
+    fx.svn(&["delete", "code"]);
+    fx.svn(&["copy", "code2", "code"]);
+    let r = audit(&children);
+    assert_eq!(changes(&r), vec![("code".into(), Change::NotInRevision)]);
+    assert_eq!(r.modified_count, 1);
+    assert_eq!(r.outside_build, Some(0));
+    assert!(unknown_reason(&audit(&["code2/sub/a.c"])).contains("code"));
+    fx.svn(&["revert", "-R", "code"]);
+    assert_eq!(audit(&children).state, SourceState::Clean);
+}
+
+#[test]
+fn a_partial_svn_inventory_cannot_certify_a_copied_file() {
+    let Some(fx) = repo_with("status-shape", &[("a.c", "negative"), ("b.c", "positive"), ("c.c", "unchanged")]) else { return };
+    let tools = scratch("status-shape");
+    let real = tool("svn").unwrap();
+    let inspect = |answer: &str, files: &[&str]| {
+        let wrapper = stub(&tools, "svn", &format!("if [ \"$1\" = status ]; then {answer}; exit 0; fi\nexec '{}' \"$@\"", real.display()));
+        let named: Vec<_> = files.iter().map(|n| fx.wc.join(n)).collect();
+        inspect_req(&fx.wc, &[], &named, |q| {
+            q.audit_checkout = true;
+            q.svn = Some(wrapper);
+        })
+    };
+    let empty = r#"echo '<status><target path="."/></status>'"#;
+    assert_eq!(inspect(empty, &["a.c"]).state, SourceState::Clean);
+    let cases = [
+        r#"echo 'svn: warning: omitted subtree' >&2; echo '<status><target path="."/></status>'"#,
+        "echo '<status/>'",
+        r#"echo '<status><target path="wrong"/></status>'"#,
+        r#"echo '<status><target path="."/><target path="."/></status>'"#,
+        r#"echo '<status><target path="."><entry path="a.c"><wc-status item="unrecognized"/></entry></target></status>'"#,
+        r#"echo '<status><target path="."/><changelist name="x"><entry path="a.c"/></changelist></status>'"#,
+        r#"echo '<status><target path="."><entry path="a.c"><wc-status item="normal" item="modified"/></entry></target></status>'"#,
+        r#"echo '<other/><status><target path="."/></status>'"#,
+        "echo '<status><target>'",
+    ];
+    // Detect malformed results even when svn info supplies no other clue.
+    for case in cases {
+        assert!(unknown_reason(&inspect(case, &["a.c"])).contains("svn status"), "{case}");
+    }
+    fx.svn(&["delete", "a.c"]);
+    fx.svn(&["copy", "b.c", "a.c"]);
+    fx.svn(&["changelist", "review", "a.c"]);
+    for case in cases.into_iter().chain([empty]) {
+        assert!(unknown_reason(&inspect(case, &["a.c"])).contains("svn status"), "{case}");
+    }
+    write(&fx.wc, "c.c", "changed");
+    assert_eq!(changes(&inspect(empty, &["a.c", "c.c"])), vec![("c.c".to_string(), Change::Content)]);
+}
+
+#[test]
+fn u1_svn_first_diagnostic_survives_later_directories() {
+    let Some(fx) = repo_with("first-doubt", &[("a.c", "source"), ("A_README", "unchanged")]) else { return };
+    let audit = || inspect_req(&fx.wc, &[], &[fx.wc.join("a.c")], |q| q.audit_checkout = true);
+    write(&fx.wc, "A_README", "changed");
+    write(&fx.wc, "z_out2/out", "two");
+    write(&fx.wc, "z_out1/out", "one");
+    let r = audit();
+    let why = unknown_reason(&r);
+    assert!(why.starts_with("A_README:") && why.contains("Commit or restore"), "{why}");
+    assert_eq!(r.outside_build, Some(3));
+    fx.svn(&["revert", "A_README"]);
+    let r = audit();
+    assert!(unknown_reason(&r).starts_with("z_out1:"), "{r:?}");
+    assert_eq!(r.outside_build, Some(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn u1_svn_read_error_is_not_an_edit() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(fx) = repo_with("read-doubt", &[("a.c", "source"), ("A_README", "unchanged")]) else { return };
+    let audit = || inspect_req(&fx.wc, &[], &[fx.wc.join("a.c")], |q| q.audit_checkout = true);
+    let path = fx.wc.join("A_README");
+    let saved = fs::metadata(&path).unwrap().permissions();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let locked = fs::read(&path).is_err().then(audit);
+    fs::set_permissions(&path, saved).unwrap();
+    if let Some(r) = locked {
+        let why = unknown_reason(&r);
+        assert!(why.contains("A_README") && why.contains("read permissions") && !why.contains("Commit or restore"), "{why}");
+    }
+    assert_eq!(audit().state, SourceState::Clean);
+}
+
+#[cfg(unix)]
+#[test]
+fn u1_svn_collapsed_link_cannot_give_coverage_to_a_sibling() {
+    let Some(fx) = repo_with("svn-collapse", &[("a/sub/keep", ""), ("a/f.c", "int f(void){\nreturn 1;\n}\n"), ("b/f.c", "int f(void){\nreturn 0;\n}\n")]) else { return };
+    std::os::unix::fs::symlink("../a/sub", fx.wc.join("b/link")).unwrap();
+    fx.svn(&["add", "b/link"]);
+    fx.svn(&["commit", "-m", "link"]);
+    fx.svn(&["update"]);
+    let out = scratch("svn-collapse-out");
+    let opts = butterfly_ingest::IngestOptions { coverage_json: out.join("coverage.json"), source_root: Some(fx.wc.clone()), ..Default::default() };
+    let probe = |p: &str| {
+        fs::write(&opts.coverage_json, export(&[fx.wc.join(p).to_str().unwrap()])).unwrap();
+        butterfly_ingest::ingest(&opts).map(|ev| ev.provenance.source_revision.unwrap()).map_err(|e| format!("{e:#}"))
+    };
+    assert_eq!(probe("a/f.c").unwrap().state, SourceState::Clean);
+    assert!(probe("b/f.c").unwrap_err().contains("ambiguous coverage source"));
+}
+
+#[cfg(unix)]
+#[test]
+fn u1_svn_intermediate_alias_and_suffix_link() {
+    let Some(fx) = repo_with("svn-junction", &[("a/sub/keep", ""), ("a/f.c", "int f(void){\nreturn 1;\n}\n"), ("c/f.c", "int f(void){\nreturn 0;\n}\n"), ("long/keep", "")]) else {
+        return;
+    };
+    for (target, path) in [("long", "b"), ("../a/sub", "long/link"), ("../c/f.c", "long/f.c")] {
+        std::os::unix::fs::symlink(target, fx.wc.join(path)).unwrap();
+        fx.svn(&["add", path]);
+    }
+    fx.svn(&["commit", "-m", "aliases"]);
+    fx.svn(&["update"]);
+    let out = scratch("svn-junction-out");
+    let opts = butterfly_ingest::IngestOptions { coverage_json: out.join("coverage.json"), source_root: Some(fx.wc.clone()), ..Default::default() };
+    let probe = |p: &str| {
+        fs::write(&opts.coverage_json, export(&[fx.wc.join(p).to_str().unwrap()])).unwrap();
+        butterfly_ingest::ingest(&opts).map(|ev| ev.provenance.source_revision.unwrap()).map_err(|e| format!("{e:#}"))
+    };
+    assert_eq!(probe("b/link/../f.c").unwrap().state, SourceState::Clean);
+    assert!(probe("b/f.c").unwrap_err().contains("ambiguous coverage source"));
+}
+
+#[cfg(unix)]
+#[test]
+fn u1_v4_svn_links_above_source_root_and_nested_parents() {
+    let src = "int f(void){\n return 1;\n}\n";
+    let Some(fx) = repo_with("svn-v4", &[("a/sub/deep/keep", ""), ("a/f.c", src), ("b/f.c", src), ("b/n/sub/keep", ""), ("b/n/b/g.c", src), ("b/g.c", src), ("b/only.c", src)])
+    else {
+        return;
+    };
+    for (target, path) in [("..", "b/up"), ("a/sub/deep", "pick"), ("b/n/sub", "select")] {
+        std::os::unix::fs::symlink(target, fx.wc.join(path)).unwrap();
+        fx.svn(&["add", path]);
+    }
+    fx.svn(&["commit", "-m", "directory links"]);
+    fx.svn(&["update"]);
+    let out = scratch("svn-v4-out");
+    for root in [fx.wc.clone(), fx.wc.join("b")] {
+        let opts = butterfly_ingest::IngestOptions { coverage_json: out.join("coverage.json"), source_root: Some(root), ..Default::default() };
+        let probe = |p: &str| {
+            fs::write(&opts.coverage_json, export(&[fx.wc.join(p).to_str().unwrap()])).unwrap();
+            butterfly_ingest::ingest(&opts).map(|ev| ev.provenance.source_revision.unwrap()).map_err(|e| format!("{e:#}"))
+        };
+        // b/up/.. leaves this working copy. A sibling's apparent
+        // uniqueness cannot exclude an erased external hop.
+        assert!(probe("b/only.c").unwrap_err().contains("can leave the checkout"));
+        for p in ["b/f.c", "b/g.c"] {
+            assert!(probe(p).unwrap_err().contains("ambiguous coverage source"), "{p}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn u1_v5_svn_an_ignored_directory_can_hold_a_cancelled_selector() {
+    let src = "int f(void){\n return 1;\n}\n";
+    let Some(fx) = repo_with("svn-loose", &[("a/d/sub/keep", ""), ("a/f.c", src), ("b/f.c", src), ("b/only.c", src)]) else {
+        return;
+    };
+    fx.svn(&["propset", "svn:ignore", "generated", "b"]);
+    fx.svn(&["commit", "-m", "ignore generated directory"]);
+    fx.svn(&["update"]);
+    fs::create_dir(fx.wc.join("b/generated")).unwrap();
+    std::os::unix::fs::symlink("../../a/d/sub", fx.wc.join("b/generated/pick")).unwrap();
+    assert_eq!(fx.wc.join("b/generated/pick/../../f.c").canonicalize().unwrap(), fx.wc.join("a/f.c"));
+    let out = scratch("svn-loose-out");
+    let opts = butterfly_ingest::IngestOptions { coverage_json: out.join("coverage.json"), source_root: Some(fx.wc.join("b")), ..Default::default() };
+    let probe = |file: &str| {
+        fs::write(&opts.coverage_json, export(&[fx.wc.join(file).to_str().unwrap()])).unwrap();
+        butterfly_ingest::ingest(&opts).map(|e| e.provenance.source_revision.unwrap()).map_err(|e| format!("{e:#}"))
+    };
+    assert_eq!(probe("b/only.c").unwrap().state, SourceState::Clean);
+    assert!(probe("b/f.c").unwrap_err().contains("ambiguous coverage source"));
+}
+
+#[cfg(unix)]
+#[test]
+fn u1_v6_svn_does_not_skip_a_directory_just_because_it_is_named_git() {
+    let src = "int f(void){\n return 1;\n}\n";
+    let Some(fx) = repo_with("admin-name", &[("a/d/sub/keep", ""), ("a/f.c", src), ("b/f.c", src), ("b/other.c", src)]) else {
+        return;
+    };
+    fx.svn(&["propset", "svn:ignore", ".git", "b"]);
+    fx.svn(&["commit", "-m", "ignore .git"]);
+    fx.svn(&["update"]);
+    fs::create_dir(fx.wc.join("b/.git")).unwrap();
+    std::os::unix::fs::symlink("../../a/d/sub", fx.wc.join("b/.git/pick")).unwrap();
+    assert!(fx.svn(&["status"]).is_empty());
+    let out = scratch("admin-name-out");
+    let opts = butterfly_ingest::IngestOptions { coverage_json: out.join("coverage.json"), source_root: Some(fx.wc.clone()), ..Default::default() };
+    let probe = |file: &str| {
+        fs::write(&opts.coverage_json, export(&[fx.wc.join(file).to_str().unwrap()])).unwrap();
+        butterfly_ingest::ingest(&opts).map(|e| e.provenance.source_revision.unwrap().state).map_err(|e| format!("{e:#}"))
+    };
+    assert!(probe("b/f.c").unwrap_err().contains("ambiguous coverage source"));
+    assert_eq!(probe("b/other.c").unwrap(), SourceState::Clean);
 }

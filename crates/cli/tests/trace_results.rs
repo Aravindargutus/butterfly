@@ -8,6 +8,9 @@
 //!
 //! Runs only when that example has been built.
 
+#[path = "../../testsupport/fixtures/receipt.rs"]
+mod receipt;
+
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -49,6 +52,12 @@ fn project() -> Option<(PathBuf, String)> {
     assert_eq!(c, Some(0), "{e}");
     let mut ev: Value = serde_json::from_slice(&std::fs::read(d.join("evidence.json")).unwrap()).unwrap();
     ev["provenance"]["sourceRevision"] = json!({ "vcs": "git", "id": { "revision": REV }, "state": "clean", "verifiedCount": 1, "capturedAt": "ingest" });
+    let mut provenance: butterfly_model::Provenance = serde_json::from_value(ev["provenance"].clone()).unwrap();
+    receipt::fixture(&mut provenance);
+    ev["provenance"] = json!(provenance);
+    let mut fixture: butterfly_model::Evidence = serde_json::from_value(ev).unwrap();
+    fixture.record_source_audit().unwrap();
+    let ev = json!(fixture);
     std::fs::write(d.join("evidence.json"), serde_json::to_string(&ev).unwrap()).unwrap();
     let object = ev["provenance"]["inputs"].as_array().unwrap().iter().find(|i| i["role"] == "object").expect("an analysed object")["sha256"].as_str().unwrap().to_string();
     std::fs::write(

@@ -14,10 +14,11 @@
 //!
 //! The files judged are the files the build used: the coverage file list,
 //! with the bytes ingest read, plus the files the DWARF line tables name,
-//! which this reads itself when they are inside the working copy. A file
+//! read here for revision or line-table checksum comparison. A file
 //! outside the working copy (a vendored SDK, a system header) is listed as
-//! not under version control. Changed files the build does not use are
-//! counted separately and do not make the build modified.
+//! not under version control. Ingest counts changes beyond those paths
+//! separately. An unexplained change prevents a clean verdict because
+//! coverage and debug data can omit an input.
 //!
 //! Three states, never two: anything that stops the comparison -- no git, a
 //! refused repository, no commits, a timeout, a corrupt object store, a file
@@ -26,11 +27,12 @@
 //! The layer is shaped for two systems. [`detect`] finds the working copy by
 //! looking for `.git` or `.svn` without running either; each system then
 //! fills the same [`SourceRevision`]. SVN (#301) is in [`svn`]: there the
-//! base checksums are of each file's normal form, so a file whose
-//! properties translate it (keywords, eol-style) is judged by `svn status`,
-//! and every other file by its hash.
+//! base checksums are of each file's normal form. Compare normalised
+//! line endings by hash and keyword expansions by the local BASE bytes.
 
 mod svn;
+mod toolchain;
+use toolchain::Toolchains;
 
 use crate::helper::{self, Bounds, HelperError};
 use butterfly_model::revision::*;
@@ -142,9 +144,65 @@ pub struct Request<'a> {
     /// compiled from are not among `files`, so the record is not clean: a
     /// doubt, unless a file is modified (review of 5b3d964).
     pub unread_lines: Vec<(String, String)>,
+    /// The Rust toolchains on this machine, each by its sysroot: what says
+    /// whether a `/rustc/<commit>/` name is the toolchain's own source
+    /// (see the toolchain module). [`Request::new`] finds rustup's
+    /// toolchains and the one a `rustc` on `PATH` sits in.
+    pub rust_sysroots: Vec<PathBuf>,
+    /// The build declares remapped paths without a source manifest.
+    pub declared_remap: bool,
+    /// Ingest may see only a subset of a build, even with no line tables.
+    /// Check for potential inputs beyond the explicitly requested files.
+    pub audit_checkout: bool,
+    /// A loose link can be credited only if *every* observed use is
+    /// covered by its own source spelling, physical path and bytes.
+    origin_links: BTreeSet<PathBuf>,
+    /// For each line-table name (as in `files`), the compilation units whose
+    /// line tables give it: `DW_AT_name` and `DW_AT_comp_dir`. What says
+    /// whose file a `/rustc/<commit>/` name is ([`Toolchains::owner`]).
+    pub line_units: HashMap<PathBuf, BTreeSet<crate::objectcode::SourceUnit>>,
 }
 
 impl<'a> Request<'a> {
+    /// With a manifest the request contains the opened coverage files
+    /// and the verified snapshots. Check each use before merging by path.
+    pub(crate) fn bind_origins(&mut self, sources: &[super::origins::Snapshot]) {
+        let originals: BTreeMap<_, _> = sources.iter().map(|s| (s.spelling(), s)).collect();
+        let mut unbound = BTreeSet::new();
+        for file in &self.files {
+            let Some(name) = file.spelled.as_deref() else { continue };
+            let Some(walk) = walk_on(name, &file.path) else { continue };
+            let bound = originals.get(name.as_os_str()).is_some_and(|s| s.matches(file));
+            if bound {
+                self.origin_links.extend(walk.through);
+            } else {
+                unbound.extend(walk.through);
+            }
+        }
+        self.origin_links.retain(|link| !unbound.contains(link));
+    }
+
+    /// An out-of-tree directory is opaque to the checkout inventory. Each
+    /// exported path must retain each such hop. A proof for one input must
+    /// not cover an unrelated spelling, even where the two end at one file.
+    pub(super) fn proves_crossing(&self, file: &BuildFile<'_>, outbound: &BTreeSet<PathBuf>) -> bool {
+        let Some(name) = file.spelled.as_deref() else { return false };
+        let Some(walk) = walk_on(name, &file.path) else { return false };
+        if walk.lost.is_some() || walk.through.len() < outbound.len() {
+            return false;
+        }
+        let seen: BTreeSet<_> = walk.through.into_iter().collect();
+        outbound.is_subset(&seen) && outbound.is_subset(&self.origin_links)
+    }
+
+    fn unproved_link(&self, path: &Path) -> bool {
+        self.audit_origins() && !self.origin_links.contains(path)
+    }
+
+    fn audit_origins(&self) -> bool {
+        self.audit_checkout || !self.line_units.is_empty()
+    }
+
     /// With git and svn resolved on `PATH` and the standard helper bounds.
     pub fn new(start: PathBuf, files: Vec<BuildFile<'a>>) -> Request<'a> {
         let mut req = Request {
@@ -158,9 +216,15 @@ impl<'a> Request<'a> {
             max_outside_bytes: 1 << 30,
             max_walk_entries: 100_000,
             unread_lines: Vec::new(),
+            rust_sysroots: Vec::new(),
+            line_units: HashMap::new(),
+            declared_remap: false,
+            audit_checkout: false,
+            origin_links: BTreeSet::new(),
         };
         if let Some(path) = std::env::var_os("PATH") {
             req.resolve_tools_in(&path);
+            req.rust_sysroots = rust_sysroots(&path);
         }
         req
     }
@@ -174,6 +238,29 @@ impl<'a> Request<'a> {
         self.svn = resolve_in(path_var, "svn");
         self.svnversion = self.svn.as_deref().and_then(Path::parent).and_then(|d| resolve_in(d.as_os_str(), "svnversion")).or_else(|| resolve_in(path_var, "svnversion"));
     }
+}
+
+/// The Rust toolchains on this machine, by sysroot: rustup's
+/// (`$RUSTUP_HOME/toolchains/*`, by default `~/.rustup`), and the directory
+/// above the `bin` of each `rustc` on `path_var` that has a `lib/rustlib`
+/// (a toolchain installed without rustup). Nothing is run.
+pub fn rust_sysroots(path_var: &OsStr) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let home = std::env::var_os("RUSTUP_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rustup")));
+    if let Some(Ok(rd)) = home.map(|h| std::fs::read_dir(h.join("toolchains"))) {
+        let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.join("lib/rustlib").is_dir()).collect();
+        v.sort();
+        out.extend(v);
+    }
+    for dir in std::env::split_paths(path_var) {
+        let rustc = dir.join("rustc");
+        if let Some(root) = rustc.canonicalize().ok().and_then(|r| r.parent()?.parent().map(Path::to_path_buf)) {
+            if root.join("lib/rustlib").is_dir() && !out.contains(&root) {
+                out.push(root);
+            }
+        }
+    }
+    out
 }
 
 /// The working copy `start` is in, found by looking for `.git` or `.svn` in
@@ -191,8 +278,43 @@ pub fn detect(start: &Path) -> Option<(Vcs, PathBuf)> {
     None
 }
 
+/// No physical file, including a real file at a virtual-looking path, may
+/// be dropped from a build manifest. Use original spellings independently.
+pub(crate) fn check_omitted<'a>(files: impl Iterator<Item = (&'a String, &'a crate::objectcode::NameMd5)>) -> anyhow::Result<()> {
+    let roots = rust_sysroots(&std::env::var_os("PATH").unwrap_or_default());
+    let mut toolchains = Toolchains::new(&roots);
+    for (name, record) in files {
+        let path = Path::new(name);
+        anyhow::ensure!(
+            path.is_absolute() && path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) && toolchains.owner(path, Some(&record.units)).is_ok(),
+            "source origins omit {name}"
+        );
+    }
+    Ok(())
+}
+
 /// Read the revision and judge the files the build used against it.
 pub fn inspect(req: &Request) -> SourceRevision {
+    inspect_with_links(req, &mut Vec::new()).0
+}
+
+fn system_prefix(link: &Path, top: &Path) -> bool {
+    // Project aliases can be switched to an ancestor of the checkout.
+    // Only fixed system aliases with the expected physical parent qualify.
+    cfg!(target_os = "macos")
+        && [("/tmp", "/private/tmp"), ("/var", "/private/var"), ("/etc", "/private/etc")]
+            .iter()
+            .any(|(name, real)| link == Path::new(name) && top.starts_with(real) && link.canonicalize().is_ok_and(|target| target == Path::new(real)))
+}
+
+/// Only an inventoried link or an independently verified host prefix
+/// can be used to select source text. Ending inside the tree is insufficient.
+pub(super) fn external_selector(name: &Path, top: &Path) -> Option<PathBuf> {
+    resolve(name).through.into_iter().find(|p| !p.starts_with(top) && !system_prefix(p, top) && p.symlink_metadata().is_ok_and(|m| m.is_symlink()))
+}
+
+/// Reuse the same bounded VCS inventory for coverage path checks.
+pub(super) fn inspect_with_links(req: &Request, links: &mut Vec<PathBuf>) -> (SourceRevision, Option<PathBuf>) {
     let found = detect(&req.start);
     // where the file system finds a name in any case, the build may have
     // spelled a file in another case than the working copy does (review of
@@ -201,11 +323,39 @@ pub fn inspect(req: &Request) -> SourceRevision {
     let prepared = prepare(req, fold);
     let mut rev = match found {
         None => SourceRevision::unknown(Vcs::None, "the sources are not in a git or SVN working copy"),
-        Some((Vcs::Svn, root)) => svn::inspect(req, &prepared, &root),
-        Some((_, _)) => git_inspect(req, &prepared),
+        Some((Vcs::Svn, root)) => svn::inspect(req, &prepared, &root, links),
+        Some((_, _)) => git_inspect(req, &prepared, links),
     };
+    // Git and SVN judge only names under their respective roots. A
+    // checkout file can also be selected by an unversioned link outside
+    // that root. Check it before allowing a clean result, including when
+    // the only record of the path is in a debug table.
+    if req.audit_origins() && matches!(rev.state, SourceState::Clean) {
+        if let Some(top) = rev.root.as_deref().map(Path::new) {
+            let absolute = prepared.files.iter().map(|f| (&f.path, &f.through));
+            let placed = prepared.by_md5.iter().map(|m| (&m.at, &m.through));
+            let mut traversed = absolute.chain(placed).filter(|(path, _)| path.starts_with(top)).flat_map(|(_, links)| links);
+            if let Some(link) = traversed.find(|p| {
+                !p.starts_with(top)
+                    && req.unproved_link(p)
+                    && p.symlink_metadata().is_ok_and(|m| m.is_symlink())
+                    // A system prefix such as /tmp -> /private/tmp only
+                    // locates the checkout. It does not select a file in it.
+                    && !system_prefix(p, top)
+            }) {
+                rev.state = SourceState::Unknown(format!("{}: an external link selected a source without a verified build-time destination", link.display()));
+            }
+        }
+    }
+    if req.declared_remap && matches!(rev.state, SourceState::Clean) {
+        rev.state = SourceState::Unknown("declared source path remapping needs --source-origins".into());
+    }
     rev.captured_at = CapturedAt::Ingest;
-    rev
+    // Check the complete inventory, before the public unversioned list's
+    // display limit. Access permission and an origin map grant no ownership.
+    // Only the units matched to the installed toolchain may be exempt.
+    let external = rev.root.as_deref().and_then(|top| prepared.files.iter().find(|f| !f.path.starts_with(top) && !prepared.owned.contains(&f.path)).map(|f| f.path.clone()));
+    (rev, external)
 }
 
 /// Whether the file system at `root`, the top of a working copy, finds a
@@ -305,6 +455,9 @@ struct Prepared<'a> {
     unresolved: Vec<Unresolved>,
     /// The relative names an MD5 placed.
     by_md5: Vec<Md5Placement>,
+    /// The `/rustc/<commit>/` names, as placed, that only the Rust
+    /// toolchain's own units give ([`Toolchains::owner`]).
+    owned: BTreeSet<PathBuf>,
     /// The paths a name other than a relative one gives: an absolute name,
     /// or a file ingest read.
     named: BTreeSet<PathBuf>,
@@ -596,6 +749,12 @@ enum Unplaced {
     /// An absolute name has a `..` after a name no directory is at now
     /// ([`Unresolved`]).
     Unresolved,
+    /// A `/rustc/<commit>/` name with a `..` that a unit other than the Rust
+    /// toolchain's own precompiled ones gives ([`Toolchains::owner`]).
+    RustUnit,
+    /// An absolute name outside the working copy that no file is at here,
+    /// and no Rust toolchain's own units give ([`outside_judged`]).
+    Elsewhere,
 }
 
 /// One doubt per reason a name was not placed, however many names share it:
@@ -606,7 +765,7 @@ fn unplaced_doubts(unplaced: &[(String, Unplaced)], unchecked: &str) -> Vec<Stri
     const ONE: &str = "the line tables name it only relative to a directory they do not record (no absolute DW_AT_comp_dir)";
     const MANY: &str = "files the line tables name only relative to a directory they do not record (no absolute DW_AT_comp_dir)";
     use Unplaced::*;
-    [Nowhere, NoChecksum, Mismatch, Conflicting, Unreadable, Ambiguous, Unchecked, Directory, Another, Versions, Unresolved]
+    [Nowhere, NoChecksum, Mismatch, Conflicting, Unreadable, Ambiguous, Unchecked, Directory, Another, Versions, Unresolved, RustUnit, Elsewhere]
         .into_iter()
         .filter_map(|why| {
             let names: Vec<&str> = unplaced.iter().filter(|(_, w)| *w == why).map(|(n, _)| n.as_str()).collect();
@@ -636,6 +795,10 @@ fn unplaced_doubts(unplaced: &[(String, Unplaced)], unchecked: &str) -> Vec<Stri
                 (_, Versions) => Some(format!("{n} files the line tables name have more than one MD5 recorded for each, so the build read more than one version of each, and they are not judged: {list}")),
                 (1, Unresolved) => Some(format!("{list}: the line tables give it with a `..` after a name that no directory is at now, so where that `..` led -- out of a directory there, or out of the one a symlink there pointed to -- and so which file the build read is not known")),
                 (_, Unresolved) => Some(format!("{n} names the line tables give have a `..` after a name that no directory is at now, so where each `..` led, and so which files the build read, is not known: {list}")),
+                (1, Elsewhere) => Some(format!("{list}: the line tables name it outside the working copy, and no file is at that name on this machine (a regular file is required), so which file the build read is not known: a source of the working copy, its name remapped (-fdebug-prefix-map, --remap-path-prefix), is named so")),
+                (_, Elsewhere) => Some(format!("{n} names the line tables give are outside the working copy, and no file is at them on this machine, so which files the build read is not known (a source of the working copy, its name remapped by -fdebug-prefix-map or --remap-path-prefix, is named so): {list}")),
+                (1, RustUnit) => Some(format!("{list}: cannot establish Rust source ownership. A virtual name needs proof that only the Rust toolchain's own precompiled units give it or that it comes from a verified dependency instantiation. Check the matching target libraries and rust-src")),
+                (_, RustUnit) => Some(format!("{n} names lack Rust source ownership evidence. Check the matching target libraries and rust-src: {list}")),
             }
         })
         .collect()
@@ -658,7 +821,7 @@ fn tail(name: &Path) -> PathBuf {
     out.iter().collect()
 }
 
-fn md5(bytes: &[u8]) -> [u8; 16] {
+pub(crate) fn md5(bytes: &[u8]) -> [u8; 16] {
     use md5::Digest;
     md5::Md5::digest(bytes).into()
 }
@@ -701,6 +864,11 @@ fn prepare<'a>(req: &Request<'a>, fold: bool) -> Prepared<'a> {
     let mut relative: Vec<&BuildFile<'a>> = Vec::new();
     let mut unplaced: Vec<(String, Unplaced)> = Vec::new();
     let mut unresolved: Vec<Unresolved> = Vec::new();
+    let mut owned: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut unowned = BTreeSet::new();
+    let mut toolchains = Toolchains::new(&req.rust_sysroots);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let mut sdk = toolchain::Sdk::default();
     for f in &req.files {
         if f.path.as_os_str().is_empty() {
             continue;
@@ -711,12 +879,61 @@ fn prepare<'a>(req: &Request<'a>, fold: bool) -> Prepared<'a> {
         }
         let at = real_path(&start.join(&f.path));
         let spelled = f.spelled.clone().unwrap_or_else(|| start.join(&f.path));
+        // A physical dependency is an exception only for debug-only
+        // entries from a pinned installation. A measured alias vetoes it.
+        if f.bytes.is_some() {
+            unowned.insert(at.clone());
+        } else if let Some(units) = req.line_units.get(&f.path) {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if sdk.owns(&at, req.max_file_bytes) {
+                owned.insert(at.clone());
+            }
+            if toolchains.installed_source(&at, units) && read_file(&at, req.max_file_bytes).is_ok_and(|b| b.is_some()) {
+                owned.insert(at.clone());
+            }
+        }
         let walked = walk_on(&spelled, &at);
         // a `..` after a name no directory is at now: where it led is not
         // known (review of 96981a4). A file ingest read was there to read.
         if let (None, Some(Walked { through, lost: Some(gone), .. })) = (f.bytes, &walked) {
-            unresolved.push(Unresolved { shown: f.path.display().to_string(), gone: gone.clone(), through: through.iter().cloned().collect() });
-            continue;
+            // the exception: a `/rustc/<commit>/` name, while nothing is at
+            // /rustc, that only the Rust toolchain's own units give: no
+            // build reads a file there ([`Toolchains::owner`])
+            if rustc_name(&spelled).is_none() || Path::new(RUSTC).symlink_metadata().is_ok() {
+                unresolved.push(Unresolved { shown: f.path.display().to_string(), gone: gone.clone(), through: through.iter().cloned().collect() });
+                continue;
+            }
+            match toolchains.owner(&spelled, req.line_units.get(&f.path)) {
+                Ok(()) => {
+                    owned.insert(at.clone());
+                }
+                Err(by) => {
+                    unplaced.push((format!("{} ({by})", f.path.display()), Unplaced::RustUnit));
+                    continue;
+                }
+            }
+        }
+        // nothing at the name: the toolchain's where its own units give it;
+        // a `/rustc/<commit>/` name no such unit gives is a doubt that names
+        // the unit; any other is judged where it is (missing inside the
+        // working copy, a doubt outside it: [`outside_judged`])
+        if f.bytes.is_none() && at.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            match toolchains.owner(&spelled, req.line_units.get(&f.path)) {
+                Ok(()) => {
+                    owned.insert(at.clone());
+                }
+                Err(by) if rustc_name(&spelled).is_some() && Path::new(RUSTC).symlink_metadata().is_err() => {
+                    unplaced.push((format!("{} ({by})", f.path.display()), Unplaced::RustUnit));
+                    continue;
+                }
+                Err(by) if spelled.starts_with("/rust/deps") && req.line_units.get(&f.path).is_some_and(|u| u.iter().any(|unit| unit.rust.is_some())) => {
+                    unplaced.push((format!("{} ({by})", f.path.display()), Unplaced::RustUnit));
+                    continue;
+                }
+                Err(_) => {
+                    unowned.insert(at.clone());
+                }
+            }
         }
         if f.bytes.is_none() && at.is_dir() {
             unplaced.push((f.path.display().to_string(), Unplaced::Directory));
@@ -734,6 +951,7 @@ fn prepare<'a>(req: &Request<'a>, fold: bool) -> Prepared<'a> {
         }
         e.2.extend(walked.map(|w| w.through).unwrap_or_default());
     }
+    owned.retain(|name| !unowned.contains(name));
     let named: BTreeSet<PathBuf> = by_path.keys().cloned().collect();
     // the files ingest read, by their file name, and each one's MD5 once
     // taken
@@ -792,7 +1010,79 @@ fn prepare<'a>(req: &Request<'a>, fold: bool) -> Prepared<'a> {
         };
         unplaced.push((shown, why));
     }
-    Prepared { files: by_path.into_iter().map(|(path, (bytes, want, through))| Placed { path, bytes, want, through }).collect(), unplaced, unresolved, by_md5, named, fold }
+    Prepared { files: by_path.into_iter().map(|(path, (bytes, want, through))| Placed { path, bytes, want, through }).collect(), unplaced, unresolved, by_md5, owned, named, fold }
+}
+
+/// The placed files outside the working copy at `top`: listed as
+/// unversioned where a file is at the name, or the Rust toolchain's own
+/// units give it; otherwise a doubt (review of 4fd7b20). A name the line
+/// tables give outside the working copy, where nothing is, could be a
+/// source of the working copy with its name remapped (`-fdebug-prefix-map`,
+/// `--remap-path-prefix`): an edit to it read clean, in C, C++ and Rust.
+fn outside_judged(outside: &[&Placed], owned: &BTreeSet<PathBuf>, req: &Request) -> (Vec<String>, Vec<(String, Unplaced)>) {
+    let mut listed = Vec::new();
+    let mut doubts = Vec::new();
+    let mut remaining = req.max_outside_bytes;
+    for f in outside {
+        let name = f.path.display().to_string();
+        if owned.contains(&f.path) {
+            listed.push(name);
+            continue;
+        }
+        if !f.path.symlink_metadata().is_ok_and(|m| m.is_file()) || f.path.canonicalize().as_ref().ok() != Some(&f.path) {
+            doubts.push((name, Unplaced::Elsewhere));
+            continue;
+        }
+        // Only compare bytes. Never embed external debug sources in evidence.
+        if f.want != Recorded::Nothing {
+            let bytes = if let Some(b) = &f.bytes {
+                Cow::Borrowed(b.as_ref())
+            } else if let Ok(Some(b)) = read_file(&f.path, remaining.min(req.max_file_bytes)) {
+                remaining = remaining.saturating_sub(b.len() as u64);
+                Cow::Owned(b)
+            } else {
+                doubts.push((name, Unplaced::Unreadable));
+                continue;
+            };
+            if let Some(reason) = f.not_read(&bytes) {
+                doubts.push((name, reason));
+                continue;
+            }
+        }
+        listed.push(name);
+    }
+    (listed, doubts)
+}
+
+/// Where rustc names the Rust toolchain's own sources.
+const RUSTC: &str = "/rustc";
+
+fn rustc_name(p: &Path) -> Option<(String, PathBuf)> {
+    let mut parts = p.components();
+    if parts.next() != Some(Component::RootDir) || parts.next() != Some(Component::Normal(OsStr::new("rustc"))) {
+        return None;
+    }
+    let commit = match parts.next() {
+        Some(Component::Normal(c)) => rustc_commit(c.to_str()?)?,
+        _ => return None,
+    };
+    let mut tail: Vec<&OsStr> = Vec::new();
+    for c in parts {
+        match c {
+            Component::Normal(n) => tail.push(n),
+            Component::ParentDir => {
+                tail.pop()?;
+            }
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!tail.is_empty()).then(|| (commit, tail.iter().collect()))
+}
+
+/// `c` where it is a rustc commit: 40 lowercase hex digits.
+fn rustc_commit(c: &str) -> Option<String> {
+    (c.len() == 40 && c.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then(|| c.to_string())
 }
 
 /// What walking an absolute path as the kernel does found ([`resolve`]).
@@ -1061,12 +1351,14 @@ fn why(e: &HelperError, what: &str) -> String {
 }
 
 impl Git<'_> {
-    /// `git --no-optional-locks -c core.fsmonitor=false -C <dir> <args>`,
+    /// `git --no-replace-objects --no-optional-locks -c core.fsmonitor=false -C <dir> <args>`,
     /// through the bounded helper policy (#246), whose cleared environment
     /// already removes `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and
     /// `GIT_CONFIG_*`. Every exit status and both streams come back.
     fn call(&self, dir: &Path, args: &[&str]) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), HelperError> {
-        let mut argv: Vec<&OsStr> = vec!["--no-optional-locks".as_ref(), "-c".as_ref(), "core.fsmonitor=false".as_ref(), "-C".as_ref(), dir.as_os_str()];
+        // A replacement can change the tree behind the recorded commit ID.
+        let mut argv: Vec<&OsStr> =
+            vec!["--no-replace-objects".as_ref(), "--no-optional-locks".as_ref(), "-c".as_ref(), "core.fsmonitor=false".as_ref(), "-C".as_ref(), dir.as_os_str()];
         argv.extend(args.iter().map(OsStr::new));
         helper::run_any(self.exe, &argv, None, self.bounds)
     }
@@ -1075,11 +1367,34 @@ impl Git<'_> {
     fn ok(&self, dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         let what = args.first().copied().unwrap_or("");
         match self.call(dir, args) {
+            // Git can report success even when it skipped an unreadable
+            // directory. Never interpret a partial inventory as complete.
+            Ok((st, out, err)) if st.success() && matches!(what, "ls-files" | "ls-tree") => {
+                if !err.iter().all(u8::is_ascii_whitespace) {
+                    return Err(format!("git {what} could not establish a complete inventory: {}", String::from_utf8_lossy(&err).trim()));
+                }
+                if !out.is_empty() && (out.last() != Some(&0) || out[0] == 0 || out.windows(2).any(|w| w == [0, 0])) {
+                    return Err(format!("git {what} returned an incomplete or malformed inventory"));
+                }
+                if what == "ls-files" && !args.contains(&"--stage") {
+                    for path in out.split(|&b| b == 0).filter(|p| !p.is_empty()) {
+                        let path = if args.contains(&"--others") { path.strip_suffix(b"/").unwrap_or(path) } else { path };
+                        if !valid_repo_path(path) {
+                            return Err("git ls-files returned a malformed path".into());
+                        }
+                    }
+                }
+                Ok(out)
+            }
             Ok((st, out, _)) if st.success() => Ok(out),
             Ok((status, _, stderr)) => Err(why(&HelperError::Failed { tool: self.exe.to_path_buf(), status, stderr: String::from_utf8_lossy(&stderr).into_owned() }, what)),
             Err(e) => Err(why(&e, what)),
         }
     }
+}
+
+fn valid_repo_path(path: &[u8]) -> bool {
+    path.split(|&b| b == b'/').all(|part| !matches!(part, b"" | b"." | b".."))
 }
 
 /// One line of output, without its line ending.
@@ -1091,7 +1406,7 @@ fn line(out: &[u8]) -> Vec<u8> {
     v
 }
 
-fn git_inspect(req: &Request, prepared: &Prepared) -> SourceRevision {
+fn git_inspect(req: &Request, prepared: &Prepared, links: &mut Vec<PathBuf>) -> SourceRevision {
     let files = &prepared.files;
     let Some(exe) = req.git.as_deref() else {
         return SourceRevision::unknown(Vcs::Git, "git was not found on PATH");
@@ -1140,7 +1455,7 @@ fn git_inspect(req: &Request, prepared: &Prepared) -> SourceRevision {
     let also = prepared.also(&ambiguity);
     // outside the working copy: not under version control, not judged
     let (inside, outside): (Vec<&Placed>, Vec<&Placed>) = files.iter().chain(&also).filter(|f| !withdrawn.contains(&f.path)).partition(|f| f.path.starts_with(&top));
-    let mut unversioned: Vec<String> = outside.iter().map(|f| f.path.display().to_string()).collect();
+    let (mut unversioned, elsewhere) = outside_judged(&outside, &prepared.owned, req);
     unversioned.sort();
     rev.unversioned_count = unversioned.len() as u64;
     unversioned.truncate(LIST_CAP);
@@ -1152,12 +1467,13 @@ fn git_inspect(req: &Request, prepared: &Prepared) -> SourceRevision {
     let named = files.iter().chain(&also).filter(|f| !withdrawn.contains(&f.path)).map(|f| &f.through).chain(prepared.placed_through(&ambiguity));
     let through: Vec<&Path> = through_in(named.chain(prepared.unresolved.iter().map(|u| &u.through)), &top).into_iter().collect();
     let mut judged = Judged::default();
-    judge(&git, &top, &repo, &inside, &through, "", req, 0, &mut judged);
+    judge(&git, &top, &repo, &inside, &through, "", req, 0, &mut judged, links);
     // a name with a `..` after a name no directory is at now: a doubt
     // wherever its text leads, since that cannot say where the `..` led --
     // a link outside the working copy could have led into it (reviews of
     // 96981a4 and 3e06950)
     judged.not_read.extend(prepared.unresolved.iter().map(|u| u.as_unplaced()));
+    judged.not_read.extend(elsewhere);
 
     let mut modified = judged.modified;
     modified.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1171,6 +1487,9 @@ fn git_inspect(req: &Request, prepared: &Prepared) -> SourceRevision {
     prepared.record(&ambiguity, &judged.not_read, Vcs::Git, &mut judged.doubts, &mut judged.notes);
     judged.doubts.extend(unreadable_doubt(&judged.unreadable));
     judged.doubts.extend(unread_doubt(&req.unread_lines));
+    if judged.doubts.is_empty() {
+        judged.doubts.extend(judged.origin);
+    }
     rev.notes.extend(judged.notes);
     for d in &judged.doubts {
         if !rev.notes.contains(d) {
@@ -1221,7 +1540,7 @@ pub fn strip_credentials(url: &str) -> String {
 /// A repository whose HEAD and tree have been read.
 struct Repo {
     head: String,
-    tree: HashMap<Vec<u8>, Entry>,
+    tree: BTreeMap<Vec<u8>, Entry>,
     /// Remarks that do not stop the comparison (a shallow clone, an
     /// `index.lock`).
     notes: Vec<String>,
@@ -1258,15 +1577,23 @@ fn open_repo(git: &Git, top: &Path) -> Result<Repo, (String, Option<String>)> {
     // a commit landing in between would otherwise have the record name one
     // commit while the files are judged against another's tree (#306 review).
     let listing = git.ok(top, &["ls-tree", "-r", "-z", "--full-tree", &head]).map_err(|e| (format!("reading the tree of {head}: {e}"), Some(head.clone())))?;
-    let mut tree = HashMap::new();
+    let mut tree = BTreeMap::new();
     for rec in listing.split(|b| *b == 0).filter(|r| !r.is_empty()) {
         // <mode> SP <type> SP <oid> TAB <path>
-        let Some(tab) = rec.iter().position(|b| *b == b'\t') else { continue };
+        let invalid = || ("git ls-tree returned an invalid or duplicate record".to_owned(), Some(head.clone()));
+        let tab = rec.iter().position(|b| *b == b'\t').ok_or_else(invalid)?;
         let meta: Vec<&[u8]> = rec[..tab].split(|b| *b == b' ').collect();
-        if meta.len() != 3 {
-            continue;
+        let path = &rec[tab + 1..];
+        let [mode, kind, id] = meta.as_slice() else { return Err(invalid()) };
+        let oid = String::from_utf8_lossy(id).to_ascii_lowercase();
+        if !matches!((*mode, *kind), (b"100644" | b"100755" | b"120000", b"blob") | (b"160000", b"commit"))
+            || !valid_repo_path(path)
+            || oid.len() != head.len()
+            || !is_object_id(&oid)
+            || tree.insert(path.to_vec(), Entry { mode: mode.to_vec(), oid }).is_some()
+        {
+            return Err(invalid());
         }
-        tree.insert(rec[tab + 1..].to_vec(), Entry { mode: meta[0].to_vec(), oid: String::from_utf8_lossy(meta[2]).to_ascii_lowercase() });
     }
     let mut notes = Vec::new();
     if git.ok(top, &["rev-parse", "--is-shallow-repository"]).map(|o| line(&o) == b"true").unwrap_or(false) {
@@ -1298,6 +1625,7 @@ struct Judged {
     submodules: Vec<SubmoduleRevision>,
     notes: Vec<String>,
     doubts: Vec<String>,
+    origin: Option<String>,
     /// The files absolute names give that are not what the build read, and
     /// why: doubts, made one per reason by [`Prepared::record`].
     not_read: Vec<(String, Unplaced)>,
@@ -1313,7 +1641,8 @@ const MAX_DEPTH: usize = 8;
 /// into the submodules that hold any of them. `prefix` places this
 /// repository's paths under the top-level working copy.
 #[allow(clippy::too_many_arguments)]
-fn judge(git: &Git, top: &Path, repo: &Repo, files: &[&Placed], through: &[&Path], prefix: &str, req: &Request, depth: usize, out: &mut Judged) {
+fn judge(git: &Git, top: &Path, repo: &Repo, files: &[&Placed], through: &[&Path], prefix: &str, req: &Request, depth: usize, out: &mut Judged, links: &mut Vec<PathBuf>) {
+    links.extend(repo.tree.iter().filter(|(_, entry)| entry.mode == b"120000").map(|(p, _)| top.join(OsStr::from_bytes(p))));
     let gitlinks: BTreeSet<&[u8]> = repo.tree.iter().filter(|(_, e)| e.mode == GITLINK).map(|(p, _)| p.as_slice()).collect();
     let show = |rel: &[u8]| format!("{prefix}{}", String::from_utf8_lossy(rel));
     let mut here: BTreeSet<Vec<u8>> = BTreeSet::new();
@@ -1428,7 +1757,12 @@ fn judge(git: &Git, top: &Path, repo: &Repo, files: &[&Placed], through: &[&Path
                 // a file or a submodule, where the build went through a link
                 Some(_) => Some(Change::Content),
                 None if dirs.get_or_insert_with(|| tree_dirs(&repo.tree)).contains(rel.as_slice()) => Some(Change::Content),
-                None => continue,
+                None => {
+                    if req.unproved_link(l) {
+                        out.doubts.push(format!("{}: an unversioned link selected a source without a verified build-time destination", show(&rel)));
+                    }
+                    continue;
+                }
             },
             Ok(m) if m.is_dir() && leaf => Some(Change::Content),
             Ok(m) if m.is_file() => match held {
@@ -1446,11 +1780,18 @@ fn judge(git: &Git, top: &Path, repo: &Repo, files: &[&Placed], through: &[&Path
     }
 
     // changes the build does not use
-    let outside = if depth == 0 || out.outside.is_some() { count_outside(git, top, repo, &here, &gitlinks, req) } else { Err(String::new()) };
+    // A later read failure can invalidate the count without changing
+    // which verified blocker was encountered first.
+    let mut first = None;
+    let outside = if depth == 0 || out.outside.is_some() { count_outside(git, top, repo, &here, &gitlinks, req, &mut first) } else { Err(String::new()) };
+    if let Some((file, kind)) = first {
+        origin_doubt(req, &mut out.origin, &file, kind);
+    }
     match outside {
         Ok(n) => out.outside = Some(out.outside.unwrap_or(0) + n),
         Err(e) if !e.is_empty() => {
             out.outside = None;
+            origin_doubt(req, &mut out.origin, &format!("unreadable working copy ({e})"), Stray::Unread);
             out.notes.push(format!(
                 "changes outside the build were not counted{}: {e}",
                 if prefix.is_empty() { String::new() } else { format!(" in {}", prefix.trim_end_matches('/')) }
@@ -1459,7 +1800,12 @@ fn judge(git: &Git, top: &Path, repo: &Repo, files: &[&Placed], through: &[&Path
         Err(_) => {}
     }
 
-    let subs: BTreeSet<&[u8]> = in_sub.keys().chain(in_sub_through.keys()).copied().collect();
+    let mut subs: BTreeSet<&[u8]> = in_sub.keys().chain(in_sub_through.keys()).copied().collect();
+    // A remap can erase the only path into a submodule. Check all
+    // recorded gitlinks as well, under the same depth limit.
+    if req.audit_origins() {
+        subs.extend(gitlinks.iter().copied());
+    }
     for g in subs {
         let sub_files = in_sub.remove(g).unwrap_or_default();
         let sub_through = in_sub_through.remove(g).unwrap_or_default();
@@ -1477,15 +1823,26 @@ fn judge(git: &Git, top: &Path, repo: &Repo, files: &[&Placed], through: &[&Path
             out.submodules.push(record);
             continue;
         }
+        if !sub_top.canonicalize().is_ok_and(|p| p == sub_top)
+            || !git.ok(&sub_top, &["rev-parse", "--show-toplevel"]).is_ok_and(|b| Path::new(OsStr::from_bytes(&line(&b))) == sub_top)
+        {
+            out.doubts.push(format!("{path}: cannot establish the submodule working copy at this path"));
+            out.submodules.push(record);
+            continue;
+        }
         match open_repo(git, &sub_top) {
             Ok(sub) => {
                 record.commit = Some(sub.head.clone());
                 if sub.head != recorded {
-                    out.modified.push(ChangedSource { path: path.clone(), change: Change::SubmoduleCommit });
+                    if sub_files.is_empty() && sub_through.is_empty() {
+                        origin_doubt(req, &mut out.origin, &path, Stray::Tracked);
+                    } else {
+                        out.modified.push(ChangedSource { path: path.clone(), change: Change::SubmoduleCommit });
+                    }
                 }
                 out.notes.extend(sub.notes.iter().map(|n| format!("{path}: {n}")));
                 out.submodules.push(record);
-                judge(git, &sub_top, &sub, &sub_files, &sub_through, &format!("{path}/"), req, depth + 1, out);
+                judge(git, &sub_top, &sub, &sub_files, &sub_through, &format!("{path}/"), req, depth + 1, out, links);
             }
             Err((reason, head)) => {
                 record.commit = head;
@@ -1497,7 +1854,7 @@ fn judge(git: &Git, top: &Path, repo: &Repo, files: &[&Placed], through: &[&Path
 }
 
 /// Every directory the tree holds a file under, by its path from the top.
-fn tree_dirs(tree: &HashMap<Vec<u8>, Entry>) -> HashSet<&[u8]> {
+fn tree_dirs(tree: &BTreeMap<Vec<u8>, Entry>) -> HashSet<&[u8]> {
     let mut dirs = HashSet::new();
     for p in tree.keys() {
         let mut end = p.len();
@@ -1645,6 +2002,12 @@ fn vcs_name(v: Vcs) -> &'static str {
 fn read_file(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
+    match path.metadata() {
+        Ok(m) if !m.is_file() => return Err("not a regular file".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+        _ => {}
+    }
     let f = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1665,55 +2028,179 @@ fn read_file(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(buf))
 }
 
+/// What a change outside the build's recorded files is, for the advice
+/// the doubt gives: what to do differs, the reason it is a doubt does not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stray {
+    /// A versioned file that differs from the revision, is gone, is added
+    /// but not committed, or is in conflict.
+    Tracked,
+    /// Staged content, type, membership or conflict, including measured paths.
+    Index,
+    /// A file the VCS neither holds nor ignores.
+    Untracked,
+    /// A directory the VCS neither holds nor ignores, or a nested
+    /// repository or external whose contents are not looked through.
+    Directory,
+    /// The working copy, or a submodule in it, that could not be read.
+    Unread,
+}
+
+fn origin_doubt(req: &Request, doubt: &mut Option<String>, file: &str, kind: Stray) {
+    if req.audit_origins() && doubt.is_none() {
+        *doubt = Some(stray_doubt(file, kind));
+    }
+}
+
+/// The doubt for a change outside the build's recorded files: never
+/// excused, since a remapped source or a unit built without debug
+/// information could have read it, and no map rules that out. What to do
+/// about it is said; nothing is changed for the user (review of v6).
+pub(crate) fn stray_doubt(file: &str, kind: Stray) -> String {
+    let (what, advice) = match kind {
+        Stray::Index => {
+            return format!("{file}: Git index differs from HEAD. Commit or restore the staged change and repeat the build check. Until then test-result credit is withheld")
+        }
+        Stray::Tracked => ("a versioned file the build's recorded files do not include differs from the revision", "Commit or restore it."),
+        Stray::Untracked => {
+            ("untracked and not ignored", "If its directory holds only generated files, add that directory to .gitignore (svn:ignore in SVN) or build outside the working copy.")
+        }
+        Stray::Directory => (
+            "a directory whose contents are not verified (untracked, a nested repository or an external)",
+            "If it holds only generated files, add it to .gitignore (svn:ignore in SVN) or build outside the working copy; otherwise commit or remove it.",
+        ),
+        Stray::Unread => ("the working copy could not be read or verified in full", "Check read permissions and verification limits, then retry."),
+    };
+    format!(
+        "{file}: {what}. {advice} Until then the source revision cannot be established: a change outside the build's recorded files could be a remapped source or a unit built without debug information, which a --source-origins map cannot rule out, so test-result credit is withheld"
+    )
+}
+
+/// Compare the index itself. A status or diff query can omit assume-unchanged
+/// entries, and identical working bytes say nothing about a staged replacement.
+/// Use the raw paths and blob IDs of the same HEAD tree used by the disk audit.
+fn staged_paths<'a>(index: &'a [u8], repo: &'a Repo) -> Result<BTreeSet<&'a [u8]>, String> {
+    let mut seen = BTreeMap::<&[u8], u8>::new();
+    let mut changed = BTreeSet::new();
+    let invalid = || "git ls-files --stage returned an invalid or duplicate index record".to_string();
+    for entry in index.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let tab = entry.iter().position(|b| *b == b'\t').ok_or_else(invalid)?;
+        let mut fields = entry[..tab].split(|b| *b == b' ');
+        let mode = fields.next().ok_or_else(invalid)?;
+        let oid = std::str::from_utf8(fields.next().ok_or_else(invalid)?).map_err(|_| invalid())?;
+        let stage_bit = match fields.next() {
+            Some([v @ b'0'..=b'3']) => 1u8 << (v - b'0'),
+            _ => return Err(invalid()),
+        };
+        let path = &entry[tab + 1..];
+        if fields.next().is_some() || !valid_repo_path(path) || !matches!(mode, b"100644" | b"100755" | b"120000" | b"160000") || !is_object_id(oid) || oid.len() != repo.head.len()
+        {
+            return Err(invalid());
+        }
+        let stages = seen.entry(path).or_default();
+        // Bit zero is the ordinary entry. Only conflict stages 1 to 3
+        // may coexist for a path, and each is unique.
+        if *stages & stage_bit != 0 || (*stages != 0 && (*stages | stage_bit) & 1 != 0) {
+            return Err(invalid());
+        }
+        *stages |= stage_bit;
+        let same = repo.tree.get(path).is_some_and(|e| {
+            let regular = |m: &[u8]| matches!(m, b"100644" | b"100755");
+            e.oid == oid && (mode == e.mode || (regular(mode) && regular(&e.mode)))
+        });
+        if stage_bit != 1 || !same {
+            changed.insert(path);
+        }
+    }
+    changed.extend(repo.tree.keys().map(Vec::as_slice).filter(|p| !seen.contains_key(p)));
+    Ok(changed)
+}
+
 /// How many paths outside the build differ from HEAD: tracked files whose
 /// content differs or that are gone, and untracked files git does not
-/// ignore. Tracked files are compared by content, as the build's are --
-/// never through git's index, whose stat shortcuts can be told not to look
-/// and whose content filters can run programs the repository names.
-/// `Err` when the working copy is too large to read within the budget.
-fn count_outside(git: &Git, top: &Path, repo: &Repo, build: &BTreeSet<Vec<u8>>, gitlinks: &BTreeSet<&[u8]>, req: &Request) -> Result<u64, String> {
-    let mut n = 0u64;
+/// ignore. Compare the index to HEAD, and the actual disk bytes independently.
+/// Never rely on Git's stat shortcuts or invoke repository content filters.
+/// A read or budget error invalidates the count but preserves the first blocker.
+fn count_outside(
+    git: &Git,
+    top: &Path,
+    repo: &Repo,
+    build: &BTreeSet<Vec<u8>>,
+    gitlinks: &BTreeSet<&[u8]>,
+    req: &Request,
+    changed: &mut Option<(String, Stray)>,
+) -> Result<u64, String> {
     let mut spent = 0u64;
+    let index = git.ok(top, &["ls-files", "-z", "--stage"])?;
+    let staged = staged_paths(&index, repo)?;
+    if let Some(rel) = staged.first() {
+        let path = top.join(OsStr::from_bytes(rel));
+        *changed = Some((path.display().to_string(), Stray::Index));
+    }
+    // A direct source still needs a separate byte comparison in judge.
+    // Keep index and disk differences on the same path as one observation.
+    let mut n = staged.iter().filter(|p| !build.contains(**p)).count() as u64;
     for (rel, e) in &repo.tree {
         if build.contains(rel) || e.mode == GITLINK {
             continue;
         }
         let p = top.join(OsStr::from_bytes(rel));
-        let md = match p.symlink_metadata() {
-            Ok(m) => m,
-            Err(_) => {
-                n += 1;
-                continue;
+        // A failed read proves no difference. Preserve the path and the
+        // diagnostic and leave the outside count unavailable.
+        let unread = |why: String| format!("{}: {why}", p.display());
+        let bytes = match p.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(unread(e.to_string())),
+            Ok(md) if md.file_type().is_symlink() && e.mode == b"120000" => Some(std::fs::read_link(&p).map_err(|e| unread(e.to_string()))?.into_os_string().into_vec()),
+            Ok(md) if md.is_file() && e.mode != b"120000" => {
+                spent = spent.saturating_add(md.len());
+                if spent > req.max_outside_bytes {
+                    return Err(unread(format!("the tracked files outside the build hold more than {}", butterfly_model::limits::human(req.max_outside_bytes))));
+                }
+                read_file(&p, req.max_outside_bytes).map_err(unread)?
             }
+            Ok(_) => None, // different node type
         };
-        let bytes = if md.file_type().is_symlink() {
-            std::fs::read_link(&p).map(|t| t.into_os_string().into_vec()).ok()
-        } else if md.is_file() {
-            spent = spent.saturating_add(md.len());
-            if spent > req.max_outside_bytes {
-                return Err(format!("the tracked files outside the build hold more than {}", butterfly_model::limits::human(req.max_outside_bytes)));
+        match bytes.as_deref().map(|b| compare(b, &e.oid)) {
+            Some(Verdict::Same) => {}
+            Some(Verdict::Collision) => return Err(unread("ambiguous blob checksum".into())),
+            _ => {
+                changed.get_or_insert_with(|| (p.display().to_string(), Stray::Tracked));
+                if !staged.contains(rel.as_slice()) {
+                    n += 1;
+                }
             }
-            read_file(&p, req.max_outside_bytes).ok().flatten()
-        } else {
-            None
-        };
-        match bytes {
-            Some(b) if matches!(compare(&b, &e.oid), Verdict::Same) => {}
-            _ => n += 1,
         }
     }
     // untracked files git does not ignore, and files added to the index
     // that HEAD does not hold (review of 4d39dca)
-    let others = git.ok(top, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?;
-    // once each
-    let others: BTreeSet<&[u8]> = others.split(|b| *b == 0).filter(|r| !r.is_empty()).collect();
-    for rel in others {
-        let rel = rel.strip_suffix(b"/").unwrap_or(rel);
-        if !build.contains(rel) && !gitlinks.contains(rel) && !repo.tree.contains_key(rel) {
-            n += 1;
+    // Never classify an added index entry as a temporary build product.
+    let extra = |rel: &[u8]| !rel.is_empty() && !build.contains(rel) && !gitlinks.contains(rel) && !repo.tree.contains_key(rel);
+    // Generated-looking data can itself be a build input (for example,
+    // #embed or include_bytes!). Neither magic bytes nor a suffix prove ownership.
+    let raw = git.ok(top, &["ls-files", "-z", "--others", "--exclude-standard"])?;
+    // Git reports an untracked nested repository as a single "dir/".
+    // Walking dir/.. proves nothing about that inventory. Keep the
+    // directory marker distinct from a verified path in the build set.
+    let others: BTreeSet<_> = raw.split(|b| *b == 0).filter(|p| p.ends_with(b"/") || (extra(p) && !staged.contains(*p))).collect();
+    if others.len() > req.max_walk_entries {
+        return Err(format!("the untracked files number more than {}", req.max_walk_entries));
+    }
+    let report_untracked_first = changed.is_none();
+    if req.audit_origins() && report_untracked_first {
+        if let Some(p) = others.first() {
+            let path = top.join(OsStr::from_bytes(p));
+            *changed = Some((path.display().to_string(), if p.ends_with(b"/") { Stray::Directory } else { Stray::Untracked }));
         }
     }
-    Ok(n)
+    if let Some((file, _)) = changed {
+        // Include secondary blockers in the diagnostic without changing
+        // which raw path is first or duplicating an entry observed twice.
+        for path in staged.iter().skip(1).chain(others.iter().skip(usize::from(report_untracked_first))).take(7) {
+            file.push_str(&format!(", {}", top.join(OsStr::from_bytes(path)).display()));
+        }
+    }
+    Ok(n + others.len() as u64)
 }
 
 /// Which MD5 placements another file of the working copy could have made
@@ -1881,7 +2368,7 @@ mod tests {
     #[test]
     fn a_name_is_placed_only_by_one_md5_from_every_unit_that_gives_it() {
         use crate::objectcode::NameMd5;
-        let n = |md5: &[[u8; 16]], without| NameMd5 { md5: md5.iter().copied().collect(), without };
+        let n = |md5: &[[u8; 16]], without| NameMd5 { md5: md5.iter().copied().collect(), without, ..Default::default() };
         assert_eq!(Recorded::from(&n(&[], true)), Recorded::Nothing);
         assert_eq!(Recorded::from(&n(&[], false)), Recorded::Nothing);
         assert_eq!(Recorded::from(&n(&[[1; 16]], false)), Recorded::Md5([1; 16]));

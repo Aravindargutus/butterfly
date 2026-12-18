@@ -14,6 +14,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod build_record;
 pub mod claimcheck;
 pub mod limits;
 pub mod monarch;
@@ -740,6 +741,15 @@ pub enum DisagreementKind {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Provenance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_record: Option<build_record::BuildRecord>,
+    /// Digest of the snapshot checked by the ownership and index audit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_audit: Option<String>,
+    /// Explicitly requested independent measurements without a unique
+    /// usable attribution. Preserve these even if no test run survived.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unavailable_tests: BTreeMap<String, String>,
     pub tool: String,
     pub tool_version: String,
     /// The commit of butterfly's own sources the tool was built from
@@ -2313,6 +2323,35 @@ impl Evidence {
         Ok(())
     }
 
+    /// Mark only a newly ingested, checked snapshot. Consumers never upgrade
+    /// a saved receipt by consulting whatever checkout happens to exist now.
+    /// This is a consistency check, not a signature by the producer.
+    pub fn record_source_audit(&mut self) -> Result<(), String> {
+        if self.provenance.build_record.is_some() {
+            self.provenance.source_audit = Some(self.audit_digest()?);
+        }
+        Ok(())
+    }
+
+    fn audit_digest(&self) -> Result<String, String> {
+        use sha2::{Digest, Sha256};
+        let p = &self.provenance;
+        let mut digest = Sha256::new();
+        digest.update(b"butterfly/source-ownership-and-index/1\0");
+        let put = |d: &mut Sha256, bytes: Vec<u8>| {
+            d.update((bytes.len() as u64).to_le_bytes());
+            d.update(bytes);
+        };
+        put(&mut digest, serde_json::to_vec(&(&p.build_record, &p.source_revision, &p.inputs, &p.unavailable_tests)).map_err(|e| e.to_string())?);
+        for file in &self.files {
+            put(&mut digest, serde_json::to_vec(&(&file.path, &file.sha256, &file.text, &file.lines)).map_err(|e| e.to_string())?);
+        }
+        for test in &self.tests {
+            put(&mut digest, serde_json::to_vec(test).map_err(|e| e.to_string())?);
+        }
+        Ok(format!("{:x}", digest.finalize()))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         // a review is credited by this fingerprint: it must be the object
         // code's own, whoever wrote the file (#22 review)
@@ -2346,14 +2385,27 @@ impl Evidence {
         // refused rather than shown (#17).
         if let Some(r) = &self.test_results {
             if let Some(b) = &r.binding {
-                let objects: Vec<&InputArtifact> = self.provenance.inputs.iter().filter(|i| monarch::BINDS_EXECUTABLE.contains(&i.role.as_str())).collect();
-                let now = monarch::Binding::of(r, &objects, self.provenance.source_revision.as_ref());
+                let now = monarch::Binding::for_build(r, &self.provenance);
                 if *b != now {
-                    return Err(format!("testResults.binding: recorded {b:?}, but the evidence gives {now:?}"));
+                    return Err(format!("testResults.binding: recorded {b:?}, but the evidence gives {now:?}. Re-ingest with a matching build record"));
                 }
             }
         }
         self.validate_monarch_coverage()?;
+        self.provenance.check_build_record()?;
+        if self.provenance.build_record.is_some() {
+            if self.provenance.source_audit.as_ref() != Some(&self.audit_digest()?) {
+                return Err("missing or inconsistent source ownership and Git index proof. Re-ingest the controlled build before using these results".into());
+            }
+        } else if self.provenance.source_audit.is_some() {
+            return Err("source audit has no build record. Re-ingest the controlled build".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for t in &self.tests {
+            if !seen.insert(&t.name) || self.provenance.unavailable_tests.contains_key(&t.name) {
+                return Err(format!("test {:?} has no unique coverage attribution", t.name));
+            }
+        }
         let (nf, nfn, nsym, ng) = (self.files.len(), self.functions.len(), self.symbols.len(), self.globals.len());
         // Macros, not closures, so the message is built only when the check
         // fails. As closures taking `&str`, every call site had to `format!`

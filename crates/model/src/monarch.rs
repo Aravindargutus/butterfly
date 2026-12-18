@@ -294,6 +294,25 @@ pub struct Binding {
 }
 
 impl Binding {
+    /// A run made at HEAD can have executed a cached binary from any revision.
+    /// Require the builder's independently supplied snapshot, including on reload.
+    pub fn for_build(tr: &TestResults, p: &crate::Provenance) -> Self {
+        let objects: Vec<_> = p.inputs.iter().filter(|i| BINDS_EXECUTABLE.contains(&i.role.as_str())).collect();
+        let mut b = Self::of(tr, &objects, p.source_revision.as_ref());
+        if b.bound() {
+            let why = match p.build_record.as_ref() {
+                None => Some("Butterfly cannot verify which revision produced this executable. Rebuild with evidence capture and supply --build-record".to_owned()),
+                Some(r) if Some(&r.revision) != tr.revision.as_ref() => Some("Monarch must record the full build commit".to_owned()),
+                Some(r) if r.executable != tr.executable_sha256 => Some("the build record names a different executable".to_owned()),
+                Some(_) => p.check_build_record().err(),
+            };
+            if let Some(reason) = why {
+                b.revision = Bound::Unknown { reason };
+            }
+        }
+        b
+    }
+
     /// Both match: the verdicts are about the code whose coverage is shown.
     pub fn bound(&self) -> bool {
         self.executable == Bound::Matches && self.revision == Bound::Matches

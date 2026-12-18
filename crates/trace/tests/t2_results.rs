@@ -6,6 +6,9 @@
 //! them, `O-TC-RUN` and `O-TP-RUN`.
 
 mod common;
+#[path = "../../testsupport/fixtures/receipt.rs"]
+mod receipt;
+
 use butterfly_model::revision::{RevisionId, SourceRevision, SourceState, Vcs};
 use butterfly_model::{Evidence, Function, InputArtifact, SourceFile};
 use butterfly_trace::check::{self, Report};
@@ -109,6 +112,10 @@ fn evidence(d: &Path) -> Evidence {
     ev.provenance.inputs.push(InputArtifact { role: "object".into(), path: "app".into(), sha256: OBJECT.into(), bytes: 1 });
     ev.provenance.source_revision =
         Some(SourceRevision { vcs: Vcs::Git, id: Some(RevisionId { revision: REV.into(), ..Default::default() }), state: SourceState::Clean, ..Default::default() });
+    for role in ["build-info", "coverage-json"] {
+        ev.provenance.inputs.push(InputArtifact { role: role.into(), path: role.into(), sha256: sha(role), bytes: role.len() as u64 });
+    }
+    receipt::fixture(&mut ev.provenance);
     ev
 }
 
@@ -1445,6 +1452,7 @@ fn what_monarch_reports_of_a_test_decides_its_execution() {
     // the executable, as ingest and the evidence's own check take it
     let mut instrumented = evidence(&d);
     instrumented.provenance.inputs.push(InputArtifact { role: "coverage-binary".into(), path: "app-cov".into(), sha256: OTHER.into(), bytes: 1 });
+    receipt::fixture(&mut instrumented.provenance);
     monarch(&mut instrumented, OTHER, monarch_passing(), &[], json!([]));
     let r = checked(&d, Profile::Development, &instrumented);
     assert_eq!(r.runs[0].unbound, None, "{}", check::render(&r));

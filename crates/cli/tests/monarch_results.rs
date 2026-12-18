@@ -7,6 +7,9 @@
 //!
 //! Runs only when examples/c-per-test has been built; skipped otherwise.
 
+#[path = "../../testsupport/fixtures/receipt.rs"]
+mod receipt;
+
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -89,6 +92,10 @@ fn ingest(root: &Path, dir: &Path, results: &Path) -> (Output, PathBuf) {
     let o = Command::new(BIN)
         .args(["ingest", root.join("build").to_str().unwrap(), "--source-root", root.to_str().unwrap()])
         .args(["--requirements", root.join("requirements.txt").to_str().unwrap()])
+        .arg("--build-record")
+        .arg(receipt::cli(root, &root.join("build"), dir, false))
+        .arg("--build-info")
+        .arg(dir.join("fixture-info.txt"))
         .args(["--monarch-results", results.to_str().unwrap(), "-o", ev.to_str().unwrap()])
         .output()
         .expect("ingest");
@@ -224,6 +231,15 @@ fn results_bound_to_the_build_pass_the_gate() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let v: Value = serde_json::from_slice(&std::fs::read(&ev).unwrap()).unwrap();
     assert_eq!(v["testResults"]["binding"]["executable"]["state"], "matches");
+    // C25-C27. The previous reader could bind a run with a product
+    // receipt even though it had not checked the source owner or index.
+    let mut old = v.clone();
+    assert!(old["provenance"].as_object_mut().unwrap().remove("sourceAudit").is_some());
+    let legacy = dir.join("legacy.json");
+    std::fs::write(&legacy, serde_json::to_vec(&old).unwrap()).unwrap();
+    let refused = check(&legacy, &["--require-test-results"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("Re-ingest"));
     if state.contains("clean") {
         assert_eq!(v["testResults"]["binding"]["revision"]["state"], "matches", "{state}");
         assert!(!v["provenance"]["caveats"].to_string().contains("not bound to this build"));
@@ -235,6 +251,49 @@ fn results_bound_to_the_build_pass_the_gate() {
         assert!(html.contains("executable <span class=ok>matches</span><br>source revision <span class=ok>matches</span>"));
         assert!(!html.contains("not shown to belong to this build"));
     }
+}
+
+/// Clean Rust toolchain attribution and binding a particular binary
+/// are separate decisions. The mixed nightly demo is diagnostic only.
+#[test]
+fn clean_rust_checkout_without_a_build_record_stays_diagnostic() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/rust");
+    if !root.join("build/coverage.json").exists() {
+        butterfly_testsupport::fixture_missing("run examples/rust/build.sh first");
+        return;
+    }
+    if Path::new("/rustc").symlink_metadata().is_ok() {
+        butterfly_testsupport::fixture_missing("a machine without /rustc");
+        return;
+    }
+    // without it, the project's own unit names the standard library's code
+    // it inlines under /rustc/<commit>/, which no toolchain unit vouches for
+    let sysroot = Command::new("rustc").args(["--print", "sysroot"]).output().ok().map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+    if !sysroot.is_some_and(|s| s.join("lib/rustlib/src/rust/library").is_dir()) {
+        butterfly_testsupport::fixture_missing("the rust-src component of the toolchain examples/rust was built with (rust-toolchain.toml lists it)");
+        return;
+    }
+    let dir = butterfly_testsupport::scratch_dir("monarch-bound-rust");
+    let (object, commit, state) = analysed(&root, &dir);
+    let Some(commit) = commit else {
+        butterfly_testsupport::fixture_missing("examples/rust is not in a git working copy");
+        return;
+    };
+    assert!(!state.contains("unknown"), "a std-linked Rust build's own record: {state}");
+    let ev = dir.join("evidence.json");
+    let o = Command::new(BIN)
+        .args(["ingest", root.join("build").to_str().unwrap(), "--source-root", root.to_str().unwrap()])
+        .args(["--monarch-results", results_with(&dir, &object, &commit, false).to_str().unwrap(), "-o", ev.to_str().unwrap()])
+        .output()
+        .expect("ingest");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: Value = serde_json::from_slice(&std::fs::read(&ev).unwrap()).unwrap();
+    assert_eq!(v["testResults"]["binding"]["executable"]["state"], "matches");
+    assert!(state.contains("clean"), "{state}");
+    assert_eq!(v["testResults"]["binding"]["revision"]["state"], "unknown");
+    assert!(v["provenance"]["caveats"].to_string().contains("--build-record"));
+    let gate = check(&ev, &["--require-test-results"]);
+    assert_eq!(gate.status.code(), Some(3), "{}", String::from_utf8_lossy(&gate.stderr));
 }
 
 #[test]
@@ -376,4 +435,58 @@ fn a_phase_one_disposition_loads_and_is_not_credited() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let html = std::fs::read_to_string(dir.join("report.html")).unwrap();
     assert!(html.contains("reviewer and date not kept: re-ingest to credit it"));
+}
+
+/// F36/F37. The same digest and current test revision are insufficient.
+/// Require the independent snapshot at ingest and again on evidence load.
+#[test]
+fn cached_executable_cannot_borrow_the_revision_of_a_new_run() {
+    let Some(root) = root() else { return };
+    let dir = butterfly_testsupport::scratch_dir("receipt-replay");
+    let (object, Some(commit), state) = analysed(&root, &dir) else { return };
+    assert!(state.contains("clean"), "{state}");
+    let results = results_with(&dir, &object, &commit, false);
+    let proof = receipt::cli(&root, &root.join("build"), &dir, false);
+    let info = dir.join("fixture-info.txt");
+    let ev = dir.join("result.json");
+    let invoke = |with_record: bool| {
+        let mut cmd = Command::new(BIN);
+        cmd.arg("ingest").arg(root.join("build")).arg("--source-root").arg(&root).arg("--monarch-results").arg(&results).arg("--build-info").arg(&info).arg("-o").arg(&ev);
+        if with_record {
+            cmd.arg("--build-record").arg(&proof);
+        }
+        cmd.output().unwrap()
+    };
+    let o = invoke(false);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(check(&ev, &["--require-test-results"]).status.code(), Some(3));
+    let o = invoke(true);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(check(&ev, &["--require-test-results"]).status.code(), Some(0));
+    let good = std::fs::read(&ev).unwrap();
+    let original: Value = serde_json::from_slice(&std::fs::read(&proof).unwrap()).unwrap();
+    for (key, value) in [
+        ("revision", json!("1".repeat(commit.len()))),
+        ("objects", json!([])),
+        ("dwarf", json!(["2".repeat(64)])),
+        ("build_info", json!("3".repeat(64))),
+        ("coverage", json!("4".repeat(64))),
+        ("compiler", json!("gcc")),
+        ("system", json!("bazel")),
+        ("policy", json!("reuse")),
+    ] {
+        let mut stale = original.clone();
+        stale[key] = value;
+        std::fs::write(&proof, serde_json::to_vec(&stale).unwrap()).unwrap();
+        assert!(!invoke(true).status.success(), "{key}");
+        assert!(std::fs::read(&ev).unwrap() == good, "replaced previous evidence for {key}");
+    }
+    let mut saved: Value = serde_json::from_slice(&good).unwrap();
+    saved["provenance"]["buildRecord"]["revision"] = json!("2".repeat(commit.len()));
+    std::fs::write(&ev, serde_json::to_vec(&saved).unwrap()).unwrap();
+    assert!(!check(&ev, &["--require-test-results"]).status.success());
+    saved["provenance"].as_object_mut().unwrap().remove("buildRecord");
+    saved["provenance"]["inputs"].as_array_mut().unwrap().retain(|i| i["role"] != "build-record");
+    std::fs::write(&ev, serde_json::to_vec(&saved).unwrap()).unwrap();
+    assert!(!check(&ev, &["--require-test-results"]).status.success());
 }

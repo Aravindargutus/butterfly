@@ -7,6 +7,7 @@
 //! emits must be traceable to an input listed in the provenance block.
 
 pub mod baseline;
+pub mod build_flags;
 pub mod cfg;
 pub mod change;
 pub mod config;
@@ -26,6 +27,7 @@ pub mod monarch;
 pub mod monarch_cov;
 pub mod object_mcdc;
 pub mod objectcode;
+mod origins;
 pub mod ozone;
 pub mod pertest;
 pub mod preflight;
@@ -140,6 +142,10 @@ pub struct IngestOptions {
     /// default: filenames in a coverage export are untrusted input, and
     /// their contents are embedded in the evidence.
     pub allow_external_source: bool,
+    /// Explicit build-time source identities for remapped debug paths.
+    pub source_origins: Option<PathBuf>,
+    /// Explicit trusted build-time evidence for Monarch result credit.
+    pub build_record: Option<PathBuf>,
     /// The inputs discovery found by their name (or contents) in a
     /// directory, rather than being handed their path. Each is read only as
     /// the regular file at that name, never through a symlink, however its
@@ -501,6 +507,59 @@ fn contained_sources(names: &[&str], source_root: Option<&Path>, allow_external:
         b.read.insert(key, (real, bytes));
     }
     Ok(b)
+}
+
+/// A coverage function and its file record come from the same export.
+/// Their spelling is authoritative. In particular, two paths containing
+/// `..` may name different files even if their shortened names coincide.
+/// An inlined body can have DWARF rows but no counters of its own.
+/// A shared basename is never evidence that a row belongs to a file.
+#[derive(Default)]
+struct CoverageFiles<'a> {
+    exact: HashMap<&'a str, usize>,
+    shortened: HashMap<String, Option<usize>>,
+}
+
+impl<'a> CoverageFiles<'a> {
+    fn insert(&mut self, name: &'a str, id: usize) -> Result<()> {
+        if self.exact.insert(name, id).is_some() {
+            bail!("duplicate coverage filename {name}");
+        }
+        let path = Path::new(name);
+        // A traversal is never a fallback for a different spelling.
+        let fallback = (!path.components().any(|c| c == std::path::Component::ParentDir)).then_some(id);
+        self.shortened.entry(objectcode::normalize(path)).and_modify(|slot| *slot = None).or_insert(fallback);
+        Ok(())
+    }
+
+    fn function(&self, name: &str) -> Result<Option<usize>> {
+        if let Some(&id) = self.exact.get(name) {
+            return Ok(Some(id));
+        }
+        let path = Path::new(name);
+        if let Some(slot) = self.shortened.get(&objectcode::normalize(path)) {
+            if slot.is_none() || path.components().any(|c| c == std::path::Component::ParentDir) {
+                bail!("ambiguous coverage function source {name}: the export must identify the exact file");
+            }
+            return Ok(*slot);
+        }
+        // An excluded file can still have functions. Never give those
+        // functions to an included file just because its basename matches.
+        Ok(None)
+    }
+
+    fn debug_row(&self, name: &str) -> Option<usize> {
+        if let Some(&id) = self.exact.get(name) {
+            return Some(id);
+        }
+        let path = Path::new(name);
+        if path.components().any(|c| c == std::path::Component::ParentDir) {
+            return None;
+        }
+        // Only a unique full path differing by separators or '.' is
+        // equivalent. An unresolved row stays unattributed and unknown.
+        self.shortened.get(&objectcode::normalize(path)).copied().flatten()
+    }
 }
 
 /// Split an llvm-cov function name into its translation-unit qualifier and
@@ -958,10 +1017,14 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     // build-info is read once, as any other input found by name (never
     // through a link), and the same text serves the Monarch tools check and
     // the build record below (#21 review).
-    let build_info_text: Option<String> = match &opts.build_info {
+    let build_info_bytes: Option<String> = match &opts.build_info {
         Some(bi) => Some(read_input(bi, limits::Kind::Auxiliary, &lim, by_name(bi, "--build-info"))?),
         None => None,
     };
+
+    // Hash the exact input. Decode the optional UTF-8 signature once for
+    // every consumer, including the compiler options and saved provenance.
+    let build_info_text = build_info_bytes.as_deref().map(build_flags::record).transpose()?;
 
     // --- a Monarch run's per-test profiles (#20) --------------------------
     // Read first: when given, they are the coverage, and the exports made
@@ -1004,7 +1067,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
                 }
                 (None, None, None) => None,
             };
-            let recorded = build_info_text.as_deref().and_then(|t| t.lines().find_map(|l| l.strip_prefix("llvm_bin=").map(|v| v.trim().to_string())).filter(|v| !v.is_empty()));
+            let recorded = build_info_text.and_then(|t| t.lines().find_map(|l| l.strip_prefix("llvm_bin=").map(|v| v.trim().to_string())).filter(|v| !v.is_empty()));
             let prepared = monarch_cov::prepare(&r, dir, &binaries, tools_dir.as_deref(), &lim)?;
             if let (Some(rec), Some((tool, _))) = (&recorded, prepared.tools.first()) {
                 let ran = Path::new(&tool.path).parent().map(|p| p.display().to_string()).unwrap_or_default();
@@ -1097,6 +1160,14 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         None
     };
 
+    let remap = origins::Remap::declared(build_info_text)?;
+    if let origins::Remap::Unsupported(reason) = remap {
+        bail!("coverage source identity cannot be verified: {reason}. Rebuild with literal inputs and fully expanded arguments. A DWARF source map cannot prove which bytes supplied the counts.");
+    }
+    if !cov.files.is_empty() && remap == origins::Remap::Coverage {
+        bail!("coverage source identity cannot be verified with the declared coverage remap. A DWARF source map cannot identify the unit that supplied the counts. Rebuild with literal coverage paths and remap only debug data.");
+    }
+
     // --- source files ----------------------------------------------------
     // The filenames come from the coverage export, and their contents are
     // embedded whole in the evidence. Open, bound and read in one step, so
@@ -1140,8 +1211,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         }
     }
     let mut files: Vec<SourceFile> = Vec::new();
-    let mut file_index: HashMap<String, usize> = HashMap::new();
-    let mut basename_index: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut file_index = CoverageFiles::default();
     let root = opts.source_root.clone().or_else(|| common_root(cov.files.iter().map(|f| f.filename.as_str())));
     for cf in &cov.files {
         let path = Path::new(&cf.filename);
@@ -1158,11 +1228,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         let lines_total = counts.iter().filter(|c| c.is_some()).count();
         let lines_covered = counts.iter().filter(|c| matches!(c, Some(n) if *n > 0)).count();
         let id = files.len();
-        let norm = objectcode::normalize(path);
-        file_index.insert(norm.clone(), id);
-        if let Some(b) = path.file_name().and_then(|b| b.to_str()) {
-            basename_index.entry(b.to_string()).or_default().push(id);
-        }
+        file_index.insert(&cf.filename, id)?;
         files.push(SourceFile {
             id,
             path: cf.filename.clone(),
@@ -1175,18 +1241,6 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
             lines_covered,
         });
     }
-    let resolve_file = |p: &str| -> Option<usize> {
-        let norm = objectcode::normalize(Path::new(p));
-        if let Some(id) = file_index.get(&norm) {
-            return Some(*id);
-        }
-        let b = Path::new(p).file_name()?.to_str()?;
-        match basename_index.get(b) {
-            Some(v) if v.len() == 1 => Some(v[0]),
-            _ => None,
-        }
-    };
-
     // --- functions from coverage --------------------------------------------
     let mut functions: Vec<Function> = Vec::new();
     let mut fn_by_name: HashMap<String, usize> = HashMap::new();
@@ -1205,7 +1259,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     for cfn in &cov.functions {
         let Some(body) = cfn.regions.iter().find(|r| r.kind == coverage::KIND_CODE) else { continue };
         let fname = cfn.filenames.get(body.file_id).cloned().unwrap_or_default();
-        let Some(file_id) = resolve_file(&fname) else {
+        let Some(file_id) = file_index.function(&fname)? else {
             *skipped.entry(display_path(&fname, root.as_deref())).or_default() += 1;
             continue;
         };
@@ -1627,8 +1681,8 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     if let (Some(p), Some(t)) = (&cfg_path, &cfg_text) {
         inputs.push(artifact("config", p, t.as_bytes()));
     }
-    if let (Some(bi), Some(t)) = (&opts.build_info, &build_info_text) {
-        inputs.push(artifact("build-info", bi, t.as_bytes()));
+    if let (Some(bi), Some(raw), Some(t)) = (&opts.build_info, &build_info_bytes, build_info_text) {
+        inputs.push(artifact("build-info", bi, raw.as_bytes()));
         for line in t.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 build_info.insert(k.trim().to_string(), v.trim().to_string());
@@ -1640,9 +1694,11 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     // `-fstack-usage` has promised the evidence a line table and a stated
     // frame for every function; below, what it delivered is held to that,
     // whatever adapter produced the directory (#245).
-    let declared = build_info.get("flags_target").map(|f| DeclaredMode::of(f));
+    let declared = build_info.get("flags_target").map(|f| DeclaredMode::of(f)).transpose()?;
     if let (Some(d), false) = (&declared, opts.objects.is_empty()) {
-        if !d.debug {
+        // A controlled aggregate with no debug promise may still be
+        // inspected. The missing line table below prevents revision credit.
+        if !d.debug && opts.build_record.is_none() {
             bail!(
                 "build-info.txt records the analysis build's flags as `{}`, which leave it without debug information (no -g, or a later -g0). Object code cannot be mapped to source without it: build the analysed image with -g, and record the flags it was really built with.",
                 build_info["flags_target"]
@@ -1773,7 +1829,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         if let (Some(d), Some(db)) = (&bin.dwarf_source, &bin.dwarf_bytes) {
             inputs.push(artifact("dwarf", d, db));
         }
-        // Every name a line row gives is a key of `line_md5`, under the name
+        // Each source entry, even without a row, is a key of `line_md5`, under the name
         // the source revision judges it by: an absolute name with `..` after
         // a directory as the tables spell it, which the record resolves as
         // the kernel did (review of 5b3d964). What each image's tables record
@@ -1899,7 +1955,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
                 .instrs_in(sym.address, sym.address.saturating_add(sym.size))
                 .iter()
                 .filter_map(|i| bin.line_at(i.addr))
-                .filter(|r| r.line > 0 && resolve_file(&r.file) == Some(file_id))
+                .filter(|r| r.line > 0 && file_index.debug_row(&r.file) == Some(file_id))
                 .map(|r| r.line)
                 .collect();
             let (Some(&line_start), Some(&line_end)) = (lines.iter().min(), lines.iter().max()) else { continue };
@@ -2104,7 +2160,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
                 let info: Vec<(Option<u32>, Option<usize>, bool)> = raw
                     .iter()
                     .map(|i| match bin.line_at(i.addr) {
-                        Some(r) => (Some(r.line), resolve_file(&r.file), r.is_stmt),
+                        Some(r) => (Some(r.line), file_index.debug_row(&r.file), r.is_stmt),
                         None => (None, None, false),
                     })
                     .collect();
@@ -3459,8 +3515,10 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     };
     // --- the project's source revision (#300) ------------------------------
     // Judged over the files the build used, with the bytes read above for
-    // the coverage files; never a failure, always a caveat when not clean.
+    // the coverage files. A doubtful revision withholds credit. An unsafe
+    // source overlay must stop publication before the evidence is written.
     let source_revision = {
+        let origins = opts.source_origins.as_deref().map(|path| origins::load(path, opts, &mut inputs, &dwarf_files, &lim)).transpose()?;
         let mut files: Vec<revision::BuildFile> = cov
             .files
             .iter()
@@ -3475,11 +3533,44 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
                 spelled: std::path::absolute(&cf.filename).ok(),
             })
             .collect();
-        files.extend(dwarf_files.iter().map(|(f, m)| revision::BuildFile { path: PathBuf::from(f), bytes: None, recorded: m.into(), spelled: None }));
+        let coverage_count = files.len();
+        origins::check_arguments(build_info_text, &files)?;
+        if let Some(known) = &origins {
+            origins::reconcile(known, &files)?;
+            files.extend(known.iter().map(origins::Snapshot::file));
+        } else {
+            origins::check_debug_paths(&dwarf_files, &files)?;
+            files.extend(dwarf_files.iter().map(|(f, m)| revision::BuildFile { path: PathBuf::from(f), bytes: None, recorded: m.into(), spelled: None }));
+        }
         let mut req = revision::Request::new(bound.root.clone(), files);
         req.max_file_bytes = lim.cap(limits::Kind::Source);
         req.unread_lines = unread_lines;
-        revision::inspect(&req)
+        // Profile-only ingest can have coverage paths and no object line tables.
+        req.audit_checkout = true;
+        if let Some(known) = &origins {
+            req.bind_origins(known);
+        }
+        // A map verifies observed names. A unit linked without debug
+        // info has no such name. Keep the independent checkout audit.
+        for (name, record) in &dwarf_files {
+            req.line_units.entry(PathBuf::from(name)).or_default().extend(record.units.iter().cloned());
+        }
+        req.declared_remap = origins.is_none() && remap != origins::Remap::None;
+        let mut links = Vec::new();
+        let (revision, external) = revision::inspect_with_links(&req, &mut links);
+        if opts.build_record.is_some() || opts.monarch_results.is_some() {
+            if let Some(file) = external {
+                bail!("{}: source ownership is unproved outside the controlled checkout. Commit generated project inputs and rebuild from the clean snapshot", file.display());
+            }
+            if revision.modified_count > 0 && opts.build_record.is_some() {
+                bail!(
+                    "{}: source differs from the controlled snapshot. Restore the recorded input or rebuild before applying coverage",
+                    revision.modified.first().map_or("analysed source", |m| m.path.as_str())
+                );
+            }
+        }
+        origins::check_collapsed_paths(opts.build_record.is_some(), &req, coverage_count, &revision, links)?;
+        revision
     };
     // the git or svn that ran, and for SVN the svnversion beside it (#301)
     for t in source_revision.tool.iter().chain(source_revision.svn.as_ref().and_then(|s| s.svnversion_tool.as_ref())) {
@@ -3488,7 +3579,19 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     if let Some(c) = revision::caveat(&source_revision) {
         caveats.push(c);
     }
+    let build_record = if let Some(path) = &opts.build_record {
+        anyhow::ensure!(!gcov::looks_like(&cov_text), "release build records need LLVM coverage");
+        let bytes = limits::read_bounded(path, limits::Kind::Auxiliary, &lim).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let record: butterfly_model::build_record::BuildRecord = serde_json::from_slice(&bytes).with_context(|| format!("invalid --build-record {}", path.display()))?;
+        inputs.push(artifact("build-record", path, &record.canonical()));
+        Some(record)
+    } else {
+        None
+    };
     let provenance = Provenance {
+        build_record,
+        source_audit: None,
+        unavailable_tests: BTreeMap::new(),
         tool: TOOL.into(),
         tool_version: TOOL_VERSION.into(),
         tool_commit: TOOL_COMMIT.into(),
@@ -3504,6 +3607,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         source_revision: Some(source_revision),
         caveats,
     };
+    provenance.check_build_record().map_err(anyhow::Error::msg)?;
     let mut ev = Evidence {
         schema: SCHEMA.into(),
         provenance,
@@ -3528,8 +3632,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     // A coverage run's executable is the instrumented binary its coverage
     // is exported from, which is never analysed as object code (#20).
     if let Some(tr) = &ev.test_results {
-        let objects: Vec<&InputArtifact> = ev.provenance.inputs.iter().filter(|i| butterfly_model::monarch::BINDS_EXECUTABLE.contains(&i.role.as_str())).collect();
-        let b = butterfly_model::monarch::Binding::of(tr, &objects, ev.provenance.source_revision.as_ref());
+        let b = butterfly_model::monarch::Binding::for_build(tr, &ev.provenance);
         if monarch_run.is_some() && !b.bound() {
             bail!(
                 "{}: the Monarch run's profiles are not bound to this build, so its coverage cannot be this build's: executable {:?}, source revision {:?}",
@@ -3617,32 +3720,33 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     // a join onto what the merged export already established, never a second
     // opinion about it. No count changes here.
     let mut test_caveats: Vec<String> = Vec::new();
-    // Two exports can share a file stem -- suites/a/t1.json and
-    // suites/b/t1.json -- and two attributions under one name would be
-    // indistinguishable everywhere the name is shown. Ids stay the identity;
-    // the name is what a person reads, so collisions are made visible.
-    let mut names_taken: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (i, tp) in opts.tests.iter().enumerate() {
-        // Bounded like every other untrusted input (#5): a per-test export is
-        // a coverage export, so it takes the coverage cap and the run budget.
-        // And every failure here is this export's alone -- a missing or
-        // unreadable one costs its own attribution, never the ingest.
-        let outcome = limits::read_bounded_string(tp, limits::Kind::Coverage, &lim).map_err(|e| e.to_string()).and_then(|text| {
-            // the id is the position it will occupy, assigned on success:
-            // taking it from the input list leaves holes when an export
-            // is rejected, and a hole is an index into nothing
-            let base = opts.test_names.get(i).cloned().unwrap_or_else(|| pertest::name_for(tp));
-            let n = names_taken.entry(base.clone()).or_insert(0);
-            *n += 1;
-            let name = if *n == 1 { base } else { format!("{base} ({n})") };
-            pertest::attribute(&ev, ev.tests.len(), &name, tp, &text).map(|(run, matches)| (run, matches, text))
-        });
+    // Reserve every requested identity before parsing. A malformed sibling
+    // must not make its namesake the winner, even when the order is reversed.
+    let names: Vec<_> = opts.tests.iter().enumerate().map(|(i, tp)| opts.test_names.get(i).cloned().unwrap_or_else(|| pertest::name_for(tp))).collect();
+    let mut requested = BTreeMap::<&str, Vec<&Path>>::new();
+    for (name, path) in names.iter().zip(&opts.tests) {
+        requested.entry(name).or_default().push(path);
+    }
+    for (&name, paths) in &mut requested {
+        if paths.len() > 1 {
+            paths.sort();
+            let sources = paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
+            let why = format!("ambiguous test identity across {} exports: {sources}", paths.len());
+            test_caveats.push(format!("test {name:?}: {why}"));
+            ev.provenance.unavailable_tests.insert(name.to_owned(), why);
+        }
+    }
+    for (i, (tp, name)) in opts.tests.iter().zip(&names).enumerate() {
+        let outcome = limits::read_bounded_string(tp, limits::Kind::Coverage, &lim)
+            .map_err(|e| e.to_string())
+            .and_then(|text| pertest::attribute(&ev, ev.tests.len(), name, tp, &text).map(|(run, matches)| (run, matches, text)));
         // A Monarch test's export lives in a private directory removed after
         // the ingest, under a name that changes every run: it is named by
         // its test instead, in the run and the provenance alike, so the
         // evidence is the same from one ingest to the next (#21 review).
         let label = opts.test_names.get(i).map(|id| format!("llvm-cov export of Monarch test {id}'s profile"));
         match outcome {
+            Ok(_) if requested[name.as_str()].len() > 1 => continue,
             Ok((mut run, matches, text)) => {
                 let mut a = artifact("coverage-per-test", tp, text.as_bytes());
                 if let Some(l) = &label {
@@ -3659,8 +3763,10 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
                 pertest::apply_vector_matches(&mut ev, id, &matches);
             }
             Err(e) => {
-                let name = opts.test_names.get(i).cloned().unwrap_or_else(|| pertest::name_for(tp));
                 let place = label.unwrap_or_else(|| tp.display().to_string());
+                if opts.monarch_profiles.is_none() {
+                    ev.provenance.unavailable_tests.entry(name.clone()).or_insert_with(|| format!("unusable export {place}: {e}"));
+                }
                 test_caveats.push(format!("test `{name}` ({place}): {e}"));
             }
         }
@@ -3732,6 +3838,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     // what a source-to-object review records of the object code it saw,
     // and is checked against (#22 review)
     ev.fill_object_fingerprints();
+    ev.record_source_audit().map_err(anyhow::Error::msg)?;
     Ok(ev)
 }
 
@@ -4341,26 +4448,26 @@ struct DeclaredMode {
 }
 
 impl DeclaredMode {
-    fn of(flags: &str) -> DeclaredMode {
+    fn of(flags: &str) -> Result<DeclaredMode> {
         let mut debug = false;
         let mut stack_usage = false;
-        let toks: Vec<&str> = flags.split_whitespace().collect();
-        for (i, t) in toks.iter().enumerate() {
-            match *t {
+        let mut toks = build_flags::words(flags).peekable();
+        while let Some(word) = toks.next() {
+            match word?.as_str() {
                 "-g0" => debug = false,
                 "-fstack-usage" => stack_usage = true,
                 "-fno-stack-usage" => stack_usage = false,
                 t if t.starts_with("-g") && !t.starts_with("-gno-") => debug = true,
                 t if t.starts_with("-Cdebuginfo=") || t.starts_with("-Cdebug-info=") => debug = !t.ends_with("=0") && !t.ends_with("=none"),
                 "-C" => {
-                    if let Some(v) = toks.get(i + 1).and_then(|v| v.strip_prefix("debuginfo=")) {
+                    if let Some(v) = toks.peek().and_then(|word| word.as_deref().ok()).and_then(|v| v.strip_prefix("debuginfo=")) {
                         debug = v != "0" && v != "none";
                     }
                 }
                 _ => {}
             }
         }
-        DeclaredMode { debug, stack_usage }
+        Ok(DeclaredMode { debug, stack_usage })
     }
 }
 
@@ -4369,7 +4476,7 @@ mod tests {
     #[test]
     fn declared_modes_follow_the_compilers_last_word() {
         use super::DeclaredMode;
-        let m = |f| DeclaredMode::of(f);
+        let m = |f| DeclaredMode::of(f).unwrap();
         assert_eq!(m("-g -O0 -fstack-usage"), DeclaredMode { debug: true, stack_usage: true });
         assert_eq!(m("-g -O0 -g0"), DeclaredMode { debug: false, stack_usage: false }, "a later -g0 wins");
         assert_eq!(m("-gdwarf-4 -fstack-usage -fno-stack-usage"), DeclaredMode { debug: true, stack_usage: false });
@@ -4380,6 +4487,42 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn coverage_owners_never_guess_across_a_parent_traversal() {
+        let mut files = CoverageFiles::default();
+        files.insert("b/f.rs", 0).unwrap();
+        assert_eq!(files.function("b/./f.rs").unwrap(), Some(0));
+        assert_eq!(files.function("excluded/f.rs").unwrap(), None);
+        assert!(files.function("b/other/../f.rs").is_err());
+        assert_eq!(files.debug_row("b/other/../f.rs"), None);
+        files.insert("b/first/../f.rs", 1).unwrap();
+        files.insert("b/second/../f.rs", 2).unwrap();
+        for (i, path) in ["b/f.rs", "b/first/../f.rs", "b/second/../f.rs"].iter().enumerate() {
+            assert_eq!(files.function(path).unwrap(), Some(i));
+            assert_eq!(files.debug_row(path), Some(i));
+        }
+        assert!(files.function("b/./f.rs").is_err());
+        assert_eq!(files.debug_row("b/./f.rs"), None);
+        assert_eq!(files.debug_row("f.rs"), None);
+    }
+
+    #[test]
+    fn u1_v5_an_uninstrumented_inline_body_never_borrows_a_basename() {
+        for (covered, other, bare, dotted) in
+            [("/src/b/common.h", "/src/a/common.h", "common.h", "/src/b/./common.h"), ("/src/b/common.rs", "/src/a/common.rs", "common.rs", "/src/b/./common.rs")]
+        {
+            let mut files = CoverageFiles::default();
+            files.insert(covered, 0).unwrap();
+            assert_eq!(files.debug_row(covered), Some(0));
+            assert_eq!(files.debug_row(dotted), Some(0));
+            assert_eq!(files.debug_row(other), None);
+            assert_eq!(files.debug_row(bare), None);
+            files.insert(other, 1).unwrap();
+            assert_eq!(files.debug_row(other), Some(1));
+            assert_eq!(files.debug_row(covered), Some(0));
+        }
+    }
 
     fn sym(id: usize, name: &str, address: u64, size: u64, function_id: Option<usize>) -> Symbol {
         Symbol { id, name: name.into(), address, size, function_id, ..Default::default() }

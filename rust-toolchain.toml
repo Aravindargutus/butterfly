@@ -1,6 +1,8 @@
 # Pinned, same as the ARINC 653 project: an audited evidence tool must be
-# rebuildable from archived inputs. llvm-tools supplies llvm-cov/profdata/objdump.
+# rebuildable from archived inputs. llvm-tools supplies llvm-cov/profdata/objdump;
+# rust-src: with it, rustc names the standard library's sources in a project's own units
+# at the installed copy, so only the toolchain's own units give /rustc/<commit>/ names.
 [toolchain]
 channel = "1.97.1"
-components = ["rustfmt", "clippy", "llvm-tools"]
+components = ["rustfmt", "clippy", "llvm-tools", "rust-src"]
 profile = "minimal"

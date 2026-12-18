@@ -17,10 +17,9 @@
 //! `svn status` cannot be talked out of the way it can be by a timestamp put
 //! back after an edit. A file whose only such property is `svn:eol-style`
 //! is compared the same way, by its normal form: its line endings as LF
-//! (#315). A file with `svn:keywords` or `svn:special` legitimately differs
-//! from its base copy in a way this does not reproduce, so it is judged by
-//! `svn status` alone -- which trusts size and timestamp -- and the record
-//! counts which files were judged which way, and says so in its caveat.
+//! (#315). For keyword expansion, compare with the working copy's
+//! expanded BASE. Only a link without a comparable checksum may still
+//! require a status-only judgement.
 //!
 //! The checksums themselves are the working copy's own record
 //! (`.svn/wc.db`), not the repository's: nothing here asks the repository,
@@ -97,6 +96,7 @@ impl Svn<'_> {
 /// change with the locale, and quoted for the rest.
 fn answer(r: Result<Output, HelperError>, what: &str) -> Result<Vec<u8>, String> {
     match r {
+        Ok((st, _, err)) if st.success() && !err.iter().all(u8::is_ascii_whitespace) => Err(format!("{what} reported a diagnostic: {}", String::from_utf8_lossy(&err).trim())),
         Ok((st, out, _)) if st.success() => Ok(out),
         Ok((_, _, stderr)) => Err(failure(&String::from_utf8_lossy(&stderr), what)),
         Err(e) => Err(why(&e, what)),
@@ -166,6 +166,7 @@ struct Node {
     depth: Option<String>,
 }
 
+#[derive(PartialEq, Eq)]
 struct Status {
     item: String,
     switched: bool,
@@ -183,18 +184,37 @@ struct Wc {
     repository: Option<String>,
     /// Every versioned node, by its path relative to the root (`""` is the
     /// root itself).
-    nodes: HashMap<Vec<u8>, Node>,
+    nodes: BTreeMap<Vec<u8>, Node>,
     /// Files whose properties make their base checksum inapplicable.
     translated: BTreeSet<Vec<u8>>,
+    special: BTreeSet<Vec<u8>>,
     /// Of those, the files whose only translating property is
     /// `svn:eol-style`: their normal form is their text with LF line
     /// endings, so they are compared by hash all the same (#315).
     eol_only: BTreeSet<Vec<u8>>,
     /// What `svn status` reported, by path.
     status: BTreeMap<Vec<u8>, Status>,
+    status_doubt: Option<String>,
 }
 
 impl Wc {
+    // SVN reports a copied subtree at its root. Its children may be
+    // individually normal and have the copy's checksums. Inspect exact
+    // path components, including those traversed through a selector.
+    fn changed_parent<'a>(&self, rel: &'a [u8]) -> Option<(&'a [u8], &str)> {
+        for (i, &b) in rel.iter().enumerate() {
+            if b == b'/' {
+                if let Some(s) = self.status.get(&rel[..i]) {
+                    match s.item.as_str() {
+                        "added" | "replaced" | "obstructed" | "conflicted" | "missing" | "incomplete" | "deleted" => return Some((&rel[..i], &s.item)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn switched(&self) -> Vec<String> {
         self.status.iter().filter(|(_, s)| s.switched).map(|(p, _)| show_rel(p)).collect()
     }
@@ -248,13 +268,19 @@ fn parse_svnversion(s: &str) -> Result<(u64, u64, String), String> {
 /// the reason and, when it was read, the revision.
 fn open_wc(svn: &Svn, root: &Path) -> Result<Wc, (String, Option<RevisionId>)> {
     let info = svn.ok(root, "info", &["--xml", "-R"]).map_err(|e| (e, None))?;
-    let info = xml::parse(&String::from_utf8_lossy(&info)).map_err(|e| (format!("svn info wrote XML this could not read: {e}"), None))?;
-    let mut nodes = HashMap::new();
+    let info = inventory(&info, "info", "entry").map_err(|e| (e, None))?;
+    let mut nodes = BTreeMap::new();
+    let mut replacements = BTreeSet::new();
     let mut top: Option<(String, String, String, String)> = None; // revision, uuid, relative-url, repository root
     for e in info.all("entry") {
-        let Some(path) = e.attr("path") else { continue };
-        let rel = rel_of(path);
+        let rel = inventory_path(e).map_err(|e| (e, None))?;
+        if nodes.contains_key(&rel) || e.attr("kind").is_none() {
+            return Err(("svn info returned a duplicate or incomplete entry".into(), None));
+        }
         let wc_info = e.child("wc-info");
+        if wc_info.and_then(|w| w.child("schedule")).is_some_and(|v| v.text.trim() == "replace") {
+            replacements.insert(rel.clone());
+        }
         if rel.is_empty() {
             let text = |p: &[&str]| e.find(p).map(|x| x.text.trim().to_string()).unwrap_or_default();
             top = Some((e.attr("revision").unwrap_or_default().to_string(), text(&["repository", "uuid"]), text(&["relative-url"]), text(&["repository", "root"])));
@@ -281,36 +307,89 @@ fn open_wc(svn: &Svn, root: &Path) -> Result<Wc, (String, Option<RevisionId>)> {
     let repository = (!repo_root.is_empty()).then(|| strip_credentials(&repo_root));
 
     let props = svn.ok(root, "proplist", &["--xml", "-R"]).map_err(|e| (e, Some(id.clone())))?;
-    let props = xml::parse(&String::from_utf8_lossy(&props)).map_err(|e| (format!("svn proplist wrote XML this could not read: {e}"), Some(id.clone())))?;
+    let props = inventory(&props, "properties", "target").map_err(|e| (e, Some(id.clone())))?;
     let mut translated = BTreeSet::new();
+    let mut special = BTreeSet::new();
     let mut eol_only = BTreeSet::new();
     for t in props.all("target") {
-        let names: Vec<&str> = t.all("property").filter_map(|p| p.attr("name")).filter(|n| TRANSLATING.contains(n)).collect();
-        if names.is_empty() {
-            continue;
+        let rel = inventory_path(t).map_err(|e| (e, Some(id.clone())))?;
+        if t.kids.iter().any(|p| p.name != "property" || p.attr("name").is_none()) {
+            return Err(("svn proplist returned an incomplete property".to_string(), Some(id.clone())));
         }
-        if let Some(p) = t.attr("path") {
+        let names: Vec<_> = t.all("property").filter_map(|p| p.attr("name")).filter(|n| TRANSLATING.contains(n)).collect();
+        if !names.is_empty() {
             if names.iter().all(|n| *n == "svn:eol-style") {
-                eol_only.insert(rel_of(p));
+                eol_only.insert(rel.clone());
             }
-            translated.insert(rel_of(p));
+            if names.contains(&"svn:special") {
+                special.insert(rel.clone());
+            }
+            translated.insert(rel);
         }
     }
 
-    // --ignore-externals: each external is judged as its own working copy
-    let st = svn.ok(root, "status", &["--xml", "--ignore-externals"]).map_err(|e| (e, Some(id.clone())))?;
-    let st = xml::parse(&String::from_utf8_lossy(&st)).map_err(|e| (format!("svn status wrote XML this could not read: {e}"), Some(id.clone())))?;
+    // A failed status inventory cannot establish clean. Keep the other
+    // comparisons so an independently proved change still takes precedence.
+    let (status, status_doubt) = match read_status(svn, root, &replacements) {
+        Ok(s) => (s, None),
+        Err(reason) => (BTreeMap::new(), Some(reason)),
+    };
+    Ok(Wc { root: root.to_path_buf(), svnversion: version, low, high, flags, id, repository, nodes, translated, special, eol_only, status, status_doubt })
+}
+
+fn inventory(bytes: &[u8], root: &str, child: &str) -> Result<xml::El, String> {
+    let doc = xml::parse(std::str::from_utf8(bytes).map_err(|_| format!("svn {root} returned invalid UTF-8"))?).map_err(|e| format!("svn {root} returned invalid XML: {e}"))?;
+    if doc.name != root || !doc.text.trim().is_empty() || doc.kids.iter().any(|e| e.name != child && !(root == "status" && e.name == "changelist")) {
+        return Err(format!("svn {root} returned an unexpected inventory"));
+    }
+    Ok(doc)
+}
+
+fn inventory_path(entry: &xml::El) -> Result<Vec<u8>, String> {
+    let path = entry.attr("path").ok_or("missing path in svn inventory")?;
+    let rel = rel_of(path);
+    if path != "." && !super::valid_repo_path(&rel) {
+        return Err(format!("invalid path in svn inventory: {path:?}"));
+    }
+    Ok(rel)
+}
+
+fn read_status(svn: &Svn, root: &Path, replacements: &BTreeSet<Vec<u8>>) -> Result<BTreeMap<Vec<u8>, Status>, String> {
+    // --ignore-externals: each external is judged as its own working copy.
+    let raw = svn.ok(root, "status", &["--xml", "--ignore-externals"])?;
+    let st = inventory(&raw, "status", "target")?;
+    if st.all("target").count() != 1 || st.child("target").and_then(|t| t.attr("path")) != Some(".") {
+        return Err("svn status did not return exactly the requested target".into());
+    }
     let mut status = BTreeMap::new();
-    for target in st.all("target") {
-        for e in target.all("entry") {
-            let (Some(path), Some(w)) = (e.attr("path"), e.child("wc-status")) else { continue };
-            status.insert(
-                rel_of(path),
-                Status { item: w.attr("item").unwrap_or("none").to_string(), switched: w.attr("switched") == Some("true"), locked: w.attr("wc-locked") == Some("true") },
-            );
+    // Changelists are siblings of <target>. A replaced entry can have
+    // the pristine checksum of the copy source, not the original BASE.
+    for group in &st.kids {
+        if (group.name == "changelist" && group.attr("name").is_none_or(str::is_empty)) || !group.text.trim().is_empty() {
+            return Err("incomplete svn status group".into());
+        }
+        for e in &group.kids {
+            if e.name != "entry" || e.all("wc-status").count() != 1 {
+                return Err("incomplete svn status entry".into());
+            }
+            let rel = inventory_path(e)?;
+            let w = e.child("wc-status").ok_or("missing svn working-copy status")?;
+            let item = w.attr("item").ok_or("missing svn status item")?;
+            if !CHANGED.contains(&item) && !matches!(item, "normal" | "none" | "ignored" | "external") {
+                return Err(format!("unrecognized svn status item {item:?}"));
+            }
+            let state = Status { item: item.to_string(), switched: w.attr("switched") == Some("true"), locked: w.attr("wc-locked") == Some("true") };
+            if status.insert(rel, state).is_some() {
+                return Err("duplicate svn status entry".into());
+            }
         }
     }
-    Ok(Wc { root: root.to_path_buf(), svnversion: version, low, high, flags, id, repository, nodes, translated, eol_only, status })
+    for rel in replacements {
+        if !status.get(rel).is_some_and(|s| s.item == "replaced") {
+            return Err(format!("svn status omitted scheduled replacement {}", show_rel(rel)));
+        }
+    }
+    Ok(status)
 }
 
 // ---- judging ------------------------------------------------------------
@@ -320,11 +399,12 @@ struct Judged {
     modified: Vec<ChangedSource>,
     verified: u64,
     hash_verified: u64,
-    status_only: u64,
+    base_compared: u64,
     outside: u64,
     externals: Vec<SvnExternal>,
     notes: Vec<String>,
     doubts: Vec<String>,
+    origin: Option<String>,
     /// The files absolute names give that are not what the build read, and
     /// why, as git's.
     not_read: Vec<(String, Unplaced)>,
@@ -332,7 +412,7 @@ struct Judged {
     unreadable: Vec<(String, String)>,
 }
 
-pub(super) fn inspect(req: &Request, prepared: &super::Prepared, found: &Path) -> SourceRevision {
+pub(super) fn inspect(req: &Request, prepared: &super::Prepared, found: &Path, links: &mut Vec<PathBuf>) -> SourceRevision {
     let files = &prepared.files;
     let mut rev = SourceRevision { root: Some(found.display().to_string()), ..SourceRevision::unknown(Vcs::Svn, "") };
     let Some(exe) = req.svn.as_deref() else {
@@ -353,7 +433,7 @@ pub(super) fn inspect(req: &Request, prepared: &super::Prepared, found: &Path) -
         rev.tool = Some(crate::provenance::identify("svn", exe).0);
     }
     let top = match first {
-        Ok((st, out, _)) if st.success() => xml::parse(&String::from_utf8_lossy(&out))
+        Ok((st, out, err)) if st.success() && err.iter().all(u8::is_ascii_whitespace) => xml::parse(&String::from_utf8_lossy(&out))
             .ok()
             .and_then(|x| x.all("entry").next().and_then(|e| e.find(&["wc-info", "wcroot-abspath"])).map(|w| PathBuf::from(w.text.trim())))
             .filter(|p| p.is_absolute()),
@@ -421,12 +501,12 @@ pub(super) fn inspect(req: &Request, prepared: &super::Prepared, found: &Path) -
 
     // a name an MD5 placed where another file could have its MD5 is not
     // judged there
-    let ambiguity = ambiguous(&wc, prepared, req);
+    let ambiguity = ambiguous(&svn, &wc, prepared, req);
     let withdrawn = prepared.withdrawn(&ambiguity);
     let also = prepared.also(&ambiguity);
     // outside the working copy: not under version control, not judged
     let (inside, outside): (Vec<&Placed>, Vec<&Placed>) = files.iter().chain(&also).filter(|f| !withdrawn.contains(&f.path)).partition(|f| f.path.starts_with(&top));
-    let mut unversioned: Vec<String> = outside.iter().map(|f| f.path.display().to_string()).collect();
+    let (mut unversioned, elsewhere) = super::outside_judged(&outside, &prepared.owned, req);
     unversioned.sort();
     rev.unversioned_count = unversioned.len() as u64;
     unversioned.truncate(LIST_CAP);
@@ -438,12 +518,13 @@ pub(super) fn inspect(req: &Request, prepared: &super::Prepared, found: &Path) -
     let named = files.iter().chain(&also).filter(|f| !withdrawn.contains(&f.path)).map(|f| &f.through).chain(prepared.placed_through(&ambiguity));
     let through: Vec<&Path> = super::through_in(named.chain(prepared.unresolved.iter().map(|u| &u.through)), &top).into_iter().collect();
     let mut judged = Judged::default();
-    judge(&svn, &wc, &inside, &through, "", req, 0, &mut judged);
+    judge(&svn, &wc, &inside, &through, "", req, 0, &mut judged, links);
     // a name with a `..` after a name no directory is at now: a doubt
     // wherever its text leads, since that cannot say where the `..` led --
     // a link outside the working copy could have led into it (reviews of
     // 96981a4 and 3e06950)
     judged.not_read.extend(prepared.unresolved.iter().map(|u| u.as_unplaced()));
+    judged.not_read.extend(elsewhere);
 
     let mut modified = judged.modified;
     modified.sort_by(|a, b| a.path.cmp(&b.path));
@@ -454,17 +535,16 @@ pub(super) fn inspect(req: &Request, prepared: &super::Prepared, found: &Path) -
     rev.verified_count = judged.verified;
     rev.outside_build = Some(judged.outside);
     detail.hash_verified = judged.hash_verified;
-    detail.status_only = judged.status_only;
     detail.externals = judged.externals;
-    if detail.status_only > 0 {
-        rev.notes.push(format!(
-            "{} file(s) the build used carry svn:keywords, svn:eol-style or svn:special, so their base checksum -- taken over the file's normal form -- cannot be compared with the working file: their state is svn status's, not a hash comparison",
-            detail.status_only
-        ));
+    if judged.base_compared > 0 {
+        rev.notes.push(format!("{} file(s) the build used were compared byte for byte with the expanded working-copy BASE (svn cat -r BASE)", judged.base_compared));
     }
     prepared.record(&ambiguity, &judged.not_read, Vcs::Svn, &mut judged.doubts, &mut judged.notes);
     judged.doubts.extend(super::unreadable_doubt(&judged.unreadable));
     judged.doubts.extend(super::unread_doubt(&req.unread_lines));
+    if judged.doubts.is_empty() {
+        judged.doubts.extend(judged.origin);
+    }
     rev.notes.extend(judged.notes);
     for d in &judged.doubts {
         if !rev.notes.contains(d) {
@@ -498,29 +578,25 @@ pub(super) fn inspect(req: &Request, prepared: &super::Prepared, found: &Path) -
 /// file among them as git lists one, up to [`Request::max_walk_entries`]
 /// entries. A file that could not be read is taken to be such a file.
 /// Ignored files, and files inside an external, are not looked at.
-fn ambiguous(wc: &Wc, prepared: &super::Prepared, req: &Request) -> super::Ambiguity {
+fn ambiguous(svn: &Svn, wc: &Wc, prepared: &super::Prepared, req: &Request) -> super::Ambiguity {
     let mut found = super::Found::default();
     let names = prepared.by_file_name();
     if names.is_empty() {
         return Ok(found);
     }
     let named = |rel: &[u8]| Path::new(OsStr::from_bytes(rel)).file_name().is_some_and(|n| names.contains_key(&prepared.key(n)));
-    let changed = |rel: &[u8]| wc.status.get(rel).is_some_and(|s| CHANGED.contains(&s.item.as_str()));
+    let changed = |rel: &[u8]| wc.changed_parent(rel).is_some() || wc.status.get(rel).is_some_and(|s| CHANGED.contains(&s.item.as_str()));
     // an unversioned path svn status reports, or one inside it
     let unversioned =
         |rel: &[u8]| wc.status.iter().any(|(p, s)| s.item == "unversioned" && (rel == p.as_slice() || (rel.len() > p.len() && rel.starts_with(p) && rel[p.len()] == b'/')));
     // as the revision holds it, by its base checksum where its properties
-    // allow that, and by svn status's word where they do not
+    // allow that, otherwise by comparing with expanded BASE
     let as_base = |rel: &[u8], bytes: &[u8]| {
         let Some(node) = wc.nodes.get(rel).filter(|n| n.file) else { return false };
         if changed(rel) {
             return false;
         }
-        let eol = wc.eol_only.contains(rel);
-        match (&node.checksum, wc.translated.contains(rel) && !eol) {
-            (Some(sum), false) => matches!(if eol { compare_normal_form(bytes, sum) } else { compare(bytes, sum) }, Verdict::Same),
-            _ => true,
-        }
+        same_file(svn, wc, rel, node, bytes).unwrap_or(false)
     };
     // a name on the way to a file as `judge_through` finds it: as svn holds
     // it or one it says nothing of, changed, or a doubt or judged in a
@@ -534,15 +610,24 @@ fn ambiguous(wc: &Wc, prepared: &super::Prepared, req: &Request) -> super::Ambig
         if nested_root(&wc.root, l, &mut HashMap::new()).is_some() {
             return Standing::Elsewhere;
         }
+        if wc.changed_parent(rel).is_some() {
+            return Standing::Elsewhere;
+        }
         let file = wc.nodes.get(rel).is_some_and(|n| n.file || n.checksum.is_some());
         let item = wc.status.get(rel).map(|s| s.item.as_str());
         let changed = |c: bool| if c { Standing::Changed } else { Standing::Same };
         match l.symlink_metadata() {
             Ok(m) if m.file_type().is_symlink() => match item.unwrap_or("normal") {
+                "unversioned" | "ignored" | "added" if req.unproved_link(l) => Standing::Elsewhere,
                 "unversioned" | "ignored" | "added" => Standing::Same,
                 "incomplete" | "deleted" => Standing::Elsewhere,
                 "modified" | "replaced" | "obstructed" | "conflicted" => Standing::Changed,
-                _ => changed(wc.nodes.get(rel).is_some_and(|n| !n.file)),
+                _ if wc.nodes.contains_key(rel) => match link_matches(wc, rel, l) {
+                    Ok(same) => changed(!same),
+                    Err(_) => Standing::Elsewhere,
+                },
+                _ if req.unproved_link(l) => Standing::Elsewhere,
+                _ => Standing::Same,
             },
             Ok(m) if m.is_dir() => changed(file),
             Ok(m) if m.is_file() => changed(matches!(item, Some("obstructed" | "replaced" | "conflicted"))),
@@ -700,8 +785,12 @@ fn nested_root(root: &Path, file: &Path, cache: &mut HashMap<PathBuf, Option<Pat
 /// that hold any of them. `prefix` places this working copy's paths under
 /// the top one.
 #[allow(clippy::too_many_arguments)]
-fn judge(svn: &Svn, wc: &Wc, files: &[&Placed], through: &[&Path], prefix: &str, req: &Request, depth: usize, out: &mut Judged) {
+fn judge(svn: &Svn, wc: &Wc, files: &[&Placed], through: &[&Path], prefix: &str, req: &Request, depth: usize, out: &mut Judged, links: &mut Vec<PathBuf>) {
+    links.extend(wc.special.iter().map(|p| wc.root.join(OsStr::from_bytes(p))));
     let show = |rel: &[u8]| format!("{prefix}{}", String::from_utf8_lossy(rel));
+    if let Some(doubt) = &wc.status_doubt {
+        out.doubts.push(format!("incomplete svn status for {}: {doubt}", wc.root.display()));
+    }
     let locked = wc.locked();
     if !locked.is_empty() {
         out.doubts.push(format!(
@@ -713,27 +802,55 @@ fn judge(svn: &Svn, wc: &Wc, files: &[&Placed], through: &[&Path], prefix: &str,
     let mut cache = HashMap::new();
     let mut here: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut nested: BTreeMap<PathBuf, Vec<&Placed>> = BTreeMap::new();
+    let mut parents = BTreeSet::new();
+    let mut below_change = |path: &Path, out: &mut Judged| {
+        let rel = path.strip_prefix(&wc.root).unwrap_or(path).as_os_str().as_bytes();
+        let Some((parent, item)) = wc.changed_parent(rel) else { return false };
+        if parents.insert(parent.to_vec()) {
+            let path = show(parent);
+            let change = match item {
+                "added" | "replaced" => Some(Change::NotInRevision),
+                "obstructed" | "conflicted" => Some(Change::Content),
+                "missing" => Some(Change::Missing),
+                _ => None,
+            };
+            if let Some(change) = change {
+                out.verified += 1;
+                out.modified.push(ChangedSource { path, change });
+            } else {
+                out.doubts.push(format!("{path}: svn reports the parent of a build source as {item}"));
+            }
+        }
+        true
+    };
     for f in files {
+        if below_change(&f.path, out) {
+            continue;
+        }
         if let Some(n) = nested_root(&wc.root, &f.path, &mut cache) {
             nested.entry(n).or_default().push(f);
             continue;
         }
         let rel = f.path.strip_prefix(&wc.root).unwrap_or(&f.path).as_os_str().as_bytes().to_vec();
         here.insert(rel.clone());
-        judge_file(wc, f, &rel, &show(&rel), req, out);
+        judge_file(svn, wc, f, &rel, &show(&rel), req, out);
     }
     let mut nested_through: BTreeMap<PathBuf, Vec<&Path>> = BTreeMap::new();
     for l in through {
+        if below_change(l, out) {
+            continue;
+        }
         if let Some(n) = nested_root(&wc.root, l, &mut cache) {
             nested_through.entry(n).or_default().push(l);
             continue;
         }
         let rel = l.strip_prefix(&wc.root).unwrap_or(l).as_os_str().as_bytes().to_vec();
-        if judge_through(wc, l, &rel, &show(&rel), out) {
+        if judge_through(wc, l, &rel, &show(&rel), req, out) {
             here.insert(rel);
         }
     }
 
+    here.extend(parents);
     // changes the build does not use, from svn status: an unversioned
     // directory holding a build file, or a nested working copy, is not one
     let mut shelter: BTreeSet<&[u8]> = BTreeSet::new();
@@ -746,7 +863,63 @@ fn judge(svn: &Svn, wc: &Wc, files: &[&Placed], through: &[&Path], prefix: &str,
         }
         shelter.insert(p);
     }
-    out.outside += wc.status.iter().filter(|(p, s)| !shelter.contains(p.as_slice()) && CHANGED.contains(&s.item.as_str())).count() as u64;
+    let mut suspect = None;
+    for (p, status) in &wc.status {
+        let outside = !shelter.contains(p.as_slice()) && CHANGED.contains(&status.item.as_str());
+        if outside {
+            out.outside += 1;
+        }
+        // Keep counting, but never let a later directory replace the first
+        // diagnostic. Classify the current entry before choosing its advice.
+        if !req.audit_origins() || suspect.is_some() {
+            continue;
+        }
+        // A directory can hide additional inputs even when it shelters
+        // a known file. A symlink to one was checked as a selector above.
+        let kind = match status.item.as_str() {
+            "unversioned" => match wc.root.join(OsStr::from_bytes(p)).symlink_metadata() {
+                Err(_) => super::Stray::Unread,
+                Ok(m) if m.is_dir() => super::Stray::Directory,
+                Ok(_) if outside => super::Stray::Untracked,
+                _ => continue,
+            },
+            "external" if !nested_rels.contains(p) => super::Stray::Directory,
+            _ if outside => super::Stray::Tracked,
+            _ => continue,
+        };
+        suspect = Some((p.as_slice(), kind));
+    }
+    // svn status may reuse a cached timestamp for a same-size edit.
+    if req.audit_origins() && suspect.is_none() {
+        let mut remaining = req.max_outside_bytes;
+        for (rel, node) in &wc.nodes {
+            if !node.file || shelter.contains(rel.as_slice()) {
+                continue;
+            }
+            let path = wc.root.join(OsStr::from_bytes(rel));
+            let same = if path.is_symlink() || wc.special.contains(rel) {
+                link_matches(wc, rel, &path)
+            } else {
+                read_file(&path, remaining.min(req.max_file_bytes)).and_then(|bytes| match bytes {
+                    Some(bytes) => {
+                        remaining -= bytes.len() as u64;
+                        same_file(svn, wc, rel, node, &bytes)
+                    }
+                    None => Ok(false),
+                })
+            };
+            let kind = match same {
+                Ok(true) => continue,
+                Ok(false) => super::Stray::Tracked,
+                Err(_) => super::Stray::Unread,
+            };
+            suspect = Some((rel.as_slice(), kind));
+            break;
+        }
+    }
+    if let Some((rel, kind)) = suspect {
+        super::origin_doubt(req, &mut out.origin, &show(rel), kind);
+    }
 
     let roots: BTreeSet<PathBuf> = nested.keys().chain(nested_through.keys()).cloned().collect();
     for root in roots {
@@ -773,7 +946,7 @@ fn judge(svn: &Svn, wc: &Wc, files: &[&Placed], through: &[&Path], prefix: &str,
                     out.doubts.push(format!("{path}: the working copy is at r0, so there is no revision to compare with"));
                     continue;
                 }
-                judge(svn, &sub, &sub_files, &sub_through, &format!("{path}/"), req, depth + 1, out);
+                judge(svn, &sub, &sub_files, &sub_through, &format!("{path}/"), req, depth + 1, out, links);
             }
             Err((reason, id)) => {
                 record.id = id;
@@ -787,7 +960,8 @@ fn judge(svn: &Svn, wc: &Wc, files: &[&Placed], through: &[&Path], prefix: &str,
 /// Judge a name on a path the build named a file by
 /// ([`super::Walked::through`]) by what is there now against what svn holds
 /// there, as git's are judged (reviews of 5b3d964 and 96981a4). A symlink is
-/// judged by svn status, as a versioned link -- `svn:special` -- is:
+/// judged by its literal target against the BASE checksum, even when
+/// svn status reports no change:
 /// retargeted since the base, it is `modified`, and a versioned file or
 /// directory a link stands in for is `obstructed`. Either way the build went
 /// through another link than the revision's build does, even where the
@@ -801,13 +975,19 @@ fn judge(svn: &Svn, wc: &Wc, files: &[&Placed], through: &[&Path], prefix: &str,
 /// nothing, which leaves the name with a `..` after it a doubt. Whether the
 /// name is one the build used, so a change svn reports at it is not counted
 /// outside the build.
-fn judge_through(wc: &Wc, l: &Path, rel: &[u8], shown: &str, out: &mut Judged) -> bool {
+fn judge_through(wc: &Wc, l: &Path, rel: &[u8], shown: &str, req: &Request, out: &mut Judged) -> bool {
+    let unversioned = |out: &mut Judged| {
+        if req.unproved_link(l) {
+            out.doubts.push(format!("{shown}: an unversioned link selected a source without a verified build-time destination"));
+        }
+        true
+    };
     // svn holds a file there. svn info gives no kind for a node missing from
     // disk (1.14), but its checksum says it is a file: a directory has none.
     let file = wc.nodes.get(rel).is_some_and(|n| n.file || n.checksum.is_some());
     let change = match l.symlink_metadata() {
         Ok(m) if m.file_type().is_symlink() => match wc.status.get(rel).map(|s| s.item.as_str()).unwrap_or("normal") {
-            "unversioned" | "ignored" | "added" => return true,
+            "unversioned" | "ignored" | "added" => return unversioned(out),
             "incomplete" => {
                 out.doubts.push(format!("{shown}: svn reports it incomplete, as an interrupted update leaves it"));
                 return true;
@@ -822,8 +1002,14 @@ fn judge_through(wc: &Wc, l: &Path, rel: &[u8], shown: &str, out: &mut Judged) -
             "modified" | "replaced" | "obstructed" | "conflicted" => Some(Change::Content),
             // not versioned, and not reported: ignored
             _ => match wc.nodes.get(rel) {
-                None => return true,
-                Some(node) => (!node.file).then_some(Change::Content),
+                None => return unversioned(out),
+                Some(_) => match link_matches(wc, rel, l) {
+                    Ok(same) => (!same).then_some(Change::Content),
+                    Err(e) => {
+                        out.doubts.push(format!("{shown}: cannot compare link with BASE: {e}"));
+                        return true;
+                    }
+                },
             },
         },
         Ok(m) if m.is_dir() && file => Some(Change::Content),
@@ -838,14 +1024,52 @@ fn judge_through(wc: &Wc, l: &Path, rel: &[u8], shown: &str, out: &mut Judged) -
     out.verified += 1;
     match change {
         Some(change) => out.modified.push(ChangedSource { path: shown.to_string(), change }),
-        // svn status's word, not a checksum: an svn:special file's base
-        // checksum is over its `link TARGET` form
-        None => out.status_only += 1,
+        None => out.hash_verified += 1,
     }
     true
 }
 
-fn judge_file(wc: &Wc, f: &Placed, rel: &[u8], shown: &str, req: &Request, out: &mut Judged) {
+// SVN stores the link itself as "link TARGET". Never follow it or use
+// cached file attributes to decide whether it has been retargeted.
+fn link_matches(wc: &Wc, rel: &[u8], path: &Path) -> Result<bool, String> {
+    if !wc.special.contains(rel) {
+        return Ok(false);
+    }
+    let sum = wc.nodes.get(rel).and_then(|node| node.checksum.as_deref()).ok_or("missing BASE checksum")?;
+    let target = std::fs::read_link(path).map_err(|e| e.to_string())?;
+    let mut raw = b"link ".to_vec();
+    raw.extend_from_slice(target.as_os_str().as_bytes());
+    let (digest, collision) = sha1(&raw);
+    if collision {
+        return Err("ambiguous link checksum".to_owned());
+    }
+    Ok(digest == sum)
+}
+
+// Use the same content proof for placement candidates and for files that
+// could be omitted or remapped inputs. Missing proof never means unchanged.
+fn same_file(svn: &Svn, wc: &Wc, rel: &[u8], node: &Node, bytes: &[u8]) -> Result<bool, String> {
+    let eol = wc.eol_only.contains(rel);
+    match (&node.checksum, wc.translated.contains(rel) && !eol) {
+        (Some(sum), false) => match if eol { compare_normal_form(bytes, sum) } else { compare(bytes, sum) } {
+            Verdict::Same => Ok(true),
+            Verdict::Collision => Err("ambiguous BASE checksum".into()),
+            _ => Ok(false),
+        },
+        _ if wc.special.contains(rel) => Ok(false),
+        _ => expanded_base(svn, wc, rel).map(|base| base == bytes),
+    }
+}
+
+// The BASE keyword expansion is local, including when the repository is
+// offline. Keep the name literal even for a leading dash or an embedded @.
+fn expanded_base(svn: &Svn, wc: &Wc, rel: &[u8]) -> Result<Vec<u8>, String> {
+    let name = std::str::from_utf8(rel).map_err(|_| "non-UTF-8 path for svn cat")?;
+    let target = format!("./{name}@");
+    answer(svn.raw(svn.svn, &wc.root, &["cat", "--non-interactive", "-r", "BASE", "--", &target]), "svn cat -r BASE")
+}
+
+fn judge_file(svn: &Svn, wc: &Wc, f: &Placed, rel: &[u8], shown: &str, req: &Request, out: &mut Judged) {
     let item = wc.status.get(rel).map(|s| s.item.as_str()).unwrap_or("normal");
     let change = |out: &mut Judged, c: Change| {
         out.verified += 1;
@@ -903,16 +1127,12 @@ fn judge_file(wc: &Wc, f: &Placed, rel: &[u8], shown: &str, req: &Request, out: 
     }
     let eol = wc.eol_only.contains(rel);
     let sum = match (&node.checksum, wc.translated.contains(rel) && !eol) {
-        (Some(sum), false) => sum,
+        (Some(sum), false) => Some(sum),
         _ if item == "deleted" => {
             out.doubts.push(format!("{shown} is scheduled for deletion, and its properties stop a comparison with its base checksum"));
             return;
         }
-        _ => {
-            out.verified += 1;
-            out.status_only += 1;
-            return;
-        }
+        _ => None,
     };
     let read;
     let bytes = match held {
@@ -928,6 +1148,18 @@ fn judge_file(wc: &Wc, f: &Placed, rel: &[u8], shown: &str, req: &Request, out: 
                 return;
             }
         },
+    };
+    let Some(sum) = sum else {
+        // A same-size, same-mtime change can be invisible to svn status.
+        match expanded_base(svn, wc, rel) {
+            Ok(base) if base == bytes => {
+                out.verified += 1;
+                out.base_compared += 1;
+            }
+            Ok(_) => change(out, Change::Content),
+            Err(e) => out.doubts.push(format!("{shown}: cannot compare with expanded BASE: {e}")),
+        }
+        return;
     };
     match if eol { compare_normal_form(bytes, sum) } else { compare(bytes, sum) } {
         Verdict::Same => {
@@ -1142,6 +1374,9 @@ mod xml {
                 let v = a[eq + 1..].trim_start();
                 let q = v.chars().next().filter(|c| *c == '"' || *c == '\'').ok_or("an unquoted attribute value")?;
                 let close = v[1..].find(q).ok_or("an unterminated attribute value")?;
+                if el.attr(&key).is_some() {
+                    return Err("duplicate XML attribute".into());
+                }
                 el.attrs.push((key, decode(&v[1..1 + close])?));
                 a = &v[1 + close + 1..];
             }
@@ -1154,7 +1389,11 @@ mod xml {
         if stack.len() != 1 {
             return Err(format!("<{}> is not closed", stack.last().map(|e| e.name.as_str()).unwrap_or("")));
         }
-        stack.pop().unwrap().kids.pop().ok_or_else(|| "no root element".into())
+        let mut doc = stack.pop().unwrap();
+        if doc.kids.len() != 1 || !doc.text.trim().is_empty() {
+            return Err("expected one XML root element".into());
+        }
+        Ok(doc.kids.pop().unwrap())
     }
 
     fn decode(s: &str) -> Result<String, String> {

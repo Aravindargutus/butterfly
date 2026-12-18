@@ -549,3 +549,18 @@ fn cleanup_does_not_follow_a_symlinked_output_directory() {
     }
     let _ = fs::remove_dir_all(d);
 }
+
+#[test]
+fn u1_builder_preserves_argument_boundaries_in_build_info() {
+    let Some(d) = project("flag-words") else { return };
+    clang_config(&d, "clang", r#"["{exe}"]"#, &[("O0", r#"["-O0","-I/tmp/a --remap-path-prefix more"]"#)]);
+    let config = d.join("butterfly-build.toml");
+    let settings = fs::read_to_string(&config).unwrap().replace(r#""-fcoverage-mapping""#, r#""-fcoverage-mapping", "-I/tmp/b -ffile-prefix-map more""#);
+    fs::write(config, settings).unwrap();
+    let result = build(&d);
+    assert!(ok(&result), "{}", stderr(&result));
+    let info = fs::read_to_string(d.join("variants/O0/build-info.txt")).unwrap();
+    assert!(info.contains("'-I/tmp/a --remap-path-prefix more'"), "{info}");
+    assert!(info.lines().any(|l| l.starts_with("flags_instr=") && l.contains("'-I/tmp/b -ffile-prefix-map more'")), "{info}");
+    let _ = fs::remove_dir_all(d);
+}

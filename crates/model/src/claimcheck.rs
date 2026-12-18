@@ -214,7 +214,7 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
     }
 
     let test_by_name: BTreeMap<&str, usize> = ev.tests.iter().map(|t| (t.name.as_str(), t.id)).collect();
-    let per_test = !ev.tests.is_empty();
+    let per_test = !ev.tests.is_empty() || !ev.provenance.unavailable_tests.is_empty();
     // Monarch's verdicts answer a test claim too, but only from results
     // bound to this build (#18): another build's verdicts say nothing
     // about this one.
@@ -275,6 +275,16 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
 
         // 3. a test the document says verifies it, that never reached the code
         for t in &req.claim.tests {
+            // Binding precedes even an exact hit from an independent export.
+            if unbound.is_some_and(|m| m.find(t).is_some() || m.find_not_executed(t).is_some() || m.unverified_file(t).is_some()) {
+                out.not_checked.push(NotChecked {
+                    kind: "monarch-not-bound".into(),
+                    requirement: req.id.clone(),
+                    claimed: t.clone(),
+                    reason: "Monarch registered this test, but its results are not bound to this build, so they cannot verify this claim".into(),
+                });
+                continue;
+            }
             if bound.is_some_and(|m| m.unverified_file(t).is_some()) {
                 // A claim whose file is not the one Monarch recorded names a
                 // test that is not established, so neither Monarch nor a
@@ -294,7 +304,8 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
             // only a file qualifier Monarch validated is ever stripped
             // (#20 review).
             let from_profiles = ev.test_results.as_ref().is_some_and(|r| r.tests.iter().any(|x| x.coverage.is_some()));
-            let name: &str = if test_by_name.contains_key(t.as_str()) {
+            let unavailable = &ev.provenance.unavailable_tests;
+            let name: &str = if test_by_name.contains_key(t.as_str()) || unavailable.contains_key(t.as_str()) {
                 t.as_str()
             } else if let Some(mt) = bound.and_then(|m| m.find(t)) {
                 mt.id.as_str()
@@ -315,6 +326,7 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
                 // (review of c3b6a95).
                 if let Some(mt) = bound.and_then(|m| m.find(t)).filter(|_| per_test || from_profiles) {
                     let why = match mt.coverage.as_ref() {
+                        _ if unavailable.contains_key(name) => unavailable[name].clone(),
                         Some(c) if !c.eligible => format!("its coverage profile was not attributed to it ({})", c.reason.as_deref().unwrap_or("not eligible")),
                         _ if mt.coverage_profile.is_none() && from_profiles => "Monarch recorded no coverage profile for it".to_string(),
                         _ => "this evidence has no coverage run of that test".to_string(),
@@ -335,19 +347,14 @@ pub fn compare(ev: &Evidence, reqs: &Requirements) -> Report {
                     // 3m below says which.
                     continue;
                 }
-                if unbound.is_some_and(|m| m.find(t).is_some() || m.find_not_executed(t).is_some() || m.unverified_file(t).is_some()) {
-                    out.not_checked.push(NotChecked {
-                        kind: "monarch-not-bound".into(),
-                        requirement: req.id.clone(),
-                        claimed: t.clone(),
-                        reason: "Monarch ran this test, but its results are not bound to this build, so its verdict says nothing about this build".into(),
-                    });
-                    continue;
-                }
                 // Coverage from Monarch's profiles is per-test data even
                 // when none of it was attributed: Monarch's run lists every
                 // test it ran, so a claim it does not know was not run
                 // (review of c3b6a95).
+                if let Some(reason) = unavailable.get(name) {
+                    out.not_checked.push(NotChecked { kind: "test-reach-not-checked".into(), requirement: req.id.clone(), claimed: t.clone(), reason: reason.clone() });
+                    continue;
+                }
                 if per_test || (from_profiles && bound.is_some()) {
                     out.disagreements.push(Disagreement {
                         kind: "test-not-found".into(),

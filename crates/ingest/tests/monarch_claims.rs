@@ -304,3 +304,40 @@ fn m14_no_attributed_test_at_all_is_not_agreement_either() {
     assert!(r.disagreements.is_empty() && r.not_checked.is_empty(), "{r:?}");
     assert_eq!(r.agreed, vec!["LLR-0"]);
 }
+
+/// F41.03, .11, .43. A separate measurement never repairs the run binding.
+#[test]
+fn unbound_run_precedes_an_exact_independent_hit_or_miss() {
+    let id = "suite::fault";
+    for status in [TestStatus::Pass, TestStatus::Fail] {
+        for claim in [id, "tests/t.rs::suite::fault", "wrong.rs::suite::fault"] {
+            for lines in [Default::default(), [(0, vec![(1, 3)])].into_iter().collect()] {
+                let mut ev = evidence(&[(id, &["LLR-0"], status)], false);
+                ev.tests.push(butterfly_model::TestRun { id: 0, name: id.into(), path: "fault.json".into(), functions: vec![0], lines });
+                let report = compare(&ev, &claiming(&[claim]));
+                assert!(report.agreed.is_empty() && report.disagreements.is_empty(), "{report:?}");
+                assert_eq!(report.not_checked.len(), 1);
+                assert_eq!(report.not_checked[0].kind, "monarch-not-bound");
+            }
+        }
+    }
+}
+
+#[test]
+fn lost_measurement_withholds_reach_but_keeps_the_failed_verdict() {
+    for status in [TestStatus::Pass, TestStatus::Fail] {
+        let id = "suite::fault";
+        let mut ev = evidence(&[(id, &["LLR-0"], status)], true);
+        ev.provenance.unavailable_tests.insert(id.into(), "ambiguous measurements".into());
+        let report = compare(&ev, &claiming(&[id]));
+        assert!(report.agreed.is_empty());
+        assert_eq!(report.not_checked.len(), 1);
+        assert_eq!(report.not_checked[0].kind, "test-reach-not-checked");
+        assert!(report.not_checked[0].reason.contains("ambiguous"));
+        if status == TestStatus::Fail {
+            assert_eq!(kinds(&report), ["test-did-not-pass"]);
+        } else {
+            assert!(report.disagreements.is_empty());
+        }
+    }
+}

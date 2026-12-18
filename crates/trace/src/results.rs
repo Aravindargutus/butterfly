@@ -279,6 +279,13 @@ fn unbound(executable: &str, revision: Option<&str>, ev: Option<&Evidence>) -> O
         SourceState::Modified => return Some("the analysed sources differ from their revision".into()),
         SourceState::Unknown(why) => return Some(format!("the analysed sources' revision is not established ({why})")),
     }
+    let Some(record) = &ev.provenance.build_record else { return Some("no compile-time build record. Rebuild and supply --build-record".into()) };
+    if let Err(reason) = ev.provenance.check_build_record() {
+        return Some(reason);
+    }
+    if record.executable != executable {
+        return Some("the build record names another executable".into());
+    }
     let ours = id.revision.as_str();
     // One side may record an abbreviated commit: a shared prefix of at
     // least seven hex digits names the same commit, as for Monarch. Two
@@ -624,9 +631,7 @@ fn monarch_run(ev: &Evidence) -> Option<Run> {
     // the roles ingest and the evidence's own check bind Monarch's executable
     // to: an analysed object, or the instrumented binary a coverage run's
     // coverage is exported from
-    let objects: Vec<&butterfly_model::InputArtifact> = ev.provenance.inputs.iter().filter(|i| monarch::BINDS_EXECUTABLE.contains(&i.role.as_str())).collect();
-    // decided here from the evidence, not taken from what it says of itself
-    let binding = monarch::Binding::of(tr, &objects, ev.provenance.source_revision.as_ref());
+    let binding = monarch::Binding::for_build(tr, &ev.provenance);
     let say = |what: &str, b: &monarch::Bound| match b {
         monarch::Bound::Matches => None,
         monarch::Bound::Differs { butterfly, monarch } => Some(format!("its {what} {} is not the analysed one ({})", short(monarch), short(butterfly))),

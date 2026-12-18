@@ -12,6 +12,128 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Keep every unit contributing rows, including non-Rust and incomplete
+/// units. A matching name in one object cannot vouch for any other unit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SourceUnit {
+    pub name: String,
+    pub dir: String,
+    pub rust: Option<RustCompiler>,
+    /// Crate identities from Rust linkage names for this file's subprograms.
+    pub declarations: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RustCompiler {
+    pub producer: String,
+    pub target: String,
+}
+
+pub(crate) fn target_key(file: &object::File) -> String {
+    format!("{:?}/{:?}/{:?}/{:?}", file.format(), file.architecture(), file.is_64(), file.is_little_endian())
+}
+
+type DwarfReader<'a> = gimli::EndianSlice<'a, gimli::RunTimeEndian>;
+
+/// Decode the same attributes for a build and for members of an installed
+/// rlib. Neither a filename suffix nor a producer string supplies the language.
+pub(crate) fn source_unit<'a>(dwarf: &gimli::Dwarf<DwarfReader<'a>>, unit: &gimli::Unit<DwarfReader<'a>>, target: &str) -> Result<SourceUnit> {
+    let mut identity = SourceUnit {
+        name: unit.name.map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        dir: unit.comp_dir.map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        ..Default::default()
+    };
+    let mut entries = unit.entries();
+    if let Some((_, root)) = entries.next_dfs()? {
+        if matches!(root.attr_value(gimli::DW_AT_language)?, Some(gimli::AttributeValue::Language(gimli::DW_LANG_Rust))) {
+            if let Some(v) = root.attr_value(gimli::DW_AT_producer)? {
+                let producer = dwarf.attr_string(unit, v)?.to_string_lossy().into_owned();
+                if !producer.is_empty() {
+                    identity.rust = Some(RustCompiler { producer, target: target.to_owned() });
+                }
+            }
+        }
+    }
+    Ok(identity)
+}
+
+/// A generic dependency may be instantiated in an application unit. Keep
+/// declaration evidence per file index, never as a unit-wide permission.
+#[derive(Default)]
+struct Declarations {
+    files: HashMap<u64, BTreeSet<String>>,
+    ranges: Vec<(u64, u64, String)>,
+}
+impl Declarations {
+    fn owners(&self, index: u64, pc: u64) -> BTreeSet<String> {
+        let mut seen = self.files.get(&index).cloned().unwrap_or_default();
+        // A macro can declare a function at the macro definition, while
+        // its instructions belong to the expansion in a different file.
+        let end = self.ranges.partition_point(|r| r.0 <= pc);
+        for (_, hi, name) in self.ranges[..end].iter().rev().take(64) {
+            if pc < *hi {
+                seen.insert(name.clone());
+            }
+        }
+        seen
+    }
+}
+fn declarations<'a>(dwarf: &gimli::Dwarf<DwarfReader<'a>>, unit: &gimli::Unit<DwarfReader<'a>>) -> Result<Declarations> {
+    let mut out = Declarations::default();
+    let mut entries = unit.entries();
+    while let Some((_, entry)) = entries.next_dfs()? {
+        if !matches!(entry.tag(), gimli::DW_TAG_subprogram | gimli::DW_TAG_inlined_subroutine) {
+            continue;
+        }
+        let origin = match entry.attr_value(gimli::DW_AT_abstract_origin)? {
+            Some(gimli::AttributeValue::UnitRef(off)) => Some(unit.entry(off)?),
+            _ => None,
+        };
+        let decl = origin.as_ref().unwrap_or(entry);
+        let Some(v) = decl.attr_value(gimli::DW_AT_linkage_name)? else { continue };
+        let raw = dwarf.attr_string(unit, v)?.to_string_lossy();
+        let Ok(d) = rustc_demangle::try_demangle(&raw) else { continue };
+        let full = d.to_string();
+        // The dependency can own the trait in <alloc::String as dep::Trait>.
+        // Only consider the self type and an outer trait, never a type argument.
+        let path = full.strip_prefix('<').unwrap_or(&full);
+        let mut owners = vec![path];
+        let mut depth = 0usize;
+        if full.starts_with('<') {
+            for (i, c) in path.char_indices() {
+                match c {
+                    '<' => depth += 1,
+                    '>' if depth == 0 => break,
+                    '>' => depth -= 1,
+                    ' ' if depth == 0 && path[i..].starts_with(" as ") => {
+                        owners.push(&path[i + 4..]);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let owners: Vec<_> = owners.into_iter().filter_map(|part| part.split_once("::").map(|x| x.0)).filter(|s| s.ends_with(']') && s.len() <= 256).collect();
+        if owners.is_empty() {
+            continue;
+        }
+        if let Some(gimli::AttributeValue::FileIndex(index)) = decl.attr_value(gimli::DW_AT_decl_file)? {
+            out.files.entry(index).or_default().extend(owners.iter().map(|s| s.to_string()));
+        }
+        let mut ranges = dwarf.die_ranges(unit, entry)?;
+        while let Some(r) = ranges.next()? {
+            if out.ranges.len() >= 1_000_000 {
+                bail!("too many Rust declaration ranges")
+            }
+            for owner in &owners {
+                out.ranges.push((r.begin, r.end, owner.to_string()));
+            }
+        }
+    }
+    out.ranges.sort_unstable();
+    Ok(out)
+}
+
 /// What the line tables record of one file name's content: the MD5 that
 /// DWARF 5 can carry in each file entry (`DW_LNCT_MD5`). Clang writes it;
 /// GCC, rustc's DWARF 4 and an assembler `.file` without one do not.
@@ -21,16 +143,25 @@ pub struct NameMd5 {
     pub md5: BTreeSet<[u8; 16]>,
     /// Some entry giving the name carries none.
     pub without: bool,
+    /// The compilation units whose line tables give the name, each as its
+    /// `DW_AT_name` and `DW_AT_comp_dir`: whose file it is, where its text
+    /// alone does not say (review of 9a3d872).
+    pub units: BTreeSet<SourceUnit>,
+    /// Source file entries before deduplicating unit identities.
+    /// Two CUs can have identical names, metadata and source checksums.
+    pub contributors: usize,
 }
 
 impl NameMd5 {
     pub fn merge(&mut self, other: &NameMd5) {
         self.md5.extend(other.md5.iter().copied());
         self.without |= other.without;
+        self.contributors = self.contributors.saturating_add(other.contributors);
+        self.units.extend(other.units.iter().cloned());
     }
 }
 
-/// The line rows, and what the tables record of each file a row names.
+/// Line rows and the independent source inventory, including rowless inputs.
 type LineTables = (Vec<LineRow>, HashMap<Arc<str>, NameMd5>);
 
 /// Why an image has no line rows (review of 5b3d964). The files its code
@@ -130,8 +261,8 @@ pub struct Binary {
     pub stack_sizes_malformed: bool,
     /// Sorted by address.
     pub line_rows: Vec<LineRow>,
-    /// For every file name a line row gives, what the tables record of its
-    /// content. Keyed by the name the source revision judges: the row's own,
+    /// For every source file entry, what the tables record of its
+    /// content. Keyed by the name the source revision judges: the entry’s own,
     /// except for an absolute name with `..` after a directory, kept as the
     /// tables spell it ([`revision_name`]).
     pub line_md5: HashMap<Arc<str>, NameMd5>,
@@ -1045,10 +1176,10 @@ fn relocated<'a>(file: &'a object::File<'a>, s: &object::Section<'a, 'a>, bytes:
 fn load_line_rows(file: &object::File) -> Result<LineTables> {
     let (sections, endian, sizes) = dwarf_sections_of(file, true)?;
     let dwarf = sections.borrow(|section| gimli::EndianSlice::new(section, endian));
-    load_line_rows_from_dwarf(&dwarf, sizes.debug_line)
+    load_line_rows_from_dwarf(&dwarf, sizes.debug_line, &target_key(file))
 }
 
-fn load_line_rows_from_dwarf(dwarf: &gimli::Dwarf<gimli::EndianSlice<'_, gimli::RunTimeEndian>>, debug_line_len: usize) -> Result<LineTables> {
+fn load_line_rows_from_dwarf(dwarf: &gimli::Dwarf<gimli::EndianSlice<'_, gimli::RunTimeEndian>>, debug_line_len: usize, target: &str) -> Result<LineTables> {
     // At most 1 opcode per byte in `.debug_line` can emit a row; capping at
     // 2x section bytes (with a generous floor for tiny tables) guards against
     // pathological line-program amplification (#9.3).
@@ -1060,60 +1191,100 @@ fn load_line_rows_from_dwarf(dwarf: &gimli::Dwarf<gimli::EndianSlice<'_, gimli::
     while let Some(header) = units.next()? {
         let unit = dwarf.unit(header)?;
         let Some(program) = unit.line_program.clone() else { continue };
-        let comp_dir = unit.comp_dir.map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-        let header = program.header().clone();
-        let mut file_cache: HashMap<u64, Arc<str>> = HashMap::new();
+        let identity = source_unit(dwarf, &unit, target)?;
+        let mut declared = None;
+        let mut file_cache = HashMap::<u64, (Arc<str>, Arc<str>, Option<[u8; 16]>)>::new();
+        let mut interned = |s: String| intern.entry(s.clone()).or_insert_with(|| Arc::from(s)).clone();
+        let mut resolve_file = |header: &gimli::LineProgramHeader<DwarfReader<'_>>, index: u64| -> Result<_> {
+            let fe = header.file(index).context("invalid DWARF file index")?;
+            let name = dwarf.attr_string(&unit, fe.path_name())?.to_string()?.to_owned();
+            if name.is_empty() {
+                bail!("empty DWARF source name");
+            }
+            let mut path = PathBuf::new();
+            if !Path::new(&name).is_absolute() {
+                let dir = match fe.directory(header) {
+                    Some(d) => dwarf.attr_string(&unit, d)?.to_string()?.to_owned(),
+                    None if fe.directory_index() == 0 => String::new(),
+                    None => bail!("invalid DWARF source directory index"),
+                };
+                if !Path::new(&dir).is_absolute() {
+                    path.push(&identity.dir);
+                }
+                path.push(dir);
+            }
+            path.push(name);
+            // A Rust export may keep two different paths that shorten to
+            // the same name. Preserve the spelling until file resolution.
+            let file = interned(path.to_string_lossy().into_owned());
+            let judged = interned(revision_name(&path).unwrap_or_else(|| normalize(&path)));
+            Ok((file, judged, header.file_has_md5().then(|| *fe.md5())))
+        };
+        let mut first = HashMap::new();
         let mut iter = program.rows();
-        while let Some((_, row)) = iter.next_row()? {
+        while let Some((header, row)) = iter.next_row()? {
             if rows.len() >= max_rows {
                 bail!("DWARF line table exceeds budget ({max_rows} rows)");
             }
-            let file = match file_cache.get(&row.file_index()) {
-                Some(f) => f.clone(),
-                None => {
-                    let (s, spelled) = row
-                        .file(&header)
-                        .map(|fe| {
-                            let mut p = PathBuf::new();
-                            let dir = fe.directory(&header).and_then(|d| dwarf.attr_string(&unit, d).ok()).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-                            let name = dwarf.attr_string(&unit, fe.path_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                            if !Path::new(&dir).is_absolute() {
-                                p.push(&comp_dir);
-                            }
-                            p.push(dir);
-                            p.push(name);
-                            (normalize(&p), revision_name(&p))
-                        })
-                        .unwrap_or_default();
-                    let mut interned = |s: String| match intern.get(&s) {
-                        Some(hit) => hit.clone(),
-                        None => {
-                            let arc: Arc<str> = Arc::from(s.as_str());
-                            intern.insert(s, arc.clone());
-                            arc
-                        }
-                    };
-                    let arc = interned(s);
-                    // what the tables record of it is kept under the name the
-                    // source revision judges it by
-                    let judged = match spelled {
-                        Some(raw) => interned(raw),
-                        None => arc.clone(),
-                    };
-                    // a table's entries all carry an MD5, or none does
-                    let md5 = row.file(&header).filter(|_| header.file_has_md5()).map(|fe| *fe.md5());
-                    let seen = md5s.entry(judged).or_default();
-                    match md5 {
-                        Some(m) => {
-                            seen.md5.insert(m);
-                        }
-                        None => seen.without = true,
-                    }
-                    file_cache.insert(row.file_index(), arc.clone());
-                    arc
-                }
-            };
+            let index = row.file_index();
+            if let std::collections::hash_map::Entry::Vacant(entry) = file_cache.entry(index) {
+                entry.insert(resolve_file(header, index)?);
+                first.insert(index, row.address());
+            }
+            let file = file_cache[&index].0.clone();
             rows.push(LineRow { address: row.address(), file, line: row.line().map(|l| l.get() as u32).unwrap_or(0), is_stmt: row.is_stmt(), end_sequence: row.end_sequence() });
+        }
+        // Enumerate the final table, including DW_LNE_define_file and files
+        // which supplied types or constants but no executable instruction.
+        let header = iter.header();
+        for (i, fe) in header.file_names().iter().enumerate() {
+            let index = i as u64 + u64::from(header.version() <= 4);
+            if let std::collections::hash_map::Entry::Vacant(entry) = file_cache.entry(index) {
+                let raw = dwarf.attr_string(&unit, fe.path_name())?;
+                if matches!(raw.slice(), b"<built-in>" | b"<command line>" | b"<command-line>" | b"<scratch space>") && !header.file_has_md5() {
+                    continue;
+                }
+                entry.insert(resolve_file(header, index)?);
+            }
+        }
+        // Index zero can repeat the primary source or name a Rust
+        // codegen unit. For the latter require a checksum-free copy of
+        // DW_AT_name and a referenced file for the exact source prefix.
+        // No filename pattern alone exempts an input.
+        if header.version() >= 5 && !first.contains_key(&0) {
+            let metadata = file_cache.get(&0).is_some_and(|(_, path, md5)| {
+                let primary = path.rsplit_once("/@/").filter(|(_, label)| identity.rust.is_some() && md5.is_none() && path.as_ref() == identity.name && label.contains("-cgu."));
+                first.keys().any(|idx| {
+                    let (_, referenced, digest) = &file_cache[idx];
+                    (referenced == path && digest == md5) || primary.is_some_and(|(src, _)| src == referenced.as_ref())
+                })
+            });
+            if metadata {
+                file_cache.remove(&0);
+            }
+        }
+        for (index, (_, judged, md5)) in file_cache {
+            let mut by = identity.clone();
+            if by.rust.is_some() && judged.starts_with("/rust/deps/") {
+                if declared.is_none() {
+                    declared = Some(declarations(dwarf, &unit)?);
+                }
+                if let Some(d) = &declared {
+                    by.declarations = match first.get(&index) {
+                        Some(&pc) => d.owners(index, pc),
+                        None => d.files.get(&index).cloned().unwrap_or_default(),
+                    };
+                }
+            }
+            let seen = md5s.entry(judged).or_default();
+            seen.contributors = seen.contributors.saturating_add(1);
+            seen.units.insert(by);
+            match md5 {
+                Some(m) => {
+                    seen.md5.insert(m);
+                }
+                None => seen.without = true,
+            }
         }
     }
     Ok((rows, md5s))
@@ -1305,14 +1476,14 @@ pub fn normalize(p: &Path) -> String {
 }
 
 /// The name the source revision judges a line-table file by, where it is not
-/// the row's [`normalize`]d one: an absolute name with `..` after a
+/// the [`normalize`]d one: an absolute name with `..` after a
 /// directory, as the tables spell it (review of 5b3d964). The kernel resolves
 /// a symlink before the `..` that follows it, so with `link -> a/b`,
 /// `link/../util.c` is `a/util.c`, the file the build compiled; folded by its
 /// text it was the top-level `util.c`, and an edit the build read was judged
-/// clean. The rows keep the normalised name, as llvm-cov's coverage mapping
-/// folds `..` by its text too. A relative name keeps it as well: it is placed
-/// by its MD5, from a directory the tables do not record.
+/// clean. Line rows keep their own spelling for matching to coverage.
+/// A relative revision name is placed by MD5 because its directory
+/// is not recorded.
 pub fn revision_name(p: &Path) -> Option<String> {
     if !p.is_absolute() {
         return None;
@@ -2486,11 +2657,11 @@ mod tests {
         })
         .unwrap();
         let dwarf = sections.borrow(|s| gimli::EndianSlice::new(s.as_slice(), gimli::RunTimeEndian::Little));
-        let (rows, md5s) = load_line_rows_from_dwarf(&dwarf, line.len()).unwrap();
+        let (rows, md5s) = load_line_rows_from_dwarf(&dwarf, line.len(), "test").unwrap();
         assert!(rows.len() >= 2);
         assert!(Arc::ptr_eq(&rows[0].file, &rows[1].file), "rows for the same file must share one Arc<str>");
         // DWARF 4 records no MD5
-        assert_eq!(md5s.get(&rows[0].file), Some(&NameMd5 { md5: BTreeSet::new(), without: true }));
+        assert_eq!(md5s.get(&rows[0].file), Some(&NameMd5 { md5: BTreeSet::new(), without: true, contributors: 1, units: md5s.get(&rows[0].file).unwrap().units.clone() }));
     }
 
     /// `load_inlines_from_dwarf` enforces a total range-entry budget so many
