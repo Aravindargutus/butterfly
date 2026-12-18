@@ -5494,10 +5494,17 @@ const T_ENDED_TEST = { pass: 'Test passed', passAfterRetry: 'Test passed after a
 // none: "passed · no credit · <why>" is never read as "passed · credited".
 function tCredited(e) {
   const word = { credited: 'credited', waived: 'waived', notChecked: 'not checked', gap: 'no credit' }[e.credit] || e.credit;
-  const waivers = [...new Set(Object.values(e.waived || {}))];
+  // Each case can hold several approvals and the same approval can
+  // cover several cases. Never split an ID on display punctuation.
+  const waivers = e.waiverIds
+    ? [...new Set(Object.values(e.waiverIds).flat())].sort().map(id =>
+      id.trim() !== id || /[,"\\\u0000-\u001f\u007f-\u009f]/.test(id) ? JSON.stringify(id) : id)
+    : [...new Set(Object.values(e.waived || {}))];
   const why = e.credit === 'credited' ? '' : e.noCredit || (e.credit === 'waived' && waivers.length ? `by ${waivers.join(', ')}` : '')
     || (e.reason && !Object.values(T_ENDED_PAST).includes(e.reason) && e.reason !== 'skipped' ? e.reason : '');
-  return `${T_ENDED_PAST[e.ended] || e.ended} · ${word}${why ? ` · ${why}` : ''}`;
+  const partial = e.credit !== 'waived' && waivers.length
+    ? ` · approvals by case: ${Object.entries(e.waived).map(([c, w]) => `${c} by ${w}`).join('; ')}` : '';
+  return `${T_ENDED_PAST[e.ended] || e.ended} · ${word}${why ? ` · ${why}` : ''}${partial}`;
 }
 function tResults(execs) {
   if (!execs.length) return null;

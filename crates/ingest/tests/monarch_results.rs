@@ -566,3 +566,184 @@ fn a17_incomplete_dispositions() {
     r[0]["mode"] = json!("development");
     parse(&lines(&r), "r.jsonl", DIGEST).unwrap();
 }
+
+// --- retries and trace versions (BF-MONARCH-005) -------------------------------
+
+/// A run whose header states `retries: 0` and copied `versions`, with the
+/// input entry Monarch records beside them (Monarch TOR-MON-311, 313).
+fn stating(versions: Value) -> Vec<Value> {
+    let mut r = run();
+    r[0]["retries"] = json!(0);
+    r[0]["trace_versions"] = versions;
+    r[0]["inputs"].as_array_mut().unwrap().push(json!({"role": "trace_versions", "path": "/work/versions.json", "bytes": 120, "sha256": "e".repeat(64)}));
+    r
+}
+
+fn versions() -> Value {
+    json!({"schema": "butterfly-versions/1", "case_versions": {"TC-1": "a".repeat(64)}, "procedure_versions": {"TP-1": "b".repeat(64), "TP-2": "c".repeat(64)}})
+}
+
+#[test]
+fn n08_retries_and_trace_versions_kept() {
+    let r = parse(&lines(&stating(versions())), "r.jsonl", DIGEST).unwrap();
+    assert_eq!(r.retries, Some(0));
+    let v = r.trace_versions.as_ref().unwrap();
+    assert_eq!(v.schema.as_deref(), Some("butterfly-versions/1"));
+    assert_eq!(v.case_versions.iter().map(|(k, d)| (k.as_str(), d.as_str())).collect::<Vec<_>>(), [("TC-1", "a".repeat(64).as_str())]);
+    assert_eq!(v.procedure_versions.keys().map(String::as_str).collect::<Vec<_>>(), ["TP-1", "TP-2"]);
+    assert_eq!(r.inputs.iter().filter(|i| i.role == "trace_versions").map(|i| i.path.as_str()).collect::<Vec<_>>(), ["/work/versions.json"]);
+    assert!(r.check().is_ok());
+    // as the evidence keeps them
+    let e = serde_json::to_value(&r).unwrap();
+    assert_eq!(e["retries"], 0);
+    assert_eq!(
+        e["traceVersions"],
+        json!({"schema": "butterfly-versions/1", "caseVersions": {"TC-1": "a".repeat(64)}, "procedureVersions": {"TP-1": "b".repeat(64), "TP-2": "c".repeat(64)}})
+    );
+
+    // no schema, and maps with nothing in them
+    let r = parse(&lines(&stating(json!({"case_versions": {}, "procedure_versions": {}}))), "r.jsonl", DIGEST).unwrap();
+    let v = r.trace_versions.unwrap();
+    assert_eq!((v.schema, v.case_versions.len(), v.procedure_versions.len()), (None, 0, 0));
+
+    // retries alone, as a run without --trace-versions states it; any count
+    // is kept, and what it means is for the reader to decide
+    for n in [0, 1, 7] {
+        let mut only = run();
+        only[0]["retries"] = json!(n);
+        let r = parse(&lines(&only), "r.jsonl", DIGEST).unwrap();
+        assert_eq!((r.retries, r.trace_versions.is_none()), (Some(n), true));
+    }
+    // an explicit null is absent, as for the other optional fields
+    let mut null = run();
+    null[0]["retries"] = Value::Null;
+    null[0]["trace_versions"] = Value::Null;
+    let r = parse(&lines(&null), "r.jsonl", DIGEST).unwrap();
+    assert_eq!((r.retries, r.trace_versions), (None, None));
+}
+
+#[test]
+fn n09_without_them_the_evidence_is_unchanged() {
+    for (records, name) in [(lines(&run()), "a formal run"), (REAL.to_vec(), "a real run")] {
+        let r = parse(&records, "r.jsonl", DIGEST).unwrap();
+        assert_eq!((r.retries, r.trace_versions.is_none()), (None, true), "{name}");
+        let e = serde_json::to_value(&r).unwrap();
+        assert!(e.get("retries").is_none() && e.get("traceVersions").is_none(), "{name}: {e}");
+    }
+}
+
+#[test]
+fn a19_retries_and_trace_versions_form() {
+    for retries in [json!(-1), json!(0.5), json!("0"), json!(true), json!([0])] {
+        let mut r = run();
+        r[0]["retries"] = retries;
+        refused(&r, "`retries` is not a non-negative integer");
+    }
+    let sha = |c: &str| c.repeat(64);
+    for (versions, why) in [
+        (json!([]), "trace_versions: it is not an object".to_string()),
+        (json!("versions.json"), "trace_versions: it is not an object".into()),
+        (json!([sha("a"), {}, {}]), "trace_versions: it is not an object".into()),
+        (json!({"procedure_versions": {}}), "trace_versions: no `case_versions`".into()),
+        (json!({"case_versions": {}}), "trace_versions: no `procedure_versions`".into()),
+        (json!({"case_versions": {}, "procedure_versions": {}, "run": "r1"}), "trace_versions: unknown field `run`".into()),
+        (json!({"case_versions": [], "procedure_versions": {}}), "trace_versions: `case_versions` is not an object".into()),
+        (json!({"case_versions": {}, "procedure_versions": null}), "trace_versions: `procedure_versions` is not an object".into()),
+        (json!({"case_versions": {"TC-1": 1}, "procedure_versions": {}}), "trace_versions: case_versions: the version of \"TC-1\" is not a string".into()),
+        (json!({"schema": 1, "case_versions": {}, "procedure_versions": {}}), "trace_versions: `schema` is not a string".into()),
+        // what Monarch itself refuses (its TOR-MON-314), found by the
+        // check every load of the evidence makes
+        (json!({"case_versions": {"": sha("a")}, "procedure_versions": {}}), "traceVersions: caseVersions: an identifier is empty".into()),
+        (json!({"case_versions": {}, "procedure_versions": {"TP-1": sha("A")}}), "traceVersions: procedureVersions: the version of \"TP-1\" is not a SHA-256 digest".into()),
+        (json!({"case_versions": {"TC-1": "a".repeat(63)}, "procedure_versions": {}}), "traceVersions: caseVersions: the version of \"TC-1\" is not a SHA-256 digest".into()),
+        (json!({"case_versions": {"TC-1": "a".repeat(65)}, "procedure_versions": {}}), "traceVersions: caseVersions: the version of \"TC-1\" is not a SHA-256 digest".into()),
+        (
+            json!({"case_versions": {"TC-1": format!("{}g", "a".repeat(63))}, "procedure_versions": {}}),
+            "traceVersions: caseVersions: the version of \"TC-1\" is not a SHA-256 digest".into(),
+        ),
+    ] {
+        refused(&stating(versions), &why);
+    }
+
+    // the versions and their input entry are recorded together, or neither
+    let mut r = stating(versions());
+    r[0]["inputs"].as_array_mut().unwrap().retain(|i| i["role"] != "trace_versions");
+    refused(&r, "the header holds `trace_versions`, and no input has the role `trace_versions`");
+    let mut r = stating(versions());
+    r[0].as_object_mut().unwrap().remove("trace_versions");
+    refused(&r, "an input has the role `trace_versions`, and the header holds no `trace_versions`");
+    let mut r = stating(versions());
+    let again = r[0]["inputs"][2].clone();
+    r[0]["inputs"].as_array_mut().unwrap().push(again);
+    refused(&r, "2 inputs have the role `trace_versions`, and Monarch reads one versions file");
+}
+
+/// What `Evidence::validate` asks of the Monarch results on every load.
+#[test]
+fn a20_trace_versions_are_checked_on_load() {
+    let ok = parse(&lines(&stating(versions())), "r.jsonl", DIGEST).unwrap();
+    let mut r = ok.clone();
+    r.trace_versions.as_mut().unwrap().case_versions.insert(String::new(), "a".repeat(64));
+    assert_eq!(r.check().unwrap_err(), "traceVersions: caseVersions: an identifier is empty");
+    let mut r = ok.clone();
+    r.trace_versions.as_mut().unwrap().procedure_versions.insert("TP-3".into(), "not a digest".into());
+    assert_eq!(r.check().unwrap_err(), "traceVersions: procedureVersions: the version of \"TP-3\" is not a SHA-256 digest");
+
+    // the versions and the input they were copied from come together
+    let mut r = ok.clone();
+    r.inputs.retain(|i| i.role != "trace_versions");
+    assert_eq!(r.check().unwrap_err(), "traceVersions: recorded with 0 inputs of role trace_versions, not one");
+    let mut r = ok.clone();
+    let again = r.inputs.iter().find(|i| i.role == "trace_versions").unwrap().clone();
+    r.inputs.push(again);
+    assert_eq!(r.check().unwrap_err(), "traceVersions: recorded with 2 inputs of role trace_versions, not one");
+    let mut r = ok.clone();
+    r.trace_versions = None;
+    assert_eq!(r.check().unwrap_err(), "inputs: 1 of role trace_versions, and no traceVersions");
+    // neither is as before
+    let none = parse(&lines(&run()), "r.jsonl", DIGEST).unwrap();
+    assert!(none.check().is_ok());
+    assert!(ok.check().is_ok());
+}
+
+/// A record that gives a key twice in one object is not one Monarch wrote
+/// (it writes each object from fields or a map): refused, and not read as
+/// the last value given.
+#[test]
+fn a21_a_key_given_twice_is_refused() {
+    let text = String::from_utf8(lines(&stating(versions()))).unwrap();
+    // `text` with the first `from` given as `to`, on line `line`
+    let twice = |from: &str, to: &str, line: usize| {
+        assert!(text.lines().nth(line - 1).unwrap().contains(from), "{from}");
+        text.replacen(from, to, 1)
+    };
+    let (a, b, d, e) = ("a".repeat(64), "b".repeat(64), "d".repeat(64), "e".repeat(64));
+    for (bytes, line, key) in [
+        // read as the last, it would be a run that allowed no retry
+        (twice("\"retries\":0", "\"retries\":3,\"retries\":0", 1), 1, "retries"),
+        // a case's and a procedure's version, the current one last or
+        // first, or given twice the same (the review of aafc715)
+        (twice(&format!("{{\"TC-1\":\"{a}\"}}"), &format!("{{\"TC-1\":\"{d}\",\"TC-1\":\"{a}\"}}"), 1), 1, "TC-1"),
+        (twice(&format!("{{\"TC-1\":\"{a}\"}}"), &format!("{{\"TC-1\":\"{a}\",\"TC-1\":\"{d}\"}}"), 1), 1, "TC-1"),
+        (twice(&format!("{{\"TC-1\":\"{a}\"}}"), &format!("{{\"TC-1\":\"{a}\",\"TC-1\":\"{a}\"}}"), 1), 1, "TC-1"),
+        (twice(&format!("\"TP-1\":\"{b}\""), &format!("\"TP-1\":\"{d}\",\"TP-1\":\"{b}\""), 1), 1, "TP-1"),
+        (twice(&format!("\"TP-1\":\"{b}\""), &format!("\"TP-1\":\"{b}\",\"TP-1\":\"{d}\""), 1), 1, "TP-1"),
+        (twice(&format!("\"TP-1\":\"{b}\""), &format!("\"TP-1\":\"{b}\",\"TP-1\":\"{b}\""), 1), 1, "TP-1"),
+        (twice("\"case_versions\":", "\"case_versions\":{},\"case_versions\":", 1), 1, "case_versions"),
+        (twice("\"trace_versions\":", "\"trace_versions\":null,\"trace_versions\":", 1), 1, "trace_versions"),
+        // in an object in a list
+        (twice(&format!("\"sha256\":\"{e}\""), &format!("\"sha256\":\"{d}\",\"sha256\":\"{e}\""), 1), 1, "sha256"),
+        // and in the fields Monarch wrote before these: a failure read as a pass
+        (twice("\"status\":\"pass\"", "\"status\":\"fail\",\"status\":\"pass\"", 2), 2, "status"),
+        (twice("\"record\":\"summary\"", "\"record\":\"test\",\"record\":\"summary\"", 8), 8, "record"),
+    ] {
+        let e = parse(bytes.as_bytes(), "r.jsonl", DIGEST).unwrap_err();
+        assert!(e.starts_with(&format!("r.jsonl:{line}: an object gives the key \"{key}\" twice at line 1 column ")), "{key}: {e}");
+        assert!(e.ends_with(" (monarch-result/1)") && !e.contains("not a JSON record"), "{e}");
+    }
+    // each key once, the same file is read
+    parse(text.as_bytes(), "r.jsonl", DIGEST).unwrap();
+    // and JSON that is not a record is still said to be one
+    let e = parse(text.replacen("\"retries\":0", "\"retries\":0,", 1).as_bytes(), "r.jsonl", DIGEST).unwrap_err();
+    assert!(e.starts_with("r.jsonl:1: not a JSON record: "), "{e}");
+}

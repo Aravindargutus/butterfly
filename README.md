@@ -1364,7 +1364,7 @@ generic = ["out/results.jsonl"]
 
 | adapter | reads | bound by |
 |---|---|---|
-| `monarch` | the Monarch results in the evidence | Butterfly's own comparison of their executable and commit with the evidence's. Monarch records neither its attempts nor these versions, so a Monarch pass stays *not checked*. |
+| `monarch` | the Monarch results in the evidence | Butterfly's own comparison of their executable and commit with the evidence's. A run that states `retries: 0` allowed no retry, so its one verdict of a test is every attempt; under `retries = "all"`, a pass from a run that does not state it is *not checked*. The versions are the ones the run was given with `--trace-versions`; without them, a pass is *not checked*. |
 | `junit` | JUnit XML | a run manifest, `butterfly-run/1`, that CI writes when it runs the tests. JUnit XML does not say which build it ran: without a manifest whose `junit_sha256` is that report's, the report is bound to no build. |
 | `generic` | `butterfly-results/1`, JSON Lines | each record's own `build`. A file holding a record without one is refused whole, and records of one test that name this build and another are a conflict. |
 
@@ -1374,6 +1374,37 @@ manifest:
 ```sh
 butterfly trace digests --json > versions.json   # before the tests run
 ```
+
+Butterfly matches the exact adapter, test ID and case links in both YAML
+procedures and implicit TOML procedures. For example, "read" and "read "
+name different tests. An empty or all-whitespace name is invalid.
+
+A version includes the decoded values of the case or procedure fields.
+For example, `"SAFE"` and `"SAFE\n"` specify
+different output. YAML indentation and equivalent escape spellings
+make no difference. Earlier versions trimmed whitespace from the ends
+of values. If those characters matter in your records, regenerate the
+digests and rerun the tests. An old digest cannot recover trimmed text.
+
+The same rule applies to typed YAML. A null value and the text
+`!!str null` have different meanings, even inside a nested expectation.
+The latter is equivalent to `"null"`. If an older run may have collapsed
+those values and you lack the original records, collect new results.
+
+A waiver must name the exact failed run, adapter, test and cases. A blank
+or null member, an unrelated case or a duplicate waiver ID disqualifies
+the approval. For a shared test each procedure gets only the cases it
+implements and runs. An accepted waiver leaves the test failed. Use
+`waivers: []` for an empty register.
+
+For a direct script, `./tools/verify.sh` and `tools/verify.sh` identify the
+same file. Changing the spelling in the configuration still requires
+rebuilding the trace sidecar. Rebuild older sidecars if the corrected
+decision or the displayed approvals differ.
+
+The same file is what Monarch takes with `--trace-versions`. Monarch
+copies it into the header of its results, as given, and
+`ingest --monarch-results` keeps it in the evidence.
 
 ```json
 { "schema": "butterfly-run/1", "run_id": "ci-4812",
@@ -1490,8 +1521,9 @@ What happened stays visible whatever the verdict:
   has an effect only under a profile with `accept_waivers = true`: each
   case's `O-TC-RUN` becomes *declared (waived: W-012)*, and so does the
   procedure's `O-TP-RUN` when the waiver covers every case of the failed
-  execution and all its other entries pass. The execution stays failed and
-  listed.
+  execution and all its other entries pass. A waiver must match the run,
+  adapter, test and listed case IDs exactly, including any spaces inside
+  quotes. The execution stays failed and listed.
 - **A test that ran and no procedure names** is `TR-U-04`: a warning under
   `development`, an error under `release`. A declared test that is absent
   from the run was *not run*, a gap.
@@ -1508,7 +1540,41 @@ What happened stays visible whatever the verdict:
 A procedure that is a script and not a record is declared once, with the
 cases it implements and the tests it executes. Its version is the SHA-256
 of the script's digest together with what it declares, so a change to
-either makes earlier results stale:
+either makes earlier results stale. For Monarch, use `--trace-versions` to record the
+declaration and include the script in the `--artifacts` list to record
+its actual bytes. A recorded file digest does not prove the script ran.
+
+Butterfly checks all recorded inputs without opening their old paths.
+A different digest at the exact resolved name or an unambiguous relative
+declaration makes the result **stale**. A possible match with different
+bytes leaves it **not checked**. This includes names ending in either
+the declared path or the resolved path relative to the configuration,
+even when a directory or file link was copied to a different checkout.
+Case and Unicode aliases can be ambiguous. A Windows stream suffix such
+as `::$DATA` can refer to the same file. A matching file never cancels
+a conflicting one. Release blocks both stale and unchecked results.
+
+| Implicit script in a Monarch run | What can earn execution credit with current versions |
+| --- | --- |
+| Ordinary file under the config directory with a portable ASCII path | No conflicting input. A separate script artifact is optional. |
+| In-tree symlink, including a linked directory | List the configured script alone in the Monarch artifacts manifest. Its resolved absolute path, digest and OS must match. Recollect after moving or retargeting it. |
+| Direct file with a nonportable spelling, including Unicode | A matching artifact with its exact canonical absolute name, SHA-256 and OS. Other distinct artifacts are allowed. |
+| Outside the tree, multiple hard links, unknown identity or unsupported filesystem semantics | Credit is withheld. An unreadable script is an input error. |
+
+Monarch records the resolved path of each artifact. It cannot say which
+one was opened through a link. Listing several artifacts therefore
+leaves a linked procedure unchecked, even when the files have identical
+bytes. Use a direct script path if you need multiple artifacts. Always
+supply the configured script for the linked case. An unrelated artifact
+substituted for an omitted script cannot prove the original link target.
+
+This scope assumes stable layouts on local macOS APFS or case-sensitive
+Linux filesystems. Historical aliases removed before review may leave no
+record. Collect a fresh run after such a change. Windows and iOS input
+spellings are interpreted conservatively. YAML procedures and other
+adapters keep their existing rules.
+
+Example of an implicit declaration
 
 ```toml
 [trace.procedures.implicit]

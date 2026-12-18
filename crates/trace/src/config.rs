@@ -609,7 +609,7 @@ pub fn parse(text: &str, path: &Path) -> Result<Option<Config>, String> {
             }
             relative("[trace.procedures.implicit] script", &i.script)?;
             Some(Implicit {
-                id: i.id.trim().to_string(),
+                id: i.id,
                 script: i.script,
                 implements: i.implements,
                 executes: i.executes.into_iter().map(|e| ImplicitExecute { adapter: e.test.adapter, test: e.test.id, cases: e.cases }).collect(),

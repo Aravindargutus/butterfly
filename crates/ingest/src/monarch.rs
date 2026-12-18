@@ -10,19 +10,93 @@
 //! record out of place, an unknown status, a trailer that disagrees with the
 //! tests, a cited identifier with no trailer although its input file was
 //! given, or a summary that disagrees with the tests it summarises is an error
-//! naming the file and the line, never a partial read. A run that ended
-//! without its summary (Monarch could not finish writing it, or stopped on a
-//! failure of its test environment) has no verdict to show and is refused too.
+//! naming the file and the line, never a partial read; so is a record that
+//! gives a key twice in one object, which Monarch cannot write. A run that
+//! ended without its summary (Monarch could not finish writing it, or stopped
+//! on a failure of its test environment) has no verdict to show and is
+//! refused too.
 
-use butterfly_model::monarch::{CoverageProfile, CoverageProfiles, Disposition, Execution, Input, TestResult, TestResults, TestStatus, MONARCH_SCHEMA};
+use butterfly_model::monarch::{CoverageProfile, CoverageProfiles, Disposition, Execution, Input, TestResult, TestResults, TestStatus, TraceVersions, MONARCH_SCHEMA};
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 /// The trailer records, in the order Monarch writes them, the test field each
 /// one groups by, the input whose identifiers it lists, and the Monarch
 /// requirement that promises the listing.
 const TRAILERS: [(&str, &str, &str, &str); 3] =
     [("coverage", "requirement", "requirements", "TOR-MON-086"), ("test_case", "test_case", "test_cases", "TOR-MON-123"), ("coupling", "coupling", "couplings", "TOR-MON-132")];
+
+/// One record, read as JSON that gives no key twice in one object.
+/// Monarch writes each object from fields or from a map, so it cannot, and
+/// a reader that kept the last of two values would read a record Monarch
+/// did not write: `"retries": 3, "retries": 0` as a run that retries none.
+fn record(raw: &str) -> Result<Value, String> {
+    serde_json::from_str::<Record>(raw).map(|r| r.0).map_err(|e| match e.classify() {
+        serde_json::error::Category::Data => e.to_string(),
+        _ => format!("not a JSON record: {e}"),
+    })
+}
+
+/// A JSON value whose objects give each key once.
+struct Record(Value);
+
+impl<'de> de::Deserialize<'de> for Record {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(Once).map(Record)
+    }
+}
+
+/// Builds a `Value` as `serde_json` does, and refuses a key given twice.
+struct Once;
+
+impl<'de> Visitor<'de> for Once {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_string()))
+    }
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(Record(v)) = seq.next_element()? {
+            out.push(v);
+        }
+        Ok(Value::Array(out))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut out = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if out.contains_key(&key) {
+                return Err(de::Error::custom(format!("an object gives the key {key:?} twice")));
+            }
+            let Record(v) = map.next_value()?;
+            out.insert(key, v);
+        }
+        Ok(Value::Object(out))
+    }
+}
 
 fn field<'a>(v: &'a Value, name: &str) -> Result<&'a Value, String> {
     v.get(name).ok_or_else(|| format!("no `{name}`"))
@@ -152,6 +226,37 @@ fn execution(h: &Value) -> Result<Option<Execution>, String> {
     }))
 }
 
+/// The retries the header states (Monarch TOR-MON-311). An explicit null is
+/// absent, as for the other optional fields.
+fn retries(h: &Value) -> Result<Option<u64>, String> {
+    match h.get("retries") {
+        None | Some(Value::Null) => Ok(None),
+        Some(n) => n.as_u64().map(Some).ok_or_else(|| "`retries` is not a non-negative integer".into()),
+    }
+}
+
+/// The trace versions the header copied (Monarch TOR-MON-313): an object of
+/// `case_versions` and `procedure_versions`, each mapping identifiers to
+/// digests, and an optional string `schema`; nothing else. The form of each
+/// identifier and digest is [`TraceVersions::check`]'s.
+fn trace_versions(h: &Value) -> Result<Option<TraceVersions>, String> {
+    let Some(v) = h.get("trace_versions").filter(|v| !v.is_null()) else { return Ok(None) };
+    let fields = v.as_object().ok_or("it is not an object")?;
+    if let Some(k) = fields.keys().find(|k| !["schema", "case_versions", "procedure_versions"].contains(&k.as_str())) {
+        return Err(format!("unknown field `{k}`"));
+    }
+    let map = |name: &str| -> Result<BTreeMap<String, String>, String> {
+        field(v, name)?
+            .as_object()
+            .ok_or_else(|| format!("`{name}` is not an object"))?
+            .iter()
+            .map(|(id, d)| d.as_str().map(|d| (id.clone(), d.to_string())).ok_or_else(|| format!("{name}: the version of {id:?} is not a string")))
+            .collect()
+    };
+    let versions = TraceVersions { schema: opt_text(v, "schema")?, case_versions: map("case_versions")?, procedure_versions: map("procedure_versions")? };
+    Ok(Some(versions))
+}
+
 fn inputs(h: &Value) -> Result<Vec<Input>, String> {
     field(h, "inputs")?
         .as_array()
@@ -196,7 +301,7 @@ pub fn parse(bytes: &[u8], path: &str, sha256: &str) -> Result<TestResults, Stri
         if raw.trim().is_empty() {
             return Err(fail(n, "an empty line".into()));
         }
-        let v: Value = serde_json::from_str(raw).map_err(|e| fail(n, format!("not a JSON record: {e}")))?;
+        let v = record(raw).map_err(|e| fail(n, e))?;
         let kind = text(&v, "record").map_err(|e| fail(n, e))?;
         let next = match kind.as_str() {
             "header" => Phase::Start,
@@ -318,6 +423,7 @@ pub fn parse(bytes: &[u8], path: &str, sha256: &str) -> Result<TestResults, Stri
         sha256: sha256.to_string(),
         monarch_version: text(&header, "monarch_version").map_err(h)?,
         mode: text(&header, "mode").map_err(h)?,
+        host_os: opt_text(&header, "host_os").map_err(h)?,
         executable_path: text(executable, "path").map_err(|e| h(format!("executable: {e}")))?,
         executable_sha256: text(executable, "sha256").map_err(|e| h(format!("executable: {e}")))?,
         execution: execution(&header).map_err(|e| h(format!("execution: {e}")))?,
@@ -339,7 +445,19 @@ pub fn parse(bytes: &[u8], path: &str, sha256: &str) -> Result<TestResults, Stri
         // Decided by ingest, which knows what was analysed (#17).
         binding: None,
         coverage_profiles: profiles_run(&header, &summary).map_err(s)?,
+        retries: retries(&header).map_err(h)?,
+        trace_versions: trace_versions(&header).map_err(|e| h(format!("trace_versions: {e}")))?,
     };
+    // Monarch records the versions file twice over, as an input and as the
+    // versions copied from it (its TOR-MON-313): one without the other is
+    // not a header it wrote.
+    let read = results.inputs.iter().filter(|i| i.role == "trace_versions").count();
+    match (&results.trace_versions, read) {
+        (None, 0) | (Some(_), 1) => {}
+        (None, _) => return Err(h("an input has the role `trace_versions`, and the header holds no `trace_versions`".into())),
+        (Some(_), 0) => return Err(h("the header holds `trace_versions`, and no input has the role `trace_versions`".into())),
+        (Some(_), n) => return Err(h(format!("{n} inputs have the role `trace_versions`, and Monarch reads one versions file"))),
+    }
     // The summary's counts must be the test records' own.
     let executed = count(&summary, "executed").map_err(s)?;
     if executed != results.tests.len() as u64 {

@@ -14,8 +14,8 @@
 //!   so a second `parents:` would quietly replace the first;
 //! - **a key that is not a plain value** (a mapping or a list used as a key).
 
-use yaml_rust2::parser::{Event, Parser};
-use yaml_rust2::scanner::TScalarStyle;
+use yaml_rust2::parser::{Event, Parser, Tag};
+use yaml_rust2::scanner::{Scanner, TScalarStyle, TokenType};
 
 /// One node and the 1-based line it starts on.
 #[derive(Debug, Clone, PartialEq)]
@@ -55,8 +55,14 @@ impl Node {
     /// The text of a scalar, trimmed; `None` for anything else, and for an
     /// empty or blank one -- "an empty string counts as missing" (§5.2).
     pub fn text(&self) -> Option<&str> {
+        self.untrimmed().map(str::trim)
+    }
+
+    /// Keep a nonblank scalar exactly as decoded. Whitespace inside a
+    /// quoted identifier belongs to the identity, even at either end.
+    pub(crate) fn untrimmed(&self) -> Option<&str> {
         match &self.value {
-            Value::Text(s) if !s.trim().is_empty() => Some(s.trim()),
+            Value::Text(s) if !s.trim().is_empty() => Some(s),
             _ => None,
         }
     }
@@ -90,6 +96,15 @@ impl Node {
 /// as the empty value the alias would otherwise leave behind.
 pub fn parse(text: &str, what: &str) -> Result<Vec<Node>, String> {
     butterfly_ingest::reqtext::prescan(text, what)?;
+    // Events contain the resolved tag. Reject directives before a custom
+    // handle can become indistinguishable from the supported core tags.
+    if text.contains('%') {
+        for token in Scanner::new(text.chars()) {
+            if matches!(token.1, TokenType::TagDirective(..)) {
+                return Err(format!("{what}:{}: YAML tag directives are unsupported", token.0.line()));
+            }
+        }
+    }
     let mut p = Reader { p: Parser::new_from_str(text), what, text, lines: line_spans(text) };
     let mut docs = Vec::new();
     loop {
@@ -209,6 +224,18 @@ pub fn on_one_line(style: TScalarStyle, value: &str, rest: &[char]) -> bool {
     }
 }
 
+/// Trace uses text and null only. A plain key is text even when its
+/// spelling would imply null in a value position.
+fn scalar_is_null(s: &str, style: TScalarStyle, tag: Option<Tag>, key: bool) -> Result<bool, &'static str> {
+    let null = matches!(s, "" | "~" | "null" | "Null" | "NULL");
+    let Some(tag) = tag else { return Ok(!key && style == TScalarStyle::Plain && null) };
+    match (tag.handle.as_str(), tag.suffix.as_str()) {
+        ("tag:yaml.org,2002:", "str") | ("", "tag:yaml.org,2002:str") => Ok(false),
+        ("tag:yaml.org,2002:", "null") | ("", "tag:yaml.org,2002:null") if !key && null => Ok(true),
+        _ => Err("unsupported YAML tag or invalid tagged scalar in a trace document"),
+    }
+}
+
 impl Reader<'_> {
     fn next(&mut self) -> Result<(Event, Pos), String> {
         let (ev, mark) = self.p.next_token().map_err(|e| format!("{}: {e}", self.what))?;
@@ -225,15 +252,16 @@ impl Reader<'_> {
         let line = at.line;
         let mut one_line = false;
         let value = match ev {
-            Event::Scalar(s, style, ..) => {
+            Event::Scalar(s, style, _, tag) => {
                 one_line = on_one_line(style, &s, &self.rest_of_line(at));
-                let null = matches!(style, TScalarStyle::Plain) && matches!(s.as_str(), "" | "~" | "null" | "Null" | "NULL");
+                let null = scalar_is_null(&s, style, tag, false).map_err(|e| format!("{}:{line}: {e}", self.what))?;
                 if null {
                     Value::Null
                 } else {
                     Value::Text(s)
                 }
             }
+            Event::SequenceStart(_, Some(_)) | Event::MappingStart(_, Some(_)) => return Err(format!("{}:{line}: tagged collections are unsupported", self.what)),
             Event::SequenceStart(..) => {
                 let mut items = Vec::new();
                 loop {
@@ -251,7 +279,10 @@ impl Reader<'_> {
                     let (k, Pos { line: kl, .. }) = self.next()?;
                     let key = match k {
                         Event::MappingEnd => break,
-                        Event::Scalar(s, ..) => s,
+                        Event::Scalar(s, style, _, tag) => {
+                            scalar_is_null(&s, style, tag, true).map_err(|e| format!("{}:{kl}: {e}", self.what))?;
+                            s
+                        }
                         _ => return Err(format!("{}:{kl}: a mapping key must be a plain value, not a list or a mapping", self.what)),
                     };
                     let (v, vat) = self.next()?;
@@ -297,6 +328,31 @@ mod tests {
         assert_eq!(d.get("b").unwrap().value, Value::Null);
         assert_eq!(d.get("c").unwrap().value, Value::Text("null".into()));
         assert_eq!(d.get("d").unwrap().text(), Some("none"));
+    }
+
+    #[test]
+    fn only_explicit_core_string_and_null_tags_are_supported() {
+        let data = parse("a: !!str null\nb: !<tag:yaml.org,2002:str> ~\nc: !!null 'Null'\nd: !<tag:yaml.org,2002:null> null\n!!str null: '%TAG is data'\n", "tagged").unwrap();
+        let n = &data[0];
+        assert_eq!(n.get("a").unwrap().text(), Some("null"));
+        assert_eq!(n.get("b").unwrap().text(), Some("~"));
+        for key in ["c", "d"] {
+            assert_eq!(n.get(key).unwrap().value, Value::Null);
+        }
+        assert_eq!(n.get("null").unwrap().text(), Some("%TAG is data"));
+        for bad in [
+            "!!null null: A",
+            "a: !!null other",
+            "a: !!bool true",
+            "a: !!str [b]",
+            "a: !!map {}",
+            "!local k: v",
+            "a: ! abc",
+            "%TAG !t! tag:yaml.org,2002:\n---\na: !t!str hello",
+            "%TAG !! tag:yaml.org,2002:\n---\na: !!str hello",
+        ] {
+            assert!(parse(bad, "tagged").is_err(), "{bad}");
+        }
     }
 
     #[test]

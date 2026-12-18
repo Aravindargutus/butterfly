@@ -1326,3 +1326,12 @@ test('an execution that did not run, or that no run of this build decides, takes
   // and one that ran keeps its coverage
   assert.ok(rows.includes('validmonarch · run r1Test passed · 4/6 requirement lines reached (lines 9–10, 13–14)'), rows.join('\n'));
 });
+
+test('trace copies whole approval IDs and deduplicates shared approvals', () => {
+  const { context } = setup();
+  const entry = { ended: 'fail', credit: 'waived', waiverIds: { R: ['A, B', 'B'], N: ['B'] } };
+  assert.equal(context.tCredited(entry), 'failed · waived · by "A, B", B');
+  assert.equal(context.tCredited({ ...entry, waiverIds: { R: ['A', 'B'] } }), 'failed · waived · by A, B');
+  const partial = { ...entry, credit: 'gap', reason: 'failed', waived: { R: '"A, B"' }, waiverIds: { R: ['A, B'] } };
+  assert.equal(context.tCredited(partial), 'failed · no credit · approvals by case: R by "A, B"');
+});

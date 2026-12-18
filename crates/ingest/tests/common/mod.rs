@@ -98,6 +98,7 @@ pub fn monarch(tests: &[(&str, &[&str], butterfly_model::monarch::TestStatus)], 
         sha256: "d".repeat(64),
         monarch_version: "0.1.0".into(),
         mode: "development".into(),
+        host_os: None,
         executable_path: "/w/t".into(),
         executable_sha256: "a".repeat(64),
         execution: None,
@@ -141,5 +142,7 @@ pub fn monarch(tests: &[(&str, &[&str], butterfly_model::monarch::TestStatus)], 
             Binding { executable: Bound::Differs { butterfly: "b".repeat(64), monarch: "a".repeat(64) }, revision: Bound::Matches }
         }),
         coverage_profiles: None,
+        retries: None,
+        trace_versions: None,
     }
 }

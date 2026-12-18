@@ -6,6 +6,7 @@
 //! them, `O-TC-RUN` and `O-TP-RUN`.
 
 mod common;
+use butterfly_model::monarch::TraceVersions;
 use butterfly_model::revision::{RevisionId, SourceRevision, SourceState, Vcs};
 use butterfly_model::{Evidence, Function, InputArtifact, SourceFile};
 use butterfly_trace::check::{self, Report};
@@ -14,7 +15,7 @@ use butterfly_trace::export;
 use butterfly_trace::finding::Severity;
 use butterfly_trace::model::{Outcome, Profile};
 use butterfly_trace::records;
-use butterfly_trace::results::{self, Ended, Execution};
+use butterfly_trace::results::{self, Ended, Execution, History};
 use butterfly_trace::sidecar;
 use common::*;
 use serde_json::{json, Value};
@@ -237,6 +238,17 @@ fn monarch(ev: &mut Evidence, executable: &str, tests: Vec<Value>, not_executed:
         }))
         .expect("Monarch results"),
     );
+}
+
+/// As `monarch`, of the analysed build, from a run whose header states
+/// `retries` and copied `versions` (Monarch TOR-MON-311, 313), with the
+/// input entry Monarch records beside the versions.
+fn monarch_stating(ev: &mut Evidence, tests: Vec<Value>, retries: Option<u64>, versions: Option<&results::Digests>) {
+    let inputs = if versions.is_some() { json!([{ "role": "trace_versions", "path": "versions.json", "sha256": "e".repeat(64) }]) } else { json!([]) };
+    monarch(ev, OBJECT, tests, &[], inputs);
+    let tr = ev.test_results.as_mut().unwrap();
+    tr.retries = retries;
+    tr.trace_versions = versions.map(|v| TraceVersions { schema: None, case_versions: v.case_versions.clone(), procedure_versions: v.procedure_versions.clone() });
 }
 
 // =====================================================================
@@ -1383,6 +1395,118 @@ fn a_monarch_pass_is_not_checked_until_monarch_records_its_attempts_and_the_vers
 }
 
 #[test]
+fn a_monarch_run_that_retries_nothing_and_copies_the_versions_is_checked_against_them() {
+    let satisfied = |r: &Report, case: &str| outcome(r, "O-TC-RUN", case).0 == Outcome::Satisfied;
+
+    // retries: 0 and the versions as they stand: credited under either
+    // setting, and release passes
+    for retries in ["all", "last"] {
+        let d = project_on("monarch", &format!("retries = \"{retries}\"\n"), "");
+        let mut ev = evidence(&d);
+        monarch_stating(&mut ev, monarch_passing(), Some(0), Some(&versions(&d)));
+        let r = checked(&d, Profile::Release, &ev);
+        for (test, case) in TESTS {
+            assert_eq!(outcome(&r, "O-TC-RUN", case), (Outcome::Satisfied, "passed in TP-1"), "retries = {retries}: {}", check::render(&r));
+            assert_eq!((execution(&r, test).ended, execution(&r, test).reason.as_str()), (Ended::Pass, "passed"));
+        }
+        let (o, why) = outcome(&r, "O-TP-RUN", "TP-1");
+        assert!(o == Outcome::Satisfied && why.starts_with("4 of 4 executions passed in run "), "{why}");
+        assert_eq!((r.exit, r.errors, r.warnings, r.failed_obligations), (0, 0, 0, 0), "{}", check::render(&r));
+        assert_eq!((r.runs[0].adapter, r.runs[0].attempts, r.runs[0].unbound.as_deref()), ("monarch", History::NoneAllowed, None));
+        assert!(check::render(&r).contains("· 4 tests · no retries allowed · bound to the analysed build"), "{}", check::render(&r));
+    }
+
+    // a run that states another number of retries, or none, reports the
+    // last attempt only: under all its pass is not checked, under last the
+    // last attempt decides
+    for stated in [None, Some(1)] {
+        for (retries, expected) in [("all", (Outcome::NotChecked, "attempt history not recorded")), ("last", (Outcome::Satisfied, "passed in TP-1"))] {
+            let d = project_on("monarch", &format!("retries = \"{retries}\"\n"), "");
+            let mut ev = evidence(&d);
+            monarch_stating(&mut ev, monarch_passing(), stated, Some(&versions(&d)));
+            let r = checked(&d, Profile::Release, &ev);
+            assert_eq!(r.runs[0].attempts, History::FinalOnly, "retries stated: {stated:?}");
+            for (_, case) in TESTS {
+                assert_eq!(outcome(&r, "O-TC-RUN", case), expected, "retries stated: {stated:?}, retries = {retries}");
+            }
+        }
+    }
+
+    // retries: 0 with no versions copied: not checked for the versions alone
+    let d = project_on("monarch", "", "");
+    let mut ev = evidence(&d);
+    monarch_stating(&mut ev, monarch_passing(), Some(0), None);
+    let r = checked(&d, Profile::Release, &ev);
+    let both = "procedure version at run time not recorded; case version at run time not recorded";
+    for (_, case) in TESTS {
+        assert_eq!(outcome(&r, "O-TC-RUN", case), (Outcome::NotChecked, both));
+    }
+    assert_eq!(outcome(&r, "O-TP-RUN", "TP-1"), (Outcome::NotChecked, both));
+    assert_eq!(r.exit, 3, "release does not pass on a run of no known version");
+
+    // the versions are the ones the run was given: a case edited since is
+    // stale, and so is its procedure's run; the other cases ran as they are
+    let mut ev = evidence(&d);
+    monarch_stating(&mut ev, monarch_passing(), Some(0), Some(&versions(&d)));
+    let edit = |from: &str, to: &str| put(&d, "r/records.yaml", &records_on("monarch").replacen(from, to, 1));
+    edit("expected: e", "expected: e, within 1 ms");
+    let r = checked(&d, Profile::Development, &ev);
+    let (o, why) = outcome(&r, "O-TC-RUN", "TC-1N");
+    assert!(o == Outcome::Gap && why.starts_with("TP-1 monarch:t::tc-1n stale result: TC-1N is not the version run "), "{why}");
+    assert!(satisfied(&r, "TC-1R") && satisfied(&r, "TC-2N") && satisfied(&r, "TC-2R"), "{}", check::render(&r));
+    assert_eq!(outcome(&r, "O-TP-RUN", "TP-1").0, Outcome::Gap);
+    assert_eq!(result_codes(&r), vec!["TR-C-02"]);
+    assert_eq!(execution(&r, "t::tc-1n").ended, Ended::Pass, "the test passed; what it passed is not today's case");
+
+    // the procedure edited since: every result of it is stale
+    edit("steps: run it", "steps: run it twice");
+    let r = checked(&d, Profile::Development, &ev);
+    for (_, case) in TESTS {
+        let (o, why) = outcome(&r, "O-TC-RUN", case);
+        assert!(o == Outcome::Gap && why.contains("stale result: TP-1 is not the version run "), "{case}: {why}");
+    }
+    assert_eq!(result_codes(&r), vec!["TR-C-02"; 4]);
+
+    // a case the versions leave out has no version recorded, and nothing
+    // else changes
+    put(&d, "r/records.yaml", &records_on("monarch"));
+    let mut partial = versions(&d);
+    partial.case_versions.remove("TC-2R");
+    let mut ev = evidence(&d);
+    monarch_stating(&mut ev, monarch_passing(), Some(0), Some(&partial));
+    let r = checked(&d, Profile::Development, &ev);
+    assert_eq!(outcome(&r, "O-TC-RUN", "TC-2R"), (Outcome::NotChecked, "case version at run time not recorded"));
+    assert_eq!(outcome(&r, "O-TP-RUN", "TP-1"), (Outcome::NotChecked, "case version at run time not recorded"));
+    assert!(satisfied(&r, "TC-1N") && satisfied(&r, "TC-1R") && satisfied(&r, "TC-2N"));
+
+    // a version that is simply another digest is stale
+    let mut wrong = versions(&d);
+    wrong.case_versions.insert("TC-2R".into(), "d".repeat(64));
+    let mut ev = evidence(&d);
+    monarch_stating(&mut ev, monarch_passing(), Some(0), Some(&wrong));
+    let r = checked(&d, Profile::Development, &ev);
+    assert!(outcome(&r, "O-TC-RUN", "TC-2R").1.contains("stale result: TC-2R is not the version run "), "{}", outcome(&r, "O-TC-RUN", "TC-2R").1);
+    assert!(outcome(&r, "O-TC-RUN", "TC-2R").1.contains("(dddddddddddd then, "));
+    assert!(satisfied(&r, "TC-2N"));
+
+    // the schema the file gave is copied, and not read
+    let mut ev = evidence(&d);
+    monarch_stating(&mut ev, monarch_passing(), Some(0), Some(&versions(&d)));
+    ev.test_results.as_mut().unwrap().trace_versions.as_mut().unwrap().schema = Some("anything/9".into());
+    let r = checked(&d, Profile::Release, &ev);
+    assert!(TESTS.iter().all(|(_, c)| satisfied(&r, c)) && r.exit == 0, "{}", check::render(&r));
+
+    // with no retry allowed, a failure is the test's only attempt, and fails
+    let mut tests = monarch_passing();
+    tests[3] = monarch_test("t::tc-2r", "fail", &["LLR-1"], &["TC-2R"]);
+    let mut ev = evidence(&d);
+    monarch_stating(&mut ev, tests, Some(0), Some(&versions(&d)));
+    let r = checked(&d, Profile::Development, &ev);
+    assert_eq!((outcome(&r, "O-TC-RUN", "TC-2R").0, execution(&r, "t::tc-2r").ended), (Outcome::Gap, Ended::Fail));
+    assert!(satisfied(&r, "TC-2N"));
+}
+
+#[test]
 fn what_monarch_reports_of_a_test_decides_its_execution() {
     let d = project_on("monarch", "retries = \"last\"\n", "");
     let with = |tests: Vec<Value>, not_executed: &[&str], executable: &str| {
@@ -1613,7 +1737,7 @@ fn a_waiver_covers_the_cases_it_lists_and_must_list_cases_its_execution_does() {
     assert_eq!(said(&r, "TR-I-03"), vec!["waiver 1 has no `id`"]);
     // two waivers under one ID
     let r = run(&files(&(waiver("W-1", "r1", "generic", "t::h", &["TC-1N"]) + &waiver("W-1", "r1", "generic", "t::h", &["TC-1R"]))));
-    assert_eq!(said(&r, "TR-I-01"), vec!["waiver W-1 is defined twice: first at waivers.yaml:1; this one is not read"]);
+    assert_eq!(said(&r, "TR-I-01"), vec!["waiver W-1 is defined twice: first at waivers.yaml:1; no occurrence applies"]);
     assert_eq!(outcome(&r, "O-TC-RUN", "TC-1R").0, Outcome::Gap);
     // a case listed twice is waived once
     let r = run(&files(&waiver("W-1", "r1", "generic", "t::h", &["TC-1N", "TC-1N", "TC-1R"])));
@@ -1631,8 +1755,11 @@ fn a_waiver_covers_the_cases_it_lists_and_must_list_cases_its_execution_does() {
     assert_eq!(r.findings.iter().find(|f| f.code == "TR-I-10").map(|f| (f.severity, f.file.as_deref())), Some((Severity::Error, Some("waivers.yaml"))));
     assert_eq!((r.waivers.len(), outcome(&r, "O-TC-RUN", "TC-1R").0, r.exit), (1, Outcome::Gap, 3));
     // and one that is neither
-    let r = run(&files("waivers: none\n"));
-    assert_eq!(said(&r, "TR-I-12"), vec!["waivers.yaml: a waiver register is a list of waivers, or a mapping whose `waivers` key holds one"]);
+    for invalid in ["waivers: none\n", "waivers: null\n", "waivers:\n"] {
+        let r = run(&files(invalid));
+        assert_eq!(said(&r, "TR-I-12"), vec!["waivers.yaml: a waiver register is a list of waivers, or a mapping whose `waivers` key holds one"]);
+    }
+    assert!(said(&run(&files("waivers: []\n")), "TR-I-12").is_empty());
 }
 
 // =====================================================================
@@ -1799,19 +1926,323 @@ fn a_monarch_run_can_show_an_implicit_procedures_script_changed_and_not_that_the
     assert_eq!(outcome(&r, "O-TP-RUN", "TP-VERIFY"), (Outcome::NotChecked, unrecorded));
     // the script by name, with another digest: the run was of another script
     let r = with(json!([{ "role": "artifact", "path": "./tools/verify.sh", "sha256": "e".repeat(64) }]));
-    let stale = format!("stale result: tools/verify.sh is not the script run {} ran (eeeeeeeeeeee then, {} now)", "c".repeat(64), &script[..12]);
+    let stale = format!("stale result: tools/verify.sh is not the script run {} ran, read at ./tools/verify.sh (eeeeeeeeeeee then, {} now)", "c".repeat(64), &script[..12]);
     let (o, why) = outcome(&r, "O-TP-RUN", "TP-VERIFY");
     assert!(o == Outcome::Gap && why.contains(&stale), "{why}");
     assert_eq!(result_codes(&r), vec!["TR-C-02"; 4]);
     // and it stays stale beside another file of today's content
     let r = with(json!([{ "role": "artifact", "path": "copy/verify.sh", "sha256": script }, { "role": "artifact", "path": "tools/verify.sh", "sha256": "e".repeat(64) }]));
     assert_eq!(outcome(&r, "O-TP-RUN", "TP-VERIFY").0, Outcome::Gap);
-    // an absolute path is not the script, however it ends
+    // an absolute path is not the script at its path, but ending as it does
+    // it may be it: not checked, the file named beside what is not recorded
     let r = with(json!([{ "role": "artifact", "path": "/tools/verify.sh", "sha256": "e".repeat(64) }]));
-    assert_eq!(outcome(&r, "O-TP-RUN", "TP-VERIFY"), (Outcome::NotChecked, unrecorded));
+    let may = format!(
+        "procedure version at run time not recorded; and run {} read /tools/verify.sh, which may be tools/verify.sh, with another digest (eeeeeeeeeeee then, {} now); case version at run time not recorded",
+        "c".repeat(64),
+        &script[..12]
+    );
+    assert_eq!(outcome(&r, "O-TP-RUN", "TP-VERIFY"), (Outcome::NotChecked, may.as_str()));
     // no input of that name: nothing is recorded of it
     let r = with(json!([{ "role": "requirements", "path": "reqs.toml", "sha256": "e".repeat(64) }]));
     assert_eq!(outcome(&r, "O-TP-RUN", "TP-VERIFY"), (Outcome::NotChecked, unrecorded));
+}
+
+#[test]
+fn a_monarch_run_that_copied_the_versions_is_still_held_to_the_script_it_read() {
+    let d = implicit_project("monarch", "", "");
+    let script = sha("#!/bin/sh\nmake test\n");
+    // a run that copied the versions as they stand, and read the script at
+    // `read`, when it is given
+    let with = |read: Option<&str>| {
+        let mut ev = evidence(&d);
+        monarch_stating(&mut ev, monarch_passing(), Some(0), Some(&versions(&d)));
+        if let Some(digest) = read {
+            let tr = ev.test_results.as_mut().unwrap();
+            tr.inputs.push(butterfly_model::monarch::Input { role: "artifact".into(), path: "./tools/verify.sh".into(), sha256: digest.into() });
+        }
+        checked(&d, Profile::Release, &ev)
+    };
+    // the recorded versions alone, and with the script as it stands: credited
+    for read in [None, Some(script.as_str())] {
+        let r = with(read);
+        let (o, why) = outcome(&r, "O-TP-RUN", "TP-VERIFY");
+        assert!(o == Outcome::Satisfied && why.starts_with("4 of 4 executions passed in run "), "read {read:?}: {why}");
+        assert_eq!(r.exit, 0, "{}", check::render(&r));
+    }
+    // the run read another script: its recorded version does not make that
+    // script today's, and every result of the procedure is stale
+    let r = with(Some(&"e".repeat(64)));
+    let stale = format!("stale result: tools/verify.sh is not the script run {} ran, read at ./tools/verify.sh (eeeeeeeeeeee then, {} now)", "c".repeat(64), &script[..12]);
+    let (o, why) = outcome(&r, "O-TP-RUN", "TP-VERIFY");
+    assert!(o == Outcome::Gap && why.contains(&stale), "{why}");
+    for (_, case) in TESTS {
+        assert_eq!(outcome(&r, "O-TC-RUN", case).0, Outcome::Gap, "{case}");
+    }
+    assert_eq!(result_codes(&r), vec!["TR-C-02"; 4]);
+    assert_eq!(r.exit, 3);
+}
+
+/// A run that copied the versions as they stand, and read each of `read`
+/// (a path and a digest), checked under `release`.
+fn reading(d: &Path, read: &[(&str, &str)]) -> Report {
+    let mut ev = evidence(d);
+    monarch_stating(&mut ev, monarch_passing(), Some(0), Some(&versions(d)));
+    let tr = ev.test_results.as_mut().unwrap();
+    for (path, digest) in read {
+        tr.inputs.push(butterfly_model::monarch::Input { role: "artifact".into(), path: (*path).into(), sha256: (*digest).into() });
+    }
+    checked(d, Profile::Release, &ev)
+}
+
+#[test]
+fn a_monarch_run_is_held_to_the_script_it_read_wherever_it_read_it() {
+    let d = implicit_project("monarch", "", "");
+    let script = sha("#!/bin/sh\nmake test\n");
+    let other = "e".repeat(64);
+    let stale_at = |r: &Report, path: &str| {
+        let (o, why) = outcome(r, "O-TP-RUN", "TP-VERIFY");
+        let stale = format!("stale result: tools/verify.sh is not the script run {} ran, read at {path} (eeeeeeeeeeee then, {} now)", "c".repeat(64), &script[..12]);
+        assert!(o == Outcome::Gap && why.contains(&stale), "{path}: {why}");
+        assert_eq!(result_codes(r), vec!["TR-C-02"; 4], "{path}");
+        assert_eq!(r.exit, 3, "{path}");
+    };
+    // not stale, and not credited: not checked, naming the file
+    let withheld_at = |r: &Report, path: &str| {
+        let may_be = format!("run {} read {path}, which may be tools/verify.sh, with another digest (eeeeeeeeeeee then, {} now)", "c".repeat(64), &script[..12]);
+        assert_eq!(outcome(r, "O-TP-RUN", "TP-VERIFY"), (Outcome::NotChecked, may_be.as_str()), "{path}");
+        for (_, case) in TESTS {
+            assert_eq!(outcome(r, "O-TC-RUN", case), (Outcome::NotChecked, may_be.as_str()), "{path}: {case}");
+        }
+        assert!(result_codes(r).is_empty(), "{path}: {:?}", result_codes(r));
+        assert_eq!(r.exit, 3, "{path}");
+    };
+    let credited = |r: &Report, what: &str| {
+        let (o, why) = outcome(r, "O-TP-RUN", "TP-VERIFY");
+        assert!(o == Outcome::Satisfied && why.starts_with("4 of 4 executions passed in run "), "{what}: {why}");
+        assert_eq!(r.exit, 0, "{what}: {}", check::render(r));
+    };
+
+    // Monarch records the absolute path of each file it read, links
+    // resolved (its TOR-MON-161): here, the script's own
+    let here = std::fs::canonicalize(d.join("tools/verify.sh")).unwrap();
+    let here = here.to_str().unwrap();
+    credited(&reading(&d, &[(here, script.as_str())]), "today's script, read here");
+    stale_at(&reading(&d, &[(here, other.as_str())]), here);
+    // read in another directory or on another machine: the path ends with
+    // the script's as butterfly.toml gives it, so it may be the script and
+    // is not known to be. Another digest keeps the run from credit.
+    for elsewhere in ["/home/runner/work/app/app/tools/verify.sh", "C:\\work\\app\\tools\\verify.sh", "/work/app/./tools/x/../verify.sh", "/tools/verify.sh"] {
+        withheld_at(&reading(&d, &[(elsewhere, other.as_str())]), elsewhere);
+    }
+    // the script's path ends it, component by component
+    for not in ["/work/app/verify.sh", "/work/app/other-tools/verify.sh", "/work/app/tools/verify.sh.orig", "/work/app/tools/verify.sh/data", "verify.sh"] {
+        credited(&reading(&d, &[(not, other.as_str())]), not);
+    }
+    // every file read is compared, not the first only: the script read with
+    // another digest makes the run stale beside a file that may be it, or
+    // that is it and today's
+    for read in [[("/work/app/tools/verify.sh", other.as_str()), (here, other.as_str())], [(here, script.as_str()), ("./tools/verify.sh", other.as_str())]] {
+        let (path, _) = read[1];
+        stale_at(&reading(&d, &read), path);
+    }
+    // and a file that may be the script withholds credit beside the script
+    // as it stands, read in either order
+    for read in [[(here, script.as_str()), ("/work/app/tools/verify.sh", other.as_str())], [("/work/app/tools/verify.sh", other.as_str()), (here, script.as_str())]] {
+        withheld_at(&reading(&d, &read), "/work/app/tools/verify.sh");
+    }
+}
+
+/// The review of aafc715: a path a Monarch run read is read as the host it
+/// ran on spells one. On macOS or Linux a `\` is a byte of a name, so a
+/// file named `another\tools\verify.sh` is not the script, and leaves the
+/// run its credit; on Windows, and where the evidence does not say, it may
+/// be, and withholds it. On Windows and macOS, which may read a name in
+/// either case, so does a path that ends with the script's in another. The
+/// script at its exact path, changed, is stale on
+/// every host. A run that also recorded no versions is not checked for
+/// both reasons, and says both, naming the file.
+#[test]
+fn a_path_a_run_read_is_read_as_its_host_spells_it_and_every_reason_is_given() {
+    let d = implicit_project("monarch", "", "");
+    let script = sha("#!/bin/sh\nmake test\n");
+    let other = "e".repeat(64);
+    let run = "c".repeat(64);
+    // a run on `host` that read `path`, with the versions as they stand
+    // when `recorded`
+    let on = |host: Option<&str>, path: &str, recorded: bool| {
+        let mut ev = evidence(&d);
+        monarch_stating(&mut ev, monarch_passing(), Some(0), recorded.then(|| versions(&d)).as_ref());
+        let tr = ev.test_results.as_mut().unwrap();
+        tr.host_os = host.map(str::to_string);
+        tr.inputs.push(butterfly_model::monarch::Input { role: "artifact".into(), path: path.into(), sha256: other.clone() });
+        checked(&d, Profile::Release, &ev)
+    };
+    let may_be = |path: &str| format!("run {run} read {path}, which may be tools/verify.sh, with another digest (eeeeeeeeeeee then, {} now)", &script[..12]);
+    for host in ["macos", "linux"] {
+        for path in ["another\\tools\\verify.sh", "/work/another\\tools\\verify.sh", "C:\\work\\app\\tools\\verify.sh", "tools\\verify.sh"] {
+            let r = on(Some(host), path, true);
+            let (o, why) = outcome(&r, "O-TP-RUN", "TP-VERIFY");
+            assert!(o == Outcome::Satisfied && why.starts_with("4 of 4 executions passed in run "), "{host} {path}: {why}");
+            for (_, case) in TESTS {
+                assert_eq!(outcome(&r, "O-TC-RUN", case).0, Outcome::Satisfied, "{host} {path}: {case}");
+            }
+            assert_eq!(r.exit, 0, "{host} {path}: {}", check::render(&r));
+        }
+        // a path that ends with the script's as POSIX spells it may be it
+        let r = on(Some(host), "/work/app/tools/verify.sh", true);
+        assert_eq!(outcome(&r, "O-TP-RUN", "TP-VERIFY"), (Outcome::NotChecked, may_be("/work/app/tools/verify.sh").as_str()), "{host}");
+    }
+    for host in [Some("windows"), None] {
+        for path in ["another\\tools\\verify.sh", "C:\\work\\app\\tools\\verify.sh"] {
+            let r = on(host, path, true);
+            assert_eq!(outcome(&r, "O-TP-RUN", "TP-VERIFY"), (Outcome::NotChecked, may_be(path).as_str()), "{host:?} {path}");
+            for (_, case) in TESTS {
+                assert_eq!(outcome(&r, "O-TC-RUN", case), (Outcome::NotChecked, may_be(path).as_str()), "{host:?} {path}: {case}");
+            }
+            assert_eq!(r.exit, 3, "{host:?} {path}");
+        }
+    }
+    // a name that is the script's but for its case may be it where the host
+    // may read either case: not on Linux
+    let cased = "/work/app/TOOLS/Verify.sh";
+    for host in [Some("macos"), Some("windows"), None] {
+        assert_eq!(outcome(&on(host, cased, true), "O-TP-RUN", "TP-VERIFY"), (Outcome::NotChecked, may_be(cased).as_str()), "{host:?}");
+    }
+    let r = on(Some("linux"), cased, true);
+    assert_eq!((outcome(&r, "O-TP-RUN", "TP-VERIFY").0, r.exit), (Outcome::Satisfied, 0));
+    // `tools\verify.sh` is the script's own path as Windows spells it, and
+    // may be it where the host is not recorded
+    let r = on(Some("windows"), "tools\\verify.sh", true);
+    let (o, why) = outcome(&r, "O-TP-RUN", "TP-VERIFY");
+    assert!(o == Outcome::Gap && why.contains("stale result: tools/verify.sh is not the script run"), "{why}");
+    assert_eq!(outcome(&on(None, "tools\\verify.sh", true), "O-TP-RUN", "TP-VERIFY"), (Outcome::NotChecked, may_be("tools\\verify.sh").as_str()));
+    // the script itself, changed, read where it is: stale on every host
+    let here = std::fs::canonicalize(d.join("tools/verify.sh")).unwrap();
+    let here = here.to_str().unwrap();
+    for host in [Some("macos"), Some("windows"), None] {
+        let r = on(host, here, true);
+        let (o, why) = outcome(&r, "O-TP-RUN", "TP-VERIFY");
+        assert!(o == Outcome::Gap && why.contains(&format!("is not the script run {run} ran, read at {here}")), "{host:?}: {why}");
+        assert_eq!(r.exit, 3, "{host:?}");
+    }
+    // no versions recorded, and a file that may be the script read: not
+    // checked, for both reasons, the file named
+    let r = on(Some("macos"), "/work/app/tools/verify.sh", false);
+    let (o, why) = outcome(&r, "O-TP-RUN", "TP-VERIFY");
+    assert_eq!(o, Outcome::NotChecked, "{why}");
+    assert!(why.contains("procedure version at run time not recorded") && why.contains(&may_be("/work/app/tools/verify.sh")), "{why}");
+    for (_, case) in TESTS {
+        let (o, why) = outcome(&r, "O-TC-RUN", case);
+        assert!(o == Outcome::NotChecked && why.contains("version at run time not recorded") && why.contains(&may_be("/work/app/tools/verify.sh")), "{case}: {why}");
+    }
+    // and where the file is the script at its exact path, the gap stands
+    let r = on(Some("macos"), here, false);
+    let (o, why) = outcome(&r, "O-TP-RUN", "TP-VERIFY");
+    assert!(o == Outcome::Gap && why.contains(&format!("read at {here}")), "{why}");
+}
+
+/// Read through a link, the script is the file the link leads to, and
+/// that is the path Monarch records.
+#[cfg(unix)]
+#[test]
+fn a_script_read_through_a_link_is_known_by_the_path_it_leads_to_where_the_run_was_made() {
+    let d = implicit_project("monarch", "", "");
+    let script = sha("#!/bin/sh\nmake test\n");
+    // tools/ is a link to scripts/, which holds the script
+    std::fs::rename(d.join("tools"), d.join("scripts")).unwrap();
+    std::os::unix::fs::symlink("scripts", d.join("tools")).unwrap();
+    let here = std::fs::canonicalize(d.join("tools/verify.sh")).unwrap();
+    let here = here.to_str().unwrap();
+    assert!(here.ends_with("/scripts/verify.sh"), "{here}");
+    let other = "e".repeat(64);
+    let r = reading(&d, &[(here, other.as_str())]);
+    let (o, why) = outcome(&r, "O-TP-RUN", "TP-VERIFY");
+    assert!(o == Outcome::Gap && why.contains(&format!("read at {here} (eeeeeeeeeeee then, {} now)", &script[..12])), "{why}");
+    assert_eq!(r.exit, 3);
+    // The resolved suffix survives relocation. Neither this observation
+    // nor the supplied procedure version can establish a pass in the copy.
+    let r = reading(&d, &[("/work/app/scripts/verify.sh", other.as_str())]);
+    let (o, why) = outcome(&r, "O-TP-RUN", "TP-VERIFY");
+    assert_eq!((o, r.exit), (Outcome::NotChecked, 3), "{why}");
+    assert!(why.contains("/work/app/scripts/verify.sh"), "{why}");
+    for (_, case) in TESTS {
+        assert_eq!(outcome(&r, "O-TC-RUN", case).0, Outcome::NotChecked);
+    }
+}
+
+/// BF-TRACE-027. Only the exact observed target can corroborate a linked
+/// script. No matching observation clears a different conflicting input.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_linked_script_needs_a_matching_local_observation_without_conflicts() {
+    let d = implicit_project("monarch", "", "");
+    let script = sha("#!/bin/sh\nmake test\n");
+    std::fs::rename(d.join("tools/verify.sh"), d.join("target.sh")).unwrap();
+    std::os::unix::fs::symlink("../target.sh", d.join("tools/verify.sh")).unwrap();
+    let here = d.join("target.sh").canonicalize().unwrap().to_str().unwrap().to_owned();
+    let check = |host: Option<&str>, paths: &[(&str, &str)]| {
+        let mut ev = evidence(&d);
+        monarch_stating(&mut ev, monarch_passing(), Some(0), Some(&versions(&d)));
+        let tr = ev.test_results.as_mut().unwrap();
+        tr.host_os = host.map(str::to_string);
+        for &(path, digest) in paths {
+            tr.inputs.push(butterfly_model::monarch::Input { role: "artifact".into(), path: path.to_owned(), sha256: digest.to_owned() });
+        }
+        let r = checked(&d, Profile::Release, &ev);
+        let (state, reason) = outcome(&r, "O-TP-RUN", "TP-VERIFY");
+        for (_, c) in TESTS {
+            assert_eq!(outcome(&r, "O-TC-RUN", c).0, state);
+        }
+        (state, r.exit, reason.to_owned())
+    };
+    let local = Some(std::env::consts::OS);
+    let good = (here.as_str(), script.as_str());
+    assert_eq!(check(local, &[good]).0, Outcome::Satisfied);
+    for host in [None, Some("ios"), Some("other")] {
+        assert_eq!(check(host, &[good]).0, Outcome::NotChecked);
+    }
+    for input in [vec![], vec![("tools/verify.sh", script.as_str())], vec![("/moved/target.sh", script.as_str())]] {
+        assert_eq!(check(local, &input).0, Outcome::NotChecked);
+    }
+    let other = "e".repeat(64);
+    let a = ("/a/target.sh", other.as_str());
+    let b = ("/b/tools/verify.sh", other.as_str());
+    let (state, exit, reason) = check(local, &[a, b, good, a]);
+    assert_eq!((state, exit), (Outcome::NotChecked, 3));
+    assert_eq!(reason.matches(a.0).count(), 1);
+    assert!(reason.contains(b.0));
+    assert_eq!(check(local, &[good, b, a]).2, reason);
+    assert_eq!(check(local, &[a, good, (here.as_str(), other.as_str())]).0, Outcome::Gap);
+    std::fs::hard_link(&here, d.join("also.sh")).unwrap();
+    assert_eq!(check(local, &[good]).0, Outcome::NotChecked);
+}
+
+/// Exercise the negative comparison even on hosts without APFS aliases.
+#[test]
+fn a_different_unicode_spelling_never_clears_a_conflicting_monarch_input() {
+    for (declared, read) in [("vérify.sh", "ve\u{301}rify.sh"), ("σ.sh", "ς.sh"), ("k.sh", "\u{212a}.sh")] {
+        let d = implicit_project("monarch", "", "");
+        let config = d.join("butterfly.toml");
+        let cfg = std::fs::read_to_string(&config).unwrap().replace("verify.sh", declared);
+        std::fs::write(&config, cfg).unwrap();
+        std::fs::rename(d.join("tools/verify.sh"), d.join("tools").join(declared)).unwrap();
+        let old = format!("/old/tools/{read}");
+        let mut ev = evidence(&d);
+        monarch_stating(&mut ev, monarch_passing(), Some(0), Some(&versions(&d)));
+        ev.test_results.as_mut().unwrap().inputs.push(butterfly_model::monarch::Input { role: "artifact".into(), path: old.clone(), sha256: "e".repeat(64) });
+        for host in ["macos", "ios", "windows", "", "unknown-host"] {
+            ev.test_results.as_mut().unwrap().host_os = Some(host.into());
+            for (profile, expected) in [(Profile::Development, 0), (Profile::Release, 3)] {
+                let r = checked(&d, profile, &ev);
+                let (o, reason) = outcome(&r, "O-TP-RUN", "TP-VERIFY");
+                assert_eq!((o, r.exit), (Outcome::NotChecked, expected), "{host}: {reason}");
+                assert!(reason.contains(&old), "{reason}");
+                for (_, case) in TESTS {
+                    assert_eq!(outcome(&r, "O-TC-RUN", case).0, Outcome::NotChecked);
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -2281,4 +2712,434 @@ fn a_test_that_passed_and_credits_nothing_is_not_a_pass_in_the_export() {
         html.contains("<span class=\"b nc\">not bound</span> its executable bbbbbbbbbbbb is not the analysed object (aaaaaaaaaaaa)")
             && !html.contains("<span class=\"b ok\">bound</span>")
     );
+}
+
+/// BF-TRACE-027, L15. Model a successful read with no usable canonical
+/// identity independently of the host's ability to create such a path.
+#[test]
+fn a_current_digest_cannot_replace_an_unavailable_script_identity() {
+    use butterfly_trace::model::Obligation;
+    let d = implicit_project("monarch", "", "");
+    let cfg = load(&d);
+    let mut ev = evidence(&d);
+    monarch_stating(&mut ev, monarch_passing(), Some(0), Some(&versions(&d)));
+    let current = records::load(&cfg, Profile::Release);
+    let script = current.get("TP-VERIFY").unwrap();
+    std::fs::rename(d.join("tools/verify.sh"), d.join("temp.sh")).unwrap();
+    let mut set = records::load(&cfg, Profile::Release);
+    std::fs::rename(d.join("temp.sh"), d.join("tools/verify.sh")).unwrap();
+    let procedure = set.records.iter_mut().find(|r| r.id == "TP-VERIFY").unwrap();
+    procedure.version.clone_from(&script.version);
+    procedure.implicit.as_mut().unwrap().sha256.clone_from(&script.implicit.as_ref().unwrap().sha256);
+    set.findings.clear();
+    for profile in [Profile::Development, Profile::Release] {
+        let decision = results::decide(&cfg, profile, &set, Some(&ev));
+        let (status, reason) = decision.outcome(Obligation::TpRun, "TP-VERIFY").unwrap();
+        assert_eq!(status, Outcome::NotChecked);
+        assert!(reason.contains("canonical identity"), "{reason}");
+        for (_, case) in TESTS {
+            assert_eq!(decision.outcome(Obligation::TcRun, case).unwrap().0, Outcome::NotChecked);
+        }
+    }
+}
+
+/// BF-TRACE-027, U11/U14. Exercise real Linux directory entries rather
+/// than simulating case-sensitive names on a normalizing volume.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_distinguishes_literal_names_but_never_guesses_a_non_utf8_target() {
+    use butterfly_model::monarch::Input;
+    use std::os::unix::ffi::OsStrExt;
+    let d = implicit_project("monarch", "", "");
+    let config = d.join("butterfly.toml");
+    let orig = std::fs::read_to_string(&config).unwrap();
+    let first = d.join("tools/vérify.sh");
+    let second = d.join("tools/ve\u{301}rify.sh");
+    let script = d.join("tools/verify.sh");
+    std::fs::rename(&script, &first).unwrap();
+    std::fs::write(&config, orig.replace("verify.sh", "vérify.sh")).unwrap();
+    std::fs::File::create_new(&second).unwrap();
+    let mut ev = evidence(&d);
+    monarch_stating(&mut ev, monarch_passing(), Some(0), Some(&versions(&d)));
+    let tr = ev.test_results.as_mut().unwrap();
+    tr.host_os = Some("linux".into());
+    for path in [&first, &second] {
+        let digest = sha(&std::fs::read_to_string(path).unwrap());
+        tr.inputs.push(Input { role: "artifact".into(), path: path.canonicalize().unwrap().into_os_string().into_string().unwrap(), sha256: digest });
+    }
+    let check = |ev: &Evidence, status: Outcome| {
+        for profile in [Profile::Development, Profile::Release] {
+            let r = checked(&d, profile, ev);
+            assert_eq!(outcome(&r, "O-TP-RUN", "TP-VERIFY").0, status);
+            for (_, case) in TESTS {
+                assert_eq!(outcome(&r, "O-TC-RUN", case).0, status);
+            }
+            assert_eq!(r.exit, if profile == Profile::Release && status == Outcome::NotChecked { 3 } else { 0 });
+        }
+    };
+    check(&ev, Outcome::Satisfied);
+    let target = d.join("tools").join(std::ffi::OsStr::from_bytes(b"unrepresentable-\xff"));
+    std::fs::rename(&first, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &script).unwrap();
+    std::fs::write(&config, orig).unwrap();
+    assert!(script.canonicalize().unwrap().to_str().is_none());
+    let mut ev = evidence(&d);
+    monarch_stating(&mut ev, monarch_passing(), Some(0), Some(&versions(&d)));
+    check(&ev, Outcome::NotChecked);
+}
+
+/// BF-TRACE-027 L16–L18. The original input path was resolved by
+/// Monarch. A second artifact cannot establish where the link led.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn retargeting_a_link_cannot_transfer_credit_between_artifacts() {
+    use butterfly_model::monarch::Input;
+    let d = implicit_project("monarch", "", "");
+    let link = d.join("tools/verify.sh");
+    let first = d.join("first.sh");
+    let second = d.join("second.sh");
+    std::fs::rename(&link, &first).unwrap();
+    std::fs::copy(&first, &second).unwrap();
+    let point = |target: &Path| std::os::unix::fs::symlink(target, &link).unwrap();
+    point(&first);
+    let at_collection = versions(&d);
+    let artifact =
+        |path: &Path| Input { role: "artifact".into(), path: path.canonicalize().unwrap().to_str().unwrap().into(), sha256: sha(&std::fs::read_to_string(path).unwrap()) };
+    let original = artifact(&link);
+    let extra = artifact(&second);
+    let check = |files: &[Input], expected: Outcome| {
+        let mut ev = evidence(&d);
+        monarch_stating(&mut ev, monarch_passing(), Some(0), Some(&at_collection));
+        let tr = ev.test_results.as_mut().unwrap();
+        tr.host_os = Some(std::env::consts::OS.into());
+        tr.inputs.extend_from_slice(files);
+        for profile in [Profile::Development, Profile::Release] {
+            let r = checked(&d, profile, &ev);
+            let (state, why) = outcome(&r, "O-TP-RUN", "TP-VERIFY");
+            assert_eq!(state, expected, "{why}");
+            assert_eq!(r.exit, if expected == Outcome::Gap || (profile == Profile::Release && expected == Outcome::NotChecked) { 3 } else { 0 });
+            for (_, case) in TESTS {
+                assert_eq!(outcome(&r, "O-TC-RUN", case).0, expected);
+            }
+        }
+    };
+    check(std::slice::from_ref(&original), Outcome::Satisfied);
+    let mut changed = original.clone();
+    changed.sha256 = "b".repeat(64);
+    check(&[changed.clone(), extra.clone()], Outcome::Gap);
+    check(&[original.clone(), extra.clone()], Outcome::NotChecked);
+    std::fs::remove_file(&link).unwrap();
+    point(&second);
+    assert_eq!(versions(&d), at_collection);
+    for input in [original, changed] {
+        check(&[input.clone(), extra.clone()], Outcome::NotChecked);
+        check(&[extra.clone(), input], Outcome::NotChecked);
+    }
+    check(std::slice::from_ref(&extra), Outcome::Satisfied);
+    check(&[Input { role: "requirements".into(), ..extra }], Outcome::NotChecked);
+}
+
+/// BF-TRACE-027 P25–P27. A recorded stream name can still identify
+/// the unnamed data of a Windows file. A POSIX colon stays literal.
+#[test]
+fn windows_stream_spelling_cannot_conceal_a_conflicting_input() {
+    let d = implicit_project("monarch", "", "");
+    let mut ev = evidence(&d);
+    monarch_stating(&mut ev, monarch_passing(), Some(0), Some(&versions(&d)));
+    let mut check = |host: Option<&str>, path: &str, expected| {
+        let tr = ev.test_results.as_mut().unwrap();
+        tr.host_os = host.map(str::to_owned);
+        tr.inputs.truncate(1);
+        tr.inputs.push(butterfly_model::monarch::Input { role: "artifact".into(), path: path.into(), sha256: "b".repeat(64) });
+        for profile in [Profile::Development, Profile::Release] {
+            let r = checked(&d, profile, &ev);
+            assert_eq!(outcome(&r, "O-TP-RUN", "TP-VERIFY").0, expected, "{host:?} {path}");
+            assert_eq!(r.exit, if expected == Outcome::NotChecked && profile == Profile::Release { 3 } else { 0 });
+            for (_, case) in TESTS {
+                assert_eq!(outcome(&r, "O-TC-RUN", case).0, expected);
+            }
+        }
+    };
+    for host in [Some("windows"), None, Some("unknown")] {
+        for path in
+            [r"C:\old\tools\verify.sh::$DATA", r"\\?\C:\old\tools\verify.sh::$DATA", r"\\server\share\tools\Verify.SH::$data", "tools/verify.sh::$DATA", "tools/verify.sh:stream"]
+        {
+            check(host, path, Outcome::NotChecked);
+        }
+        check(host, "other/verify.sh::$DATA", Outcome::Satisfied);
+    }
+    for host in ["linux", "macos", "ios"] {
+        check(Some(host), "tools/verify.sh::$DATA", Outcome::Satisfied);
+    }
+}
+
+/// BF-TRACE-021 V22–V24. Layout does not affect data. Whitespace inside
+/// the decoded value can be part of the specified test input or output.
+#[test]
+fn versions_preserve_whitespace_in_data_including_nested_values() {
+    let body = records_on("monarch");
+    let digest = |expected: &str| {
+        let text = body.replacen("expected: e", &format!("expected: {expected}"), 1);
+        let d = project(&toml_with("", ""), &[("r/records.yaml", &text)]);
+        versions(&d)
+    };
+    let null = digest("{stdout: null}");
+    let text = digest(r#"{stdout: "null"}"#);
+    assert_ne!(null, text);
+    assert_eq!(text, digest("{stdout: !!str null}"));
+    assert_eq!(null, digest("{stdout: !!null 'null'}"));
+    let plain = digest("{ stdout: SAFE }");
+    assert_eq!(plain, digest(r#"{stdout: "SAFE"}"#));
+    assert_eq!(plain, digest("{stdout: 'SAFE'} # comment"));
+    let mut distinct = std::collections::BTreeSet::new();
+    for payload in ["SAFE", " SAFE", "SAFE ", "SAFE\\n", "SAFE\\r\\n", "SAFE\\t", "\\tSAFE", "SAFE\\u00a0"] {
+        let v = digest(&format!(r#"{{stdout: "{payload}"}}"#));
+        assert!(distinct.insert(v.case_versions["TC-1N"].clone()), "{payload:?}");
+        assert_eq!(v.case_versions["TC-1R"], plain.case_versions["TC-1R"]);
+        assert_eq!(v.procedure_versions, plain.procedure_versions);
+    }
+    assert_eq!(digest(r#"{stdout: "SAFE\n"}"#), digest(r#"{stdout: "SAFE\x0a"}"#));
+}
+
+/// BF-TRACE-019/021/027, T06. Only the syntax around a scalar is layout.
+/// A run collected against the old declaration and a run collected after
+/// the edit must both withhold credit, for different reasons.
+#[test]
+fn exact_execution_identity_survives_yaml_and_toml() {
+    for implicit in [false, true] {
+        let (d, file, token, id) = if implicit {
+            (implicit_project("monarch", "", ""), "butterfly.toml", "\"t::tc-1n\"", "TP-VERIFY")
+        } else {
+            (project_on("monarch", "", ""), "r/records.yaml", "t::tc-1n", "TP-1")
+        };
+        let original = std::fs::read_to_string(d.join(file)).unwrap();
+        let before = versions(&d);
+        let mut ev = evidence(&d);
+        for name in [" t::tc-1n", "t::tc-1n\n", "t::tc-1n\u{a0}", "\tt::tc-1n"] {
+            put(&d, file, &original.replace(token, &json!(name).to_string()));
+            let after = versions(&d);
+            assert_ne!(before.procedure_versions[id], after.procedure_versions[id], "{file} {name:?}");
+            assert_eq!(before.case_versions, after.case_versions);
+            for (recorded, code) in [(&before, "TR-C-02"), (&after, "TR-R-06")] {
+                monarch_stating(&mut ev, monarch_passing(), Some(0), Some(recorded));
+                for profile in [Profile::Development, Profile::Release] {
+                    let r = checked(&d, profile, &ev);
+                    assert_eq!(r.exit, 3);
+                    assert_eq!(outcome(&r, "O-TC-RUN", "TC-1N").0, Outcome::Gap);
+                    assert_eq!(outcome(&r, "O-TP-RUN", id).0, Outcome::Gap);
+                    assert!(!said(&r, code).is_empty());
+                    assert!(!said(&r, "TR-U-04").is_empty());
+                }
+            }
+        }
+        let name = "test with spaces";
+        put(&d, file, &original.replace(token, &json!(name).to_string()));
+        let mut tests = monarch_passing();
+        tests[0]["id"] = json!(name);
+        monarch_stating(&mut ev, tests, Some(0), Some(&versions(&d)));
+        assert_eq!(checked(&d, Profile::Release, &ev).exit, 0);
+    }
+}
+
+/// BF-TRACE-025, T20. Accepting waivers does not relax the identity check.
+#[test]
+fn exact_waiver_identity_keeps_a_near_miss_failed() {
+    let d = project_on("monarch", "", ACCEPT_WAIVERS);
+    let mut ev = evidence(&d);
+    let mut tests = monarch_passing();
+    tests[0]["status"] = json!("fail");
+    monarch_stating(&mut ev, tests, Some(0), Some(&versions(&d)));
+    let tr = ev.test_results.as_mut().unwrap();
+    tr.verdict = "fail".into();
+    tr.unexplained = 1;
+    let valid = json!({"id":"W-1", "execution":{"run":tr.sha256, "adapter":"monarch", "test":"t::tc-1n"},
+                       "cases":["TC-1N"],"problem_report":"PR-1","approved_by":"QA","date":"2026-12-17"});
+    for key in ["/execution/run", "/execution/adapter", "/execution/test", "/cases/0"] {
+        for extra in ["", "\n", " ", "\t", "\u{a0}"] {
+            let mut w = valid.clone();
+            let field = w.pointer_mut(key).unwrap();
+            *field = json!(format!("{}{extra}", field.as_str().unwrap()));
+            put(&d, "waivers.yaml", &json!([w]).to_string());
+            let r = checked(&d, Profile::Release, &ev);
+            let accepted = extra.is_empty();
+            let want = if accepted { Outcome::Declared } else { Outcome::Gap };
+            assert_eq!(outcome(&r, "O-TC-RUN", "TC-1N").0, want, "{key} {extra:?}");
+            assert_eq!(outcome(&r, "O-TP-RUN", "TP-1").0, want);
+            assert_eq!(execution(&r, "t::tc-1n").ended, Ended::Fail);
+            assert_eq!(said(&r, "TR-R-07").len(), usize::from(!accepted && key != "/cases/0"));
+            assert_eq!(said(&r, "TR-L-08").len(), usize::from(!accepted && key != "/execution/run"));
+            assert_eq!(r.exit, if accepted { 0 } else { 3 });
+        }
+    }
+}
+
+/// BF-TRACE-027, X03. Equal digests and common path prefixes cannot
+/// identify a conflict. Even two equal ends can hide a different middle.
+#[test]
+fn long_script_conflicts_are_distinct_before_display() {
+    let d = implicit_project("monarch", "", "");
+    let mut ev = evidence(&d);
+    monarch_stating(&mut ev, monarch_passing(), Some(0), Some(&versions(&d)));
+    for tail in [String::new(), "a/".repeat(120)] {
+        let input =
+            |tag: &str| butterfly_model::monarch::Input { path: format!("/{}{tag}/{tail}tools/verify.sh", "a/".repeat(120)), role: "artifact".into(), sha256: OTHER.into() };
+        let (a, b) = (input("first-build"), input("second-build"));
+        let mut reasons = Vec::new();
+        for order in [[&a, &b, &a], [&b, &a, &b]] {
+            let tr = ev.test_results.as_mut().unwrap();
+            tr.inputs.truncate(1);
+            tr.inputs.extend(order.into_iter().cloned());
+            let r = checked(&d, Profile::Release, &ev);
+            let (state, reason) = outcome(&r, "O-TC-RUN", "TC-1N");
+            assert_eq!((r.exit, state), (3, Outcome::NotChecked));
+            assert_eq!(reason.matches("which may be").count(), 2, "{reason}");
+            let labels: Vec<_> = reason.split(" read ").skip(1).map(|p| p.split_once(", which may be").unwrap().0).collect();
+            assert_ne!(labels[0], labels[1]);
+            assert!(labels.iter().all(|l| l.chars().count() <= 200 && l.ends_with("tools/verify.sh")));
+            if tail.is_empty() {
+                assert!(labels[0].contains("first-build") && labels[1].contains("second-build"));
+            }
+            reasons.push(reason.to_owned());
+        }
+        assert_eq!(reasons[0], reasons[1]);
+    }
+}
+
+/// BF-TRACE-027, Z03. Two distinct observations of one path must have
+/// distinguishable labels, even when only the last SHA-256 digit differs.
+#[test]
+fn script_conflicts_distinguish_digests_sharing_a_prefix() {
+    let d = implicit_project("monarch", "", "");
+    let mut ev = evidence(&d);
+    monarch_stating(&mut ev, monarch_passing(), Some(0), Some(&versions(&d)));
+    let now = sha(&std::fs::read_to_string(d.join("tools/verify.sh")).unwrap());
+    let first = format!("{}1", "0".repeat(63));
+    let second = format!("{}2", "0".repeat(63));
+    for (path, state) in [("/other/tools/verify.sh", Outcome::NotChecked), ("tools/verify.sh", Outcome::Gap)] {
+        let input = |digest: &str| butterfly_model::monarch::Input { path: path.into(), role: "artifact".into(), sha256: digest.into() };
+        let (a, b) = (input(&first), input(&second));
+        for (profile, exit) in [(Profile::Development, if state == Outcome::Gap { 3 } else { 0 }), (Profile::Release, 3)] {
+            let mut prior = None;
+            for order in [[&a, &b, &a], [&b, &a, &b]] {
+                let inputs = &mut ev.test_results.as_mut().unwrap().inputs;
+                inputs.truncate(1);
+                inputs.extend(order.into_iter().cloned());
+                let report = checked(&d, profile, &ev);
+                let (actual, reason) = outcome(&report, "O-TC-RUN", "TC-1N");
+                assert_eq!((actual, report.exit), (state, exit));
+                let comparisons: Vec<_> = reason.split(" then, ").collect();
+                assert_eq!(comparisons.len(), 3, "{reason}");
+                for (i, digest) in [&first, &second].into_iter().enumerate() {
+                    assert!(comparisons[i].ends_with(&format!("({digest}")), "{reason}");
+                    assert!(comparisons[i + 1].starts_with(&format!("{} now)", &now[..12])), "{reason}");
+                }
+                if let Some(previous) = prior.replace(reason.to_owned()) {
+                    assert_eq!(previous, reason);
+                }
+            }
+        }
+    }
+}
+
+/// Even a single stale input must be distinguishable from the current script.
+#[test]
+fn script_label_includes_the_first_difference_from_the_current_digest() {
+    let d = implicit_project("monarch", "", "");
+    let mut ev = evidence(&d);
+    monarch_stating(&mut ev, monarch_passing(), Some(0), Some(&versions(&d)));
+    let now = sha(&std::fs::read_to_string(d.join("tools/verify.sh")).unwrap());
+    let mut then = now.clone();
+    then.replace_range(12..13, if &now[12..13] == "0" { "1" } else { "0" });
+    ev.test_results.as_mut().unwrap().inputs.push(butterfly_model::monarch::Input { path: "tools/verify.sh".into(), role: "artifact".into(), sha256: then.clone() });
+    let report = checked(&d, Profile::Development, &ev);
+    let (state, reason) = outcome(&report, "O-TC-RUN", "TC-1N");
+    assert_eq!((state, report.exit), (Outcome::Gap, 3));
+    assert!(reason.contains(&format!("({} then, {} now)", &then[..13], &now[..13])), "{reason}");
+}
+
+/// BF-TRACE-025. A malformed or out-of-scope member cannot leave a
+/// smaller, valid-looking authorization. A separate approval still stands.
+#[test]
+fn waivers_are_atomic_and_collisions_have_no_winner() {
+    let body = records_on("generic");
+    let cfg = toml_with("", &format!("{GENERIC}\n{ACCEPT_WAIVERS}")).replace("waivers.yaml", "waivers*.yaml");
+    let w = |id: &str, cases: &[&str]| waiver(id, "r1", "generic", "t::tc-1n", cases);
+    let valid = w("W-1", &["TC-1N"]);
+    let run = |first: &str, second: &str| {
+        let d = project(&cfg, &[("r/records.yaml", &body), ("waivers.yaml", first), ("waivers2.yaml", second)]);
+        generic(&d, "all", &[rec("t::tc-1n", 1, "fail")]);
+        checked(&d, Profile::Release, &evidence(&d))
+    };
+    for (member, code) in [("null", "TR-I-03"), ("[]", "TR-I-03"), ("TC-1R", "TR-L-08"), ("unknown", "TR-L-08")] {
+        let r = run(&w("W-1", &["TC-1N", member]), "[]");
+        assert!(!said(&r, code).is_empty());
+        assert_eq!(outcome(&r, "O-TC-RUN", "TC-1N").0, Outcome::Gap);
+        assert_eq!(outcome(&r, "O-TP-RUN", "TP-1").0, Outcome::Gap);
+        assert!(execution(&r, "t::tc-1n").waiver_ids.is_empty());
+    }
+    let broken = valid.replace("  approved_by: the QA lead\n", "").replace("id: W-1", r#"id: "W-\u0031""#);
+    for (a, b) in [(&valid, &broken), (&broken, &valid), (&valid, &valid)] {
+        let r = run(a, b);
+        assert_eq!(r.exit, 3);
+        assert!(!said(&r, "TR-I-01").is_empty());
+        assert_eq!(outcome(&r, "O-TC-RUN", "TC-1N").0, Outcome::Gap);
+        assert!(execution(&r, "t::tc-1n").waived.is_empty());
+        let r = run(&format!("{a}{}", w("OK", &["TC-1N"])), b);
+        assert_eq!(r.exit, 3);
+        assert_eq!(outcome(&r, "O-TC-RUN", "TC-1N"), (Outcome::Declared, "waived: OK"));
+        assert_eq!(outcome(&r, "O-TP-RUN", "TP-1"), (Outcome::Declared, "waived: OK"));
+        assert_eq!(execution(&r, "t::tc-1n").waived["TC-1N"], "OK");
+    }
+}
+
+#[test]
+fn opaque_approvals_intersect_each_use_of_a_shared_test() {
+    let body = format!(
+        "{}{}{}",
+        the_requirements(),
+        the_cases(),
+        procs(&[tp_on("TP-1", "approved", "generic", &[("t::h", &["TC-1N"]), ("t::l", &["TC-2N", "TC-2R"])]), tp_on("TP-2", "approved", "generic", &[("t::h", &["TC-1R"])])])
+    );
+    let run = |ids: &[(&str, &[&str])]| {
+        let all: String = ids.iter().map(|(id, cases)| waiver(&json!(id).to_string(), "r1", "generic", "t::h", cases)).collect();
+        let d = project(&toml_with("", &format!("{GENERIC}\n{ACCEPT_WAIVERS}")), &[("r/records.yaml", &body), ("waivers.yaml", &all)]);
+        put(&d, "out/results.jsonl", &jsonl(&[header(&d, "r1", "all"), rec("t::h", 1, "fail"), rec("t::l", 1, "pass")]));
+        checked(&d, Profile::Release, &evidence(&d))
+    };
+    let both: &[&str] = &["TC-1R", "TC-1N"];
+    let r = run(&[("A, B", both)]);
+    assert_eq!(r.exit, 0, "{}", check::render(&r));
+    for id in ["TP-1", "TP-2"] {
+        assert_eq!(outcome(&r, "O-TP-RUN", id), (Outcome::Declared, "waived: \"A, B\""));
+    }
+    for x in r.executions.iter().filter(|x| x.test == "t::h") {
+        assert_eq!(x.waiver_ids.len(), 1);
+        assert!(x.waiver_ids[&x.cases[0]].contains("A, B"));
+    }
+    let r = run(&[("B", both), ("A", both)]);
+    assert_eq!(outcome(&r, "O-TP-RUN", "TP-1").1, "waived: A, B");
+    let r = run(&[("A, B", &["TC-1R"])]);
+    assert_eq!(outcome(&r, "O-TP-RUN", "TP-1").0, Outcome::Gap);
+    assert_eq!(outcome(&r, "O-TP-RUN", "TP-2").0, Outcome::Declared);
+    let r = run(&[("A, B", &["TC-1R", "TC-1N", "unknown"])]);
+    assert_eq!(r.exit, 3);
+    for id in ["TP-1", "TP-2"] {
+        assert_eq!(outcome(&r, "O-TP-RUN", id).0, Outcome::Gap);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn harmless_dots_keep_the_script_version_but_never_normalize_a_parent() {
+    let d = implicit_project("monarch", "", "");
+    let mut ev = evidence(&d);
+    let before = versions(&d);
+    monarch_stating(&mut ev, monarch_passing(), Some(0), Some(&before));
+    let cfg = std::fs::read_to_string(d.join("butterfly.toml")).unwrap();
+    for name in ["./tools/verify.sh", "././tools/verify.sh", ".//tools//./verify.sh", "tools/../tools/verify.sh"] {
+        put(&d, "butterfly.toml", &cfg.replace("tools/verify.sh", name));
+        assert_eq!(versions(&d), before);
+        let r = checked(&d, Profile::Release, &ev);
+        assert_eq!(outcome(&r, "O-TP-RUN", "TP-VERIFY").0, if name.contains("..") { Outcome::NotChecked } else { Outcome::Satisfied }, "{name}");
+    }
 }

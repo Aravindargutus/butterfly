@@ -198,7 +198,7 @@ fn report(cfg: &Config, profile: Profile, set: records::Set, evidence: &dyn Evid
         edges,
         runs: decided.runs,
         executions: decided.executions,
-        waivers: set.waivers.clone(),
+        waivers: set.waivers.iter().filter(|w| !set.duplicate_waivers.contains(&w.id)).cloned().collect(),
         obligations: rows,
         counts,
         errors,

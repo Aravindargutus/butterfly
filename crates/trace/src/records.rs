@@ -135,6 +135,10 @@ pub struct ImplicitScript {
     /// Its SHA-256, when it could be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// Local corroboration only. Neither location nor link topology is a
+    /// new field in the procedure digest or in saved trace data.
+    #[serde(skip)]
+    pub(crate) location: crate::script::Location,
 }
 
 /// An approved waiver of a failed execution (§8.3).
@@ -172,6 +176,9 @@ pub struct Set {
     pub findings: Vec<Finding>,
     /// The waiver register (§8.3).
     pub waivers: Vec<Waiver>,
+    // Retain readable entries for link diagnostics, but grant no
+    // authority to any occurrence of a duplicated identifier.
+    pub(crate) duplicate_waivers: BTreeSet<String>,
     index: HashMap<String, usize>,
 }
 
@@ -199,6 +206,7 @@ pub fn load_observed(cfg: &Config, profile: Profile, observe: &mut dyn FnMut(cra
     // letter case on a case-insensitive disk) is read once: identified by the
     // object read, and taken as named whole if any glob names it so.
     let mut files: BTreeMap<(u64, u64), crate::glob::Found> = BTreeMap::new();
+    let mut waiver_origins = BTreeMap::new();
     let mut waiver_files: BTreeSet<(u64, u64)> = BTreeSet::new();
     for FileGroup { name, globs, required } in &cfg.files {
         for g in globs {
@@ -223,7 +231,7 @@ pub fn load_observed(cfg: &Config, profile: Profile, observe: &mut dyn FnMut(cra
             if name == WAIVERS {
                 for f in found {
                     if waiver_files.insert(f.id) {
-                        read_waivers(&f.path, f.text, &mut set);
+                        read_waivers(&f.path, f.text, &mut set, &mut waiver_origins);
                     }
                 }
                 continue;
@@ -252,13 +260,14 @@ fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-/// A value written one way whatever its layout: scalars trimmed, a
-/// mapping's keys in order, a list in the order written.
+/// The YAML parser has removed layout and decoded escapes and block
+/// chomping. Preserve every character left in data, including nested
+/// strings. Order mapping keys, and keep list order as written.
 fn canonical(n: Option<&Node>, out: &mut String) {
     let quoted = |s: &str| serde_json::to_string(s).unwrap_or_default();
     match n.map(|n| &n.value) {
         None | Some(Value::Null) => out.push_str("null"),
-        Some(Value::Text(t)) => out.push_str(&quoted(t.trim())),
+        Some(Value::Text(t)) => out.push_str(&quoted(t)),
         Some(Value::List(items)) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
@@ -360,12 +369,18 @@ fn implicit_procedure(cfg: &Config, limits: &Limits, set: &mut Set) {
     if imp.implements.is_empty() {
         f("TR-I-03", format!("{what} {id}: `implements` is required: the test cases this procedure was developed from"));
     }
+    if imp.implements.iter().any(|id| id.trim().is_empty()) {
+        f("TR-I-03", format!("{what} {id}: blank case ID in implements"));
+    }
     if imp.executes.is_empty() {
         f("TR-I-03", format!("{what} {id}: `executes` is required: the tests it runs, each with the cases it exercises"));
     }
     for e in &imp.executes {
         if e.test.trim().is_empty() {
             f("TR-I-03", format!("{what} {id}: each `executes` entry names its test as `test = {{ adapter, id }}`"));
+        }
+        if e.cases.iter().any(|id| id.trim().is_empty()) {
+            f("TR-I-03", format!("{what} {id}: blank case ID in executes[].cases for {}", e.test));
         }
         if e.cases.is_empty() {
             f("TR-I-03", format!("{what} {id}: each `executes` entry lists the cases it exercises in `cases`"));
@@ -374,25 +389,27 @@ fn implicit_procedure(cfg: &Config, limits: &Limits, set: &mut Set) {
             f("TR-I-13", format!("{what} {id}: adapter {:?} is not one of {}", e.adapter, crate::results::ADAPTERS.join(", ")));
         }
     }
-    let script = match limits::read_bounded(&cfg.root.join(&imp.script), limits::Kind::Auxiliary, limits) {
+    let at = cfg.root.join(&imp.script);
+    let script = match limits::read_bounded(&at, limits::Kind::Auxiliary, limits) {
         Ok(bytes) => Some(sha(&bytes)),
         Err(e) => {
             f("TR-I-12", format!("{what} {id}: its script {} cannot be read, so the procedure has no version: {e}", imp.script));
             None
         }
     };
+    let location = crate::script::Location::inspect(&cfg.root, &imp.script);
     if let Some(&first) = set.index.get(id) {
         let r = &set.records[first];
         let (at, line) = (r.file.clone(), r.line);
         f("TR-I-01", format!("{id} is defined twice: first at {at}:{line}; {what} is not read"));
         return;
     }
-    let refs = |ids: &[String]| ids.iter().map(|i| Ref { id: i.trim().to_string(), line: 1 }).collect::<Vec<_>>();
+    let refs = |ids: &[String]| ids.iter().map(|i| Ref { id: i.clone(), line: 1 }).collect::<Vec<_>>();
     let implements = refs(&imp.implements);
     let executes: Vec<Execute> = imp
         .executes
         .iter()
-        .map(|e| Execute { adapter: Some(e.adapter.clone()), test: Some(e.test.trim().to_string()).filter(|t| !t.is_empty()), cases: refs(&e.cases), line: 1 })
+        .map(|e| Execute { adapter: Some(e.adapter.clone()), test: (!e.test.trim().is_empty()).then(|| e.test.clone()), cases: refs(&e.cases), line: 1 })
         .collect();
     let version =
         script.as_ref().map(|digest| sha(format!("implicit test procedure\n{}\nscript={digest}\n{}", quoted(id), linked("implements", &implements, Some(&executes))).as_bytes()));
@@ -417,14 +434,14 @@ fn implicit_procedure(cfg: &Config, limits: &Limits, set: &mut Set) {
         code_claims: Vec::new(),
         test_claims: Vec::new(),
         version,
-        implicit: Some(ImplicitScript { script: imp.script.clone(), sha256: script }),
+        implicit: Some(ImplicitScript { script: imp.script.clone(), sha256: script, location }),
     });
 }
 
 /// A waiver register (§8.3): a list of waivers, or a mapping whose
 /// `waivers` key holds one. A waiver that lacks a field is not read, and
 /// neither is a key a register does not have: both say so.
-fn read_waivers(rel: &str, text: Result<String, String>, set: &mut Set) {
+fn read_waivers(rel: &str, text: Result<String, String>, set: &mut Set, origins: &mut BTreeMap<String, (String, usize)>) {
     let docs = match text.and_then(|t| yaml::parse(&t, rel)) {
         Ok(d) => d,
         Err(e) => return set.findings.push(Finding::error("TR-I-12", e).in_file(rel)),
@@ -439,7 +456,6 @@ fn read_waivers(rel: &str, text: Result<String, String>, set: &mut Set) {
                 }
                 match doc.get(WAIVERS).map(|w| &w.value) {
                     Some(Value::List(items)) => items.as_slice(),
-                    Some(Value::Null) => &[],
                     _ => {
                         set.findings.push(
                             Finding::error("TR-I-12", format!("{rel}: a waiver register is a list of waivers, or a mapping whose `waivers` key holds one")).at(rel, doc.line),
@@ -454,12 +470,20 @@ fn read_waivers(rel: &str, text: Result<String, String>, set: &mut Set) {
             }
         };
         for (n, item) in items.iter().enumerate() {
-            let Some(id) = item.get("id").and_then(Node::text).map(str::to_string) else {
+            let Some(id) = item.get("id").and_then(Node::untrimmed).map(str::to_string) else {
                 set.findings.push(Finding::error("TR-I-03", format!("waiver {} has no `id`", n + 1)).at(rel, item.line));
                 continue;
             };
+            // A malformed second record must still invalidate the first.
+            if let Some((file, line)) = origins.get(&id) {
+                set.duplicate_waivers.insert(id.clone());
+                set.findings.push(Finding::error("TR-I-01", format!("waiver {id} is defined twice: first at {file}:{line}; no occurrence applies")).on(&id).at(rel, item.line));
+            } else {
+                origins.insert(id.clone(), (rel.to_owned(), item.line));
+            }
             let execution = item.get("execution");
-            let field = |from: Option<&Node>, name: &str| from.and_then(|f| f.get(name)).and_then(Node::text).map(str::to_string);
+            let identity = |name: &str| execution.and_then(|e| e.get(name)).and_then(Node::untrimmed).map(str::to_string);
+            let field = |name: &str| item.get(name).and_then(Node::text).map(str::to_string);
             let mut missing: Vec<&str> = Vec::new();
             let mut take = |value: Option<String>, name: &'static str| {
                 if value.is_none() {
@@ -467,12 +491,12 @@ fn read_waivers(rel: &str, text: Result<String, String>, set: &mut Set) {
                 }
                 value.unwrap_or_default()
             };
-            let run = take(field(execution, "run"), "execution.run");
-            let adapter = take(field(execution, "adapter"), "execution.adapter");
-            let test = take(field(execution, "test"), "execution.test");
-            let problem_report = take(field(Some(item), "problem_report"), "problem_report");
-            let approved_by = take(field(Some(item), "approved_by"), "approved_by");
-            let date = take(field(Some(item), "date"), "date");
+            let run = take(identity("run"), "execution.run");
+            let adapter = take(identity("adapter"), "execution.adapter");
+            let test = take(identity("test"), "execution.test");
+            let problem_report = take(field("problem_report"), "problem_report");
+            let approved_by = take(field("approved_by"), "approved_by");
+            let date = take(field("date"), "date");
             // each case once, as first written
             let mut cases = refs(item.get("cases")).unwrap_or_default();
             let mut seen = BTreeSet::new();
@@ -482,12 +506,6 @@ fn read_waivers(rel: &str, text: Result<String, String>, set: &mut Set) {
             }
             if !missing.is_empty() {
                 set.findings.push(Finding::error("TR-I-03", format!("waiver {id} is not read: it lacks {}", missing.join(", "))).on(&id).at(rel, item.line));
-                continue;
-            }
-            if let Some(first) = set.waivers.iter().find(|w| w.id == id) {
-                set.findings.push(
-                    Finding::error("TR-I-01", format!("waiver {id} is defined twice: first at {}:{}; this one is not read", first.file, first.line)).on(&id).at(rel, item.line),
-                );
                 continue;
             }
             set.waivers.push(Waiver { id, run, adapter, test, cases, problem_report, approved_by, date, file: rel.to_string(), line: item.line });
@@ -563,8 +581,8 @@ fn refs(node: Option<&Node>) -> Result<Vec<Ref>, usize> {
     match &n.value {
         Value::Null => Ok(Vec::new()),
         Value::Text(s) if s.trim().is_empty() => Ok(Vec::new()),
-        Value::Text(s) => Ok(vec![Ref { id: s.trim().to_string(), line: n.line }]),
-        Value::List(items) => items.iter().filter(|i| !matches!(i.value, Value::Null)).map(|i| i.text().map(|t| Ref { id: t.to_string(), line: i.line }).ok_or(i.line)).collect(),
+        Value::Text(s) => Ok(vec![Ref { id: s.clone(), line: n.line }]),
+        Value::List(items) => items.iter().map(|i| i.untrimmed().map(|t| Ref { id: t.to_string(), line: i.line }).ok_or(i.line)).collect(),
         Value::Map(_) => Err(n.line),
     }
 }
@@ -574,7 +592,7 @@ fn read_record(cfg: &Config, family: Family, rel: &str, n: usize, item: &Node, o
         out.push(Finding::error("TR-I-12", format!("entry {n} is {}, not a record", item.kind())).at(rel, item.line));
         return None;
     }
-    let Some(id) = item.get("id").and_then(Node::text).map(str::to_string) else {
+    let Some(id) = item.get("id").and_then(Node::untrimmed).map(str::to_string) else {
         out.push(Finding::error("TR-I-03", format!("entry {n} has no `id`, so nothing can link to it or report against it")).at(rel, item.line));
         return None;
     };
@@ -704,7 +722,9 @@ fn read_record(cfg: &Config, family: Family, rel: &str, n: usize, item: &Node, o
     }
     let verifies = link("verifies", item.get("verifies"), &mut f);
     let implements = link("implements", item.get("implements"), &mut f);
-    let as_text = |v: Vec<Ref>| v.into_iter().map(|r| r.id).collect::<Vec<_>>();
+    // Retain the existing treatment of free-form claims and method names.
+    // IDs and links instead use the same exact strings for hashing and lookup.
+    let as_text = |v: Vec<Ref>| v.into_iter().map(|r| r.id.trim().to_owned()).collect::<Vec<_>>();
     let code_claims = as_text(link("traceability.code", trace.and_then(|t| t.get("code")), &mut f));
     let test_claims = as_text(link("traceability.tests", trace.and_then(|t| t.get("tests")), &mut f));
     let mut executes = Vec::new();
@@ -721,8 +741,8 @@ fn read_record(cfg: &Config, family: Family, rel: &str, n: usize, item: &Node, o
                         }
                     };
                     executes.push(Execute {
-                        adapter: test.and_then(|t| t.get("adapter")).and_then(Node::text).map(str::to_string),
-                        test: test.and_then(|t| t.get("id")).and_then(Node::text).map(str::to_string),
+                        adapter: test.and_then(|t| t.get("adapter")).and_then(Node::untrimmed).map(str::to_string),
+                        test: test.and_then(|t| t.get("id")).and_then(Node::untrimmed).map(str::to_string),
                         cases,
                         line: e.line,
                     });

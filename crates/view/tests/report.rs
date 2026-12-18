@@ -217,6 +217,7 @@ fn report_sections_are_numbered_consecutively() {
         sha256: "0".repeat(64),
         monarch_version: "0.1.0".into(),
         mode: "development".into(),
+        host_os: None,
         executable_path: "/work/t".into(),
         executable_sha256: "a".repeat(64),
         execution: None,
@@ -237,6 +238,8 @@ fn report_sections_are_numbered_consecutively() {
         unexplained: 0,
         binding: None,
         coverage_profiles: None,
+        retries: None,
+        trace_versions: None,
     });
     let mut no_image = full.clone();
     no_image.image = None;
