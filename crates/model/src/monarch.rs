@@ -11,6 +11,7 @@
 //! Monarch run by the results file's digest.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// The only results format Butterfly reads.
 pub const MONARCH_SCHEMA: &str = "monarch-result/1";
@@ -383,6 +384,13 @@ pub struct TestResults {
     pub monarch_version: String,
     /// `development` or `formal`.
     pub mode: String,
+    /// The operating system of the host Monarch ran on, as its header
+    /// states it (`macos`, `linux`, `windows`): how the paths it records are
+    /// spelt -- on Windows a `\` separates as `/` does, and elsewhere it is
+    /// a byte of a name (BF-TRACE-027). Absent from evidence written before
+    /// Butterfly kept it, whose paths are read both ways.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_os: Option<String>,
     /// The test executable, or on a target run the target image, that Monarch
     /// identified the run by.
     pub executable_path: String,
@@ -432,6 +440,103 @@ pub struct TestResults {
     /// the summary's counts (Monarch TOR §28).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_profiles: Option<CoverageProfiles>,
+    /// How often the run executes a test again after it did not pass, as the
+    /// header states it: Monarch executes each test at most once and states
+    /// 0 (Monarch TOR-MON-311). Absent from results written before Monarch
+    /// stated it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u64>,
+    /// The versions of the trace records the run was given
+    /// (`--trace-versions`), copied into its header as given (Monarch
+    /// TOR-MON-312, 313). Monarch computes and compares none of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_versions: Option<TraceVersions>,
+}
+
+/// The versions of the trace records a Monarch run was given: each test
+/// case's and procedure's identifier and SHA-256, as
+/// `butterfly trace digests --json` prints them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceVersions {
+    /// Whatever the file said its format was: copied, and not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    /// Each identifier once, in a saved file as in Monarch's
+    /// ([`once`]).
+    pub case_versions: BTreeMap<String, String>,
+    pub procedure_versions: BTreeMap<String, String>,
+}
+
+// A derived struct alone also accepts a positional JSON array. Require
+// an object just as at ingest, and preserve duplicate keys for 'once'.
+impl<'de> Deserialize<'de> for TraceVersions {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'de> serde::de::Visitor<'de> for Object {
+            type Value = TraceVersions;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a traceVersions object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                struct Fields {
+                    schema: Option<String>,
+                    #[serde(deserialize_with = "once")]
+                    case_versions: BTreeMap<String, String>,
+                    #[serde(deserialize_with = "once")]
+                    procedure_versions: BTreeMap<String, String>,
+                }
+                let fields = Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(TraceVersions { schema: fields.schema, case_versions: fields.case_versions, procedure_versions: fields.procedure_versions })
+            }
+        }
+        d.deserialize_map(Object)
+    }
+}
+
+/// A map of identifiers and versions that gives each identifier once. A
+/// saved file that gives one twice is not one Butterfly wrote from a run --
+/// Monarch's results give each once, and ingest refuses them otherwise --
+/// and keeping either value would make the run's credit turn on which came
+/// last (the review of aafc715): the file is refused before any obligation
+/// is decided, whatever the two values are.
+fn once<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+    struct Once;
+    impl<'de> serde::de::Visitor<'de> for Once {
+        type Value = BTreeMap<String, String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a map of identifiers and SHA-256 digests")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some((id, version)) = map.next_entry::<String, String>()? {
+                if out.insert(id.clone(), version).is_some() {
+                    return Err(serde::de::Error::custom(format!("the identifier {id:?} is given twice")));
+                }
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_map(Once)
+}
+
+impl TraceVersions {
+    /// Monarch refuses a versions file with an empty identifier or a digest
+    /// that is not 64 lowercase hexadecimal digits (its TOR-MON-314), so
+    /// versions that break these are not ones it copied.
+    pub fn check(&self) -> Result<(), String> {
+        for (what, map) in [("caseVersions", &self.case_versions), ("procedureVersions", &self.procedure_versions)] {
+            if map.contains_key("") {
+                return Err(format!("{what}: an identifier is empty"));
+            }
+            if let Some((id, _)) = map.iter().find(|(_, d)| !is_sha256(d)) {
+                return Err(format!("{what}: the version of {id:?} is not a SHA-256 digest"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A commit identifier as Monarch records one: 7 to 64 lowercase hex digits.
@@ -599,6 +704,16 @@ impl TestResults {
         if let Some(i) = self.inputs.iter().find(|i| !is_sha256(&i.sha256)) {
             return Err(format!("inputs: {} ({}) has no SHA-256 digest", i.path, i.role));
         }
+        if let Some(v) = &self.trace_versions {
+            v.check().map_err(|e| format!("traceVersions: {e}"))?;
+        }
+        // Monarch copies the versions from the one file it records with the
+        // role trace_versions: the copy and that input come together.
+        match (&self.trace_versions, self.inputs.iter().filter(|i| i.role == "trace_versions").count()) {
+            (None, 0) | (Some(_), 1) => {}
+            (None, n) => return Err(format!("inputs: {n} of role trace_versions, and no traceVersions")),
+            (Some(_), n) => return Err(format!("traceVersions: recorded with {n} inputs of role trace_versions, not one")),
+        }
 
         // Monarch's verdict is `pass` exactly when tests ran and all passed.
         let all_passed = !self.tests.is_empty() && self.tests.iter().all(|t| t.status == TestStatus::Pass);
@@ -727,6 +842,7 @@ mod tests {
             sha256: "0".repeat(64),
             monarch_version: "0.1.0".into(),
             mode: "development".into(),
+            host_os: None,
             executable_path: "/work/t".into(),
             executable_sha256: "a".repeat(64),
             execution: None,
@@ -747,6 +863,8 @@ mod tests {
             unexplained: 0,
             binding: None,
             coverage_profiles: None,
+            retries: None,
+            trace_versions: None,
         }
     }
 
@@ -832,5 +950,36 @@ mod tests {
         let t: TestResult = serde_json::from_value(row(serde_json::json!({"explanation": "PR-12", "reviewer": "QA", "date": "2026-11-27"}))).unwrap();
         assert!(!t.disposition.unwrap().legacy);
         assert!(serde_json::from_value::<TestResult>(row(serde_json::json!(7))).is_err());
+    }
+
+    /// The review of aafc715: saved results that give a case's or a
+    /// procedure's version twice are refused as they are read, whichever of
+    /// two values comes last and when the two are the same; given once each,
+    /// the same file is read, and in any order.
+    #[test]
+    fn a_version_given_twice_in_saved_results_is_refused() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let mut tr = results(None, None);
+        tr.trace_versions = Some(TraceVersions {
+            schema: None,
+            case_versions: [("TC-1".to_string(), a.clone()), ("TC-2".to_string(), b.clone())].into(),
+            procedure_versions: [("TP-1".to_string(), a.clone())].into(),
+        });
+        let text = serde_json::to_string(&tr).unwrap();
+        let read = |text: &str| serde_json::from_str::<TestResults>(text);
+        assert_eq!(read(&text).unwrap(), tr, "each identifier once");
+        for (id, now) in [("TC-1", &a), ("TP-1", &a)] {
+            let once = format!("\"{id}\":\"{now}\"");
+            assert_eq!(text.matches(&once).count(), 1, "{once}");
+            for (first, last) in [(&b, now), (now, &b), (now, now)] {
+                let twice = text.replace(&once, &format!("\"{id}\":\"{first}\",\"{id}\":\"{last}\""));
+                let e = read(&twice).unwrap_err().to_string();
+                assert!(e.starts_with(&format!("the identifier \"{id}\" is given twice at line 1 column ")), "{id} {first} {last}: {e}");
+            }
+        }
+        // the same identifiers in another order are the same versions
+        let swapped = text.replace(&format!("\"TC-1\":\"{a}\",\"TC-2\":\"{b}\""), &format!("\"TC-2\":\"{b}\",\"TC-1\":\"{a}\""));
+        assert_ne!(swapped, text);
+        assert_eq!(read(&swapped).unwrap(), tr);
     }
 }

@@ -30,9 +30,12 @@
 //!
 //! Three adapters read results (§8.4):
 //! - `monarch`: the results the evidence already holds, bound by Butterfly's
-//!   own comparison of the executable and revision. Monarch records neither
-//!   its attempts nor the versions of this project's cases and procedures,
-//!   so a Monarch pass is *not checked* until it does;
+//!   own comparison of the executable and revision. Monarch reports one
+//!   verdict a test. A run whose header states `retries: 0` allowed no
+//!   retry, so that verdict is the test's only attempt; one that states
+//!   another number, or none, reports the last attempt only. The versions
+//!   are the ones Monarch was given with `--trace-versions` and copied into
+//!   its header, `trace_versions`. A run given none records none;
 //! - `junit`: JUnit XML ([`crate::junit`]), which says nothing of the build
 //!   it ran, with the run manifest (`butterfly-run/1`) that CI writes beside
 //!   it. Without a manifest whose `junit_sha256` is that report's, it is not
@@ -43,10 +46,11 @@
 //!   build. A file with a record that carries none is refused whole.
 //!
 //! Where the versions are recorded. A run is made with one version of
-//! every case and procedure, so both formats record them once for the run,
+//! every case and procedure, so each format records them once for the run,
 //! as the maps `case_versions` and `procedure_versions` that
 //! `butterfly trace digests --json` prints: in the run manifest for JUnit,
-//! in the header line for `butterfly-results/1`.
+//! in the header line for `butterfly-results/1`, and, for Monarch, in the
+//! file given to `--trace-versions`, which Monarch copies into its header.
 //!
 //! A result input that is not there yet is evidence not yet supplied
 //! (§6.3): `TR-I-09`, a warning under `development` and an error under
@@ -61,6 +65,7 @@ use crate::config::{Config, Retries};
 use crate::finding::{Finding, Severity};
 use crate::model::{Class, Kind, Obligation, Outcome, Profile};
 use crate::records::{Record, Set};
+use crate::script::{Names, Proof, Read, Spelling};
 use crate::sidecar::FileDigest;
 use butterfly_model::limits::{self, Limits};
 use butterfly_model::monarch;
@@ -224,9 +229,12 @@ pub struct Run {
     procedure_versions: BTreeMap<String, String>,
     #[serde(skip)]
     case_versions: BTreeMap<String, String>,
-    /// The other files the run recorded reading: path and digest (Monarch).
+    /// Keep the role as well as the canonical name and digest (Monarch).
     #[serde(skip)]
-    also_read: Vec<(String, String)>,
+    also_read: Vec<monarch::Input>,
+    /// How the host that made the run spells those paths.
+    #[serde(skip)]
+    spelt: Spelling,
     #[serde(skip)]
     reported: BTreeMap<String, Reported>,
 }
@@ -528,6 +536,7 @@ fn generic_run(input: &str, text: &str, ev: Option<&Evidence>) -> Result<Run, St
         procedure_versions,
         case_versions,
         also_read: Vec::new(),
+        spelt: Spelling::Unknown,
         reported,
     })
 }
@@ -569,6 +578,7 @@ fn junit_run(input: &str, xml: &str, manifest: Option<(&str, Result<String, Unre
         procedure_versions: BTreeMap::new(),
         case_versions: BTreeMap::new(),
         also_read: Vec::new(),
+        spelt: Spelling::Unknown,
         reported: BTreeMap::new(),
     };
     match manifest {
@@ -662,6 +672,12 @@ fn monarch_run(ev: &Evidence) -> Option<Run> {
     for r in reported.values_mut().filter(|r| r.repeats > 1) {
         r.conflict = Some(format!("the run reports it {} times", r.repeats));
     }
+    // Monarch executes a test at most once and says so with `retries: 0`
+    // (its TOR-MON-311): its one verdict of a test is then every attempt.
+    // Another number, or none, says nothing of the attempts before the last.
+    let attempts = if tr.retries == Some(0) { History::NoneAllowed } else { History::FinalOnly };
+    // the versions it was given and copied as given (its TOR-MON-313)
+    let (case_versions, procedure_versions) = tr.trace_versions.as_ref().map(|v| (v.case_versions.clone(), v.procedure_versions.clone())).unwrap_or_default();
     Some(Run {
         adapter: "monarch",
         id: tr.sha256.clone(),
@@ -669,14 +685,14 @@ fn monarch_run(ev: &Evidence) -> Option<Run> {
         sha256: tr.sha256.clone(),
         manifest: None,
         unbound: (!why.is_empty()).then(|| why.join(", and ")),
-        // Monarch reports one verdict a test, and no attempts
-        attempts: History::FinalOnly,
+        attempts,
         tests: reported.len(),
         unbound_tests: 0,
         contradiction: None,
-        procedure_versions: BTreeMap::new(),
-        case_versions: BTreeMap::new(),
-        also_read: tr.inputs.iter().map(|i| (i.path.clone(), i.sha256.clone())).collect(),
+        procedure_versions,
+        case_versions,
+        also_read: tr.inputs.clone(),
+        spelt: Spelling::of(tr.host_os.as_deref()),
         reported,
     })
 }
@@ -849,6 +865,10 @@ pub struct Execution {
     pub attempts: Vec<Attempt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disposition: Option<Disposition>,
+    /// Exact applied IDs per case. The legacy string fields are display
+    /// labels only. Never recover identity by parsing a rendered label.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub waiver_ids: BTreeMap<String, BTreeSet<String>>,
     /// The cases a waiver covers, each with the waiver's ID (§8.3).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub waived: BTreeMap<String, String>,
@@ -887,7 +907,7 @@ pub struct Execution {
 enum State {
     Pass,
     /// Failed, and waived by this waiver.
-    Waived(String),
+    Waived(BTreeSet<String>),
     NotChecked(String),
     Gap(String),
 }
@@ -904,8 +924,35 @@ fn rank(s: &State) -> u8 {
 fn why(s: &State) -> &str {
     match s {
         State::Pass => "",
-        State::Waived(w) | State::NotChecked(w) | State::Gap(w) => w,
+        State::Waived(_) => "",
+        State::NotChecked(w) | State::Gap(w) => w,
     }
+}
+
+/// Keep simple labels unchanged. Quote delimiters and whitespace in
+/// opaque identifiers so a single name cannot look like several names.
+fn waiver_label(ids: &BTreeSet<String>) -> String {
+    ids.iter()
+        .map(|id| {
+            if id.trim() != id || id.contains([',', '"', '\\']) || id.chars().any(char::is_control) {
+                serde_json::to_string(id).expect("strings are JSON values")
+            } else {
+                id.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn approvals<'a>(states: impl Iterator<Item = &'a State>) -> BTreeSet<String> {
+    states
+        .filter_map(|s| match s {
+            State::Waived(ids) => Some(ids),
+            _ => None,
+        })
+        .flatten()
+        .cloned()
+        .collect()
 }
 
 /// The worst of `states`, with every reason given for it, each once.
@@ -919,7 +966,7 @@ fn worst(states: &[State]) -> State {
     }
     match top {
         0 => State::Pass,
-        1 => State::Waived(whys.join(", ")),
+        1 => State::Waived(approvals(states.iter())),
         2 => State::NotChecked(whys.join("; ")),
         _ => State::Gap(whys.join("; ")),
     }
@@ -1069,9 +1116,9 @@ fn combine(states: &[(String, &State)], passed: String) -> (Outcome, String) {
     if !unchecked.is_empty() {
         return (Outcome::NotChecked, unchecked.into_iter().collect::<Vec<_>>().join("; "));
     }
-    let waivers: BTreeSet<&str> = states.iter().filter(|(_, s)| matches!(s, State::Waived(_))).flat_map(|(_, s)| why(s).split(", ")).collect();
+    let waivers = approvals(states.iter().map(|(_, s)| *s));
     if !waivers.is_empty() {
-        return (Outcome::Declared, format!("waived: {}", waivers.into_iter().collect::<Vec<_>>().join(", ")));
+        return (Outcome::Declared, format!("waived: {}", waiver_label(&waivers)));
     }
     (Outcome::Satisfied, passed)
 }
@@ -1086,26 +1133,127 @@ fn current(run: &Run, recorded: Option<&String>, today: Option<&str>, what: &str
     }
 }
 
-/// The procedure's version when `run` was made, against today's.
-///
-/// A run records it in its manifest or header. A Monarch run records the
-/// files it read instead, and so an implicit procedure's script: enough to
-/// show the script has changed since, and not to show what the procedure
-/// declared of it then, which is the rest of its version.
-fn procedure_version(run: &Run, p: Option<&Record>, id: &str) -> State {
-    let today = p.and_then(|p| p.version.as_deref());
-    let recorded = run.procedure_versions.get(id);
-    if recorded.is_none() {
-        if let Some(imp) = p.and_then(|p| p.implicit.as_ref()) {
-            let read = run.also_read.iter().find(|(path, _)| same_path(path, &imp.script));
-            if let (Some((_, then)), Some(now)) = (read, imp.sha256.as_deref()) {
-                if then != now {
-                    return State::Gap(format!("stale result: {} is not the script run {} ran ({} then, {} now)", imp.script, run.id, short(then), short(now)));
+/// A diagnostic label only. Retain the filename and distinguish paths
+/// that differ solely in the omitted middle. Count Unicode characters.
+fn script_label(path: &str) -> String {
+    let len = path.chars().count();
+    if len <= LONGEST {
+        return path.to_owned();
+    }
+    let marker = format!("…[{}]…", short(&sha(path.as_bytes())));
+    let remaining = LONGEST - marker.chars().count();
+    let head = remaining / 3;
+    let mut label: String = path.chars().take(head).collect();
+    label.push_str(&marker);
+    label.extend(path.chars().skip(len - (remaining - head)));
+    label
+}
+
+/// Keep the usual short digest unless it could name two different
+/// versions of the script. In sorted order a digest's longest shared
+/// prefix must be with one of its two neighbours.
+fn script_digest_labels<'a>(digests: impl Iterator<Item = &'a str>) -> BTreeMap<&'a str, &'a str> {
+    let mut labels: BTreeMap<_, _> = digests.map(|d| (d, short(d))).collect();
+    let ordered: Vec<_> = labels.keys().copied().collect();
+    for pair in ordered.windows(2) {
+        if short(pair[0]) == short(pair[1]) {
+            let width = 1 + pair[0].bytes().zip(pair[1].bytes()).take_while(|(a, b)| a == b).count();
+            for &digest in pair {
+                if labels[digest].len() < width {
+                    labels.insert(digest, digest.get(..width).unwrap_or(digest));
                 }
             }
         }
     }
-    current(run, recorded, today, id, "procedure")
+    labels
+}
+
+/// The procedure's version when `run` was made, against today's.
+///
+/// A run records it in its manifest or header, and a Monarch run in the
+/// versions it was given. A Monarch run also records the files it read,
+/// and so an implicit procedure's script: that is enough to show the
+/// script has changed since, whatever version the run recorded, and not to
+/// show what the procedure declared of it then, which is the rest of its
+/// version.
+fn procedure_version(run: &Run, p: Option<&Record>, id: &str) -> State {
+    let today = p.and_then(|p| p.version.as_deref());
+    let recorded = run.procedure_versions.get(id);
+    let version = current(run, recorded, today, id, "procedure");
+    let Some(imp) = p.and_then(|p| p.implicit.as_ref()).filter(|_| run.adapter == "monarch") else { return version };
+    let Some(now) = imp.sha256.as_deref() else { return version };
+    let names = Names::new(&imp.script, &imp.location);
+    let mut observed = false;
+    // Deduplicate and order observations on their unabridged identities.
+    // Count artifacts independently, including identical entries.
+    let mut exact = BTreeSet::new();
+    let mut possible = BTreeSet::new();
+    let mut artifacts = 0;
+    for input in &run.also_read {
+        let (path, then) = (&input.path, &input.sha256);
+        let artifact = input.role == "artifact";
+        if artifact {
+            artifacts += 1;
+        }
+        if then == now {
+            observed |= artifact && imp.location.absolute.as_ref() == Some(path);
+            continue;
+        }
+        match names.classify(path, run.spelt) {
+            Read::Script => exact.insert((path, then)),
+            Read::MayBe => possible.insert((path, then)),
+            Read::Other => continue,
+        };
+    }
+    let mut conflicts = Vec::new();
+    let mut doubts = Vec::new();
+    if !exact.is_empty() || !possible.is_empty() {
+        let recorded = exact.iter().chain(&possible).map(|(_, digest)| digest.as_str());
+        let labels = script_digest_labels(recorded.chain(std::iter::once(now)));
+        let current = labels[now];
+        for (path, then) in exact {
+            let prior = labels[then.as_str()];
+            conflicts.push(format!("stale result: {} is not the script run {} ran, read at {} ({prior} then, {current} now)", imp.script, run.id, script_label(path)));
+        }
+        for (path, then) in possible {
+            let prior = labels[then.as_str()];
+            doubts.push(format!("run {} read {}, which may be {}, with another digest ({prior} then, {current} now)", run.id, script_label(path), imp.script));
+        }
+    }
+    // A script observation can contradict a supplied version, never replace it.
+    // A relocated link or a nonportable name also needs positive corroboration.
+    match imp.location.proof {
+        Proof::Unavailable(reason) => {
+            doubts.push(format!("{}: {reason}", imp.script));
+        }
+        Proof::Linked | Proof::NeedObservation if !observed || !run.spelt.local() => {
+            doubts.push(format!("{} needs a matching canonical script artifact from the same operating system", imp.script));
+        }
+        // Monarch records resolved names, without the path used to open
+        // each artifact. After a retarget, another entry could now match.
+        // Keep looking for decisive contradictions in every role above.
+        Proof::Linked if artifacts != 1 => {
+            doubts.push(format!("{} is linked and needs the script as the sole artifact in the Monarch run", imp.script));
+        }
+        _ => {}
+    }
+    if conflicts.is_empty() && doubts.is_empty() {
+        return version;
+    }
+    let stale = !conflicts.is_empty() || matches!(version, State::Gap(_));
+    // The diagnostic for TR-C-02 starts with the definite contradiction.
+    let reason = conflicts
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(why(&version)).filter(|s| !s.is_empty()))
+        .chain(doubts.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join("; and ");
+    if stale {
+        State::Gap(reason)
+    } else {
+        State::NotChecked(reason)
+    }
 }
 
 /// Decide the result-based obligations of `set` from the results the
@@ -1126,6 +1274,7 @@ pub fn decide(cfg: &Config, profile: Profile, set: &Set, ev: Option<&Evidence>) 
     // an entry that names no test is owed a run all the same: (procedure, cases)
     let mut nameless: Vec<(&str, Vec<&str>)> = Vec::new();
     for p in set.records.iter().filter(active) {
+        let mut checked_versions = BTreeMap::new();
         for e in &p.executes {
             let (Some(adapter), Some(test)) = (&e.adapter, &e.test) else {
                 nameless.push((p.id.as_str(), e.cases.iter().map(|c| c.id.as_str()).collect()));
@@ -1143,6 +1292,7 @@ pub fn decide(cfg: &Config, profile: Profile, set: &Set, ev: Option<&Evidence>) 
                 input: None,
                 attempts: Vec::new(),
                 disposition: None,
+                waiver_ids: BTreeMap::new(),
                 waived: BTreeMap::new(),
                 waivers_not_accepted: BTreeMap::new(),
                 currency: Vec::new(),
@@ -1171,7 +1321,8 @@ pub fn decide(cfg: &Config, profile: Profile, set: &Set, ev: Option<&Evidence>) 
                     x.disposition = rep.disposition.clone();
                     // What this run recorded of the versions, and what the
                     // result itself says it exercised.
-                    x.versions.insert(String::new(), procedure_version(run, Some(p), &p.id));
+                    let state = checked_versions.entry(*index).or_insert_with(|| procedure_version(run, Some(p), &p.id));
+                    x.versions.insert(String::new(), state.clone());
                     for c in &x.cases {
                         let today = set.get(c).and_then(|c| c.version.as_deref());
                         let mut s = current(run, run.case_versions.get(c), today, c, "case");
@@ -1218,12 +1369,21 @@ pub fn decide(cfg: &Config, profile: Profile, set: &Set, ev: Option<&Evidence>) 
     for (i, x) in out.executions.iter().enumerate() {
         by_test.entry((x.adapter.clone(), x.test.clone())).or_default().push(i);
     }
+    // Scope is a union over valid uses of the exact test. Allocation is
+    // local to each entry, so a sibling procedure cannot lend it credit.
+    let eligible = |x: &Execution, id: &str| {
+        x.cases.iter().any(|c| c == id)
+            && implements.contains(&(x.procedure.as_str(), id))
+            && set.get(id).is_some_and(|r| r.class == Class::Active && r.kind == Some(Kind::TestCase))
+    };
     for w in &set.waivers {
         // `TR-L-08` is a link between the register and the records: a case
         // the waiver's execution does not list, whatever the runs say.
         let declared: &[usize] = by_test.get(&(w.adapter.clone(), w.test.clone())).map_or(&[], Vec::as_slice);
+        let mut valid = !set.duplicate_waivers.contains(&w.id);
         for c in &w.cases {
-            if !declared.iter().any(|&i| out.executions[i].cases.contains(&c.id)) {
+            if !declared.iter().any(|&i| eligible(&out.executions[i], &c.id)) {
+                valid = false;
                 let why = if declared.is_empty() { " (no active procedure declares that execution)" } else { "" };
                 out.findings.push(
                     Finding::error("TR-L-08", format!("waiver {} names {}, which its execution {}:{} does not list{why}", w.id, c.id, w.adapter, w.test))
@@ -1235,7 +1395,9 @@ pub fn decide(cfg: &Config, profile: Profile, set: &Set, ev: Option<&Evidence>) 
         // It applies to that execution where it failed, in the run it names.
         let failed: Vec<usize> = declared.iter().copied().filter(|&i| out.executions[i].ended == Ended::Fail && out.executions[i].run.as_deref() == Some(w.run.as_str())).collect();
         if failed.is_empty() {
-            if runs.iter().any(|r| r.adapter == w.adapter.as_str() && r.bound()) {
+            // The named run can disprove a waiver with a mistyped adapter.
+            // A run matching neither field tells us nothing about the waiver.
+            if runs.iter().any(|r| r.bound() && (r.adapter == w.adapter || r.id == w.run)) {
                 out.findings.push(
                     Finding::warning("TR-R-07", format!("waiver {} waives nothing: no run of this build reports {}:{} as failed in run {}", w.id, w.adapter, w.test, w.run))
                         .on(&w.id)
@@ -1244,19 +1406,14 @@ pub fn decide(cfg: &Config, profile: Profile, set: &Set, ev: Option<&Evidence>) 
             }
             continue;
         }
+        if !valid {
+            continue;
+        }
         for i in failed {
             let x = &mut out.executions[i];
-            // a waiver the profile does not accept is said, on the cases it
-            // names, to have no effect
-            let into = if accept_waivers { &mut x.waived } else { &mut x.waivers_not_accepted };
-            for c in w.cases.iter().filter(|c| x.cases.contains(&c.id)) {
-                // two waivers of one case are both named, each once
-                let ids = into.entry(c.id.clone()).or_default();
-                if !ids.split(", ").any(|id| id == w.id) {
-                    if !ids.is_empty() {
-                        ids.push_str(", ");
-                    }
-                    ids.push_str(&w.id);
+            for c in &w.cases {
+                if eligible(x, &c.id) {
+                    x.waiver_ids.entry(c.id.clone()).or_default().insert(w.id.clone());
                 }
             }
         }
@@ -1264,6 +1421,15 @@ pub fn decide(cfg: &Config, profile: Profile, set: &Set, ev: Option<&Evidence>) 
 
     // ---- where each execution stands, for its procedure and each case ----
     for x in out.executions.iter_mut() {
+        // Do not present a declined waiver as applied, even when every
+        // case is named. Retain the identity sets through aggregation.
+        let candidates = std::mem::take(&mut x.waiver_ids);
+        let labels = candidates.iter().map(|(case, ids)| (case.clone(), waiver_label(ids))).collect();
+        if accept_waivers {
+            x.waived = labels;
+        } else {
+            x.waivers_not_accepted = labels;
+        }
         let base = |case: Option<&str>| -> State {
             match x.ended {
                 Ended::Pass | Ended::PassAfterRetry => State::Pass,
@@ -1274,28 +1440,18 @@ pub fn decide(cfg: &Config, profile: Profile, set: &Set, ev: Option<&Evidence>) 
                 Ended::Fail => {
                     // a waiver covers the cases it lists, and a procedure's
                     // execution only when it covers every case of it
-                    let covering: BTreeSet<&str> = match case {
-                        Some(c) => x.waived.get(c).into_iter().flat_map(|ids| ids.split(", ")).collect(),
-                        None if x.cases.iter().all(|c| x.waived.contains_key(c)) => x.waived.values().flat_map(|ids| ids.split(", ")).collect(),
-                        None => BTreeSet::new(),
+                    let named: BTreeSet<String> = match case {
+                        Some(c) => candidates.get(c).cloned().unwrap_or_default(),
+                        None => candidates.values().flatten().cloned().collect(),
                     };
-                    if !covering.is_empty() {
-                        State::Waived(covering.into_iter().collect::<Vec<_>>().join(", "))
+                    if named.is_empty() {
+                        State::Gap(x.reason.clone())
+                    } else if !accept_waivers {
+                        State::Gap(format!("{}; waiver {} has no effect: this profile does not set accept_waivers", x.reason, waiver_label(&named)))
+                    } else if case.is_none() && !x.cases.iter().all(|c| candidates.contains_key(c)) {
+                        State::Gap(x.reason.clone())
                     } else {
-                        // those that name this case, or for the procedure any
-                        let ignored: BTreeSet<&str> = match case {
-                            Some(c) => x.waivers_not_accepted.get(c).into_iter().flat_map(|ids| ids.split(", ")).collect(),
-                            None => x.waivers_not_accepted.values().flat_map(|ids| ids.split(", ")).collect(),
-                        };
-                        if ignored.is_empty() {
-                            State::Gap(x.reason.clone())
-                        } else {
-                            State::Gap(format!(
-                                "{}; waiver {} has no effect: this profile does not set accept_waivers",
-                                x.reason,
-                                ignored.into_iter().collect::<Vec<_>>().join(", ")
-                            ))
-                        }
+                        State::Waived(named)
                     }
                 }
             }
@@ -1336,6 +1492,9 @@ pub fn decide(cfg: &Config, profile: Profile, set: &Set, ev: Option<&Evidence>) 
             State::Gap(_) => Credit::Gap,
         };
         x.no_credit = (matches!(x.ended, Ended::Pass | Ended::PassAfterRetry) && x.credit != Credit::Credited).then(|| why(procedure).to_string());
+        if accept_waivers {
+            x.waiver_ids = candidates;
+        }
         x.states = states;
     }
 
@@ -1411,16 +1570,6 @@ pub fn decide(cfg: &Config, profile: Profile, set: &Set, ev: Option<&Evidence>) 
     cited(set, &runs, &out.executions, &implements, &mut out.findings);
     out.runs = runs;
     out
-}
-
-/// Do two paths name one file, as far as their spelling says? Both written
-/// with `/`, compared whole once `./` is dropped. An absolute path is never
-/// the same as a relative one.
-fn same_path(a: &str, b: &str) -> bool {
-    fn norm(p: &str) -> (bool, Vec<&str>) {
-        (p.starts_with('/'), p.split('/').filter(|c| !c.is_empty() && *c != ".").collect())
-    }
-    norm(a) == norm(b)
 }
 
 /// §8.6: every test of a bound run, against the executions declared.
@@ -1628,8 +1777,21 @@ mod tests {
         assert_eq!(worst(&[]), State::Pass);
         assert_eq!(worst(&[State::Pass, State::Pass]), State::Pass);
         assert_eq!(worst(&[State::Pass, n("a"), n("b"), n("a")]), n("a; b"));
-        assert_eq!(worst(&[n("a"), g("stale"), State::Waived("W-1".into())]), g("stale"));
-        assert_eq!(worst(&[State::Pass, State::Waived("W-1".into())]), State::Waived("W-1".into()));
+        assert_eq!(worst(&[n("a"), g("stale"), State::Waived(BTreeSet::from(["W-1".into()]))]), g("stale"));
+        assert_eq!(worst(&[State::Pass, State::Waived(BTreeSet::from(["W-1".into()]))]), State::Waived(BTreeSet::from(["W-1".into()])));
+    }
+
+    #[test]
+    fn script_labels_expand_only_ambiguous_prefixes() {
+        let a = "0123456789ab0000";
+        let b = "0123456789ab0010";
+        let c = "0123456789ab1000";
+        let d = "fedcba9876543210";
+        let labels = script_digest_labels([b, a, c, d, d].into_iter());
+        assert_eq!(labels[a], "0123456789ab000");
+        assert_eq!(labels[b], "0123456789ab001");
+        assert_eq!(labels[c], "0123456789ab1");
+        assert_eq!(labels[d], "fedcba987654");
     }
 
     #[test]
@@ -1639,6 +1801,117 @@ mod tests {
         let long = brief(&"é".repeat(5000));
         assert_eq!(long.chars().count(), 201);
         assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn a_file_read_is_the_script_by_its_path_here_and_may_be_it_by_how_its_path_ends() {
+        use Spelling::{Mac, Posix, Unknown, Windows};
+        let script = |path: &str, resolved: Option<&str>| crate::records::ImplicitScript {
+            script: path.into(),
+            sha256: None,
+            location: crate::script::Location { absolute: resolved.map(str::to_string), suffix: resolved.map(|_| "scripts/verify.sh".into()), proof: Proof::Ordinary },
+        };
+        let reads_script = |path: &str, host, imp: &crate::records::ImplicitScript| Names::new(&imp.script, &imp.location).classify(path, host);
+        let s = script("tools/verify.sh", None);
+        let every = [Posix, Mac, Windows, Unknown];
+        // the configuration's path, spelt otherwise, is the script
+        for yes in ["tools/verify.sh", "./tools/verify.sh", "tools//verify.sh"] {
+            for spelt in every {
+                assert_eq!(reads_script(yes, spelt, &s), Read::Script, "{yes} {spelt:?}");
+            }
+        }
+        // an absolute path is never the configuration's relative one: one
+        // that ends with it may be the script, read elsewhere
+        for maybe in [
+            "tools/x/../verify.sh",
+            "/tools/verify.sh",
+            "/w/app/tools/verify.sh",
+            "C:/w/app/tools/verify.sh",
+            "/w/app/x/../tools/verify.sh",
+            "/w//app/tools/./verify.sh",
+            "app/tools/verify.sh",
+        ] {
+            for spelt in every {
+                assert_eq!(reads_script(maybe, spelt, &s), Read::MayBe, "{maybe} {spelt:?}");
+            }
+        }
+        for no in [
+            "verify.sh",
+            "/w/app/verify.sh",
+            "/w/app/other-tools/verify.sh",
+            "/w/app/tools/verify.sh.orig",
+            "/w/app/tools/verify.sh/x",
+            "/w/app/tools/x/verify.sh",
+            "/w/app/tools/verify.sh/..",
+            "",
+        ] {
+            for spelt in every {
+                assert_eq!(reads_script(no, spelt, &s), Read::Other, "{no} {spelt:?}");
+            }
+        }
+        // the review of aafc715: a `\` separates only as Windows spells a
+        // path. Where the run's host is POSIX, a name holding one is one
+        // name, which ends with no script's path; where it is not recorded,
+        // the path is read both ways, and may be the script where the two
+        // disagree
+        for (path, posix, windows) in [
+            ("another\\tools\\verify.sh", Read::Other, Read::MayBe),
+            ("/w/another\\tools\\verify.sh", Read::Other, Read::MayBe),
+            ("tools\\verify.sh", Read::Other, Read::Script),
+            (".\\tools\\verify.sh", Read::Other, Read::Script),
+            ("C:\\w\\app\\tools\\verify.sh", Read::Other, Read::MayBe),
+            ("\\\\share\\app\\tools\\verify.sh", Read::Other, Read::MayBe),
+            ("\\tools\\verify.sh", Read::Other, Read::MayBe),
+            ("/w/app/tools\\x/verify.sh", Read::Other, Read::Other),
+        ] {
+            assert_eq!(reads_script(path, Posix, &s), posix, "{path}");
+            assert_eq!(reads_script(path, Mac, &s), posix, "{path}");
+            assert_eq!(reads_script(path, Windows, &s), windows, "{path}");
+            let both = if posix == windows { posix } else { Read::MayBe };
+            assert_eq!(reads_script(path, Unknown, &s), both, "{path}");
+        }
+        // and a name that is the script's but for the case of its letters
+        // may be it where the host may read either case -- Windows, macOS,
+        // and one not recorded -- and is never known to be it
+        for (path, posix, mac, windows) in [
+            ("/w/app/TOOLS/Verify.sh", Read::Other, Read::MayBe, Read::MayBe),
+            ("TOOLS/VERIFY.SH", Read::Other, Read::MayBe, Read::MayBe),
+            ("Tools\\Verify.sh", Read::Other, Read::Other, Read::MayBe),
+            ("C:\\WORK\\APP\\TOOLS\\VERIFY.SH", Read::Other, Read::Other, Read::MayBe),
+            ("/w/app/tools/verify.SH.orig", Read::Other, Read::Other, Read::Other),
+            ("/w/app/other-TOOLS/verify.sh", Read::Other, Read::Other, Read::Other),
+        ] {
+            assert_eq!(reads_script(path, Posix, &s), posix, "{path}");
+            assert_eq!(reads_script(path, Mac, &s), mac, "{path}");
+            assert_eq!(reads_script(path, Windows, &s), windows, "{path}");
+            let both = if posix == windows { posix } else { Read::MayBe };
+            assert_eq!(reads_script(path, Unknown, &s), both, "{path}");
+        }
+        // the configuration's path with `.` and `..` resolved; the `..` above
+        // the configuration name nothing a path read elsewhere shows
+        for (path, yes, no) in [
+            ("../shared/verify.sh", "/w/shared/verify.sh", "/w/verify.sh"),
+            ("./tools/../tools/verify.sh", "/w/tools/verify.sh", "/w/verify.sh"),
+            ("verify.sh", "/w/verify.sh", "/w/verify.sh.orig"),
+            ("../../verify.sh", "/w/verify.sh", "/w/verify.txt"),
+        ] {
+            for spelt in every {
+                assert!(reads_script(yes, spelt, &script(path, None)) == Read::MayBe && reads_script(no, spelt, &script(path, None)) == Read::Other, "{path} {spelt:?}");
+            }
+        }
+        // a script path that names no file is no file read
+        for path in ["", ".", "..", "../.."] {
+            for spelt in every {
+                assert!(reads_script("/w/verify.sh", spelt, &script(path, None)) == Read::Other && reads_script("", spelt, &script(path, None)) == Read::Other, "{path:?}");
+            }
+        }
+        // its path here, links resolved, whatever the configuration calls it
+        let linked = script("tools/verify.sh", Some("/w/app/scripts/verify.sh"));
+        for spelt in every {
+            assert_eq!(reads_script("/w/app/scripts/verify.sh", spelt, &linked), Read::Script);
+            assert_eq!(reads_script("/x/app/scripts/verify.sh", spelt, &linked), Read::MayBe);
+            assert_eq!(reads_script("/x/app/tools/verify.sh", spelt, &linked), Read::MayBe);
+        }
     }
 
     #[test]

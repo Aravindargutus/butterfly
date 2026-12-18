@@ -193,6 +193,41 @@ fn a_results_digest_that_disagrees_with_provenance_is_refused() {
     assert!(err.contains("disagree with provenance's monarch-results input"), "{err}");
 }
 
+/// The review of aafc715: evidence that gives a case's or a procedure's
+/// version twice is refused on load -- whichever of two values comes last,
+/// and when the two are the same -- by each command that reads it, before
+/// it decides anything; with each given once, the same evidence loads.
+#[test]
+fn a_version_given_twice_in_saved_evidence_is_refused_on_load() {
+    let Some(root) = root() else { return };
+    let dir = butterfly_testsupport::scratch_dir("monarch-versions-twice");
+    let results = results(&dir);
+    let (a, b) = ("a".repeat(64), "b".repeat(64));
+    let mut lines: Vec<Value> = std::fs::read_to_string(&results).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    lines[0]["trace_versions"] = json!({"case_versions": {"TC-LIM": a}, "procedure_versions": {"TP-LIM": a}});
+    lines[0]["inputs"].as_array_mut().unwrap().push(json!({"role": "trace_versions", "path": "/work/versions.json", "bytes": 10, "sha256": "f".repeat(64)}));
+    std::fs::write(&results, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+    let (o, ev) = ingest(&root, &dir, &results);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = serde_json::to_string(&serde_json::from_slice::<Value>(&std::fs::read(&ev).unwrap()).unwrap()).unwrap();
+    let once = dir.join("once.json");
+    std::fs::write(&once, &text).unwrap();
+    let o = report(&dir, &once);
+    assert!(o.status.success(), "each identifier once: {}", String::from_utf8_lossy(&o.stderr));
+    for id in ["TC-LIM", "TP-LIM"] {
+        let given = format!("\"{id}\":\"{a}\"");
+        assert_eq!(text.matches(&given).count(), 1, "{given}");
+        for (first, last) in [(&b, &a), (&a, &b), (&a, &a)] {
+            let twice = dir.join("twice.json");
+            std::fs::write(&twice, text.replace(&given, &format!("\"{id}\":\"{first}\",\"{id}\":\"{last}\""))).unwrap();
+            for o in [report(&dir, &twice), check(&twice, &[])] {
+                let err = String::from_utf8_lossy(&o.stderr);
+                assert!(!o.status.success() && err.contains(&format!("the identifier \"{id}\" is given twice")), "{id}: {err}");
+            }
+        }
+    }
+}
+
 // --- phase 2: binding to the analysed build, and the gates (#17) -------------
 
 fn check(ev: &Path, args: &[&str]) -> Output {
@@ -376,4 +411,35 @@ fn a_phase_one_disposition_loads_and_is_not_credited() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let html = std::fs::read_to_string(dir.join("report.html")).unwrap();
     assert!(html.contains("reviewer and date not kept: re-ingest to credit it"));
+}
+
+/// BF-MONARCH-005 I22. Saved traceVersions must have the same object
+/// shape as the raw header, even if an array contains valid maps.
+#[test]
+fn saved_trace_versions_require_an_object_with_only_the_declared_fields() {
+    let Some(root) = root() else { return };
+    let dir = butterfly_testsupport::scratch_dir("monarch-version-shape");
+    let (o, ev) = ingest(&root, &dir, &results(&dir));
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let mut evidence: Value = serde_json::from_slice(&std::fs::read(&ev).unwrap()).unwrap();
+    let digest = "b".repeat(64);
+    evidence["testResults"]["inputs"].as_array_mut().unwrap().push(json!({"role":"trace_versions","path":"versions.json","sha256":digest}));
+    let c = json!({"TC-A":digest});
+    let p = json!({"TP-A":digest});
+    for (versions, valid) in [
+        (json!({"caseVersions":c,"procedureVersions":p}), true),
+        (json!({"schema":null,"caseVersions":c,"procedureVersions":p}), true),
+        (json!({"schema":"custom","caseVersions":c,"procedureVersions":p}), true),
+        (json!([null, c, p]), false),
+        (json!(["custom", c, p]), false),
+        (json!({"caseVersions":c,"procedureVersions":p,"extra":true}), false),
+        (json!({"caseVersions":c}), false),
+        (json!({"procedureVersions":p}), false),
+    ] {
+        evidence["testResults"]["traceVersions"] = versions.clone();
+        std::fs::write(&ev, serde_json::to_vec(&evidence).unwrap()).unwrap();
+        for out in [report(&dir, &ev), check(&ev, &[])] {
+            assert_eq!(out.status.code(), Some(if valid { 0 } else { 1 }), "{versions}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
 }

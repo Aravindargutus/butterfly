@@ -63,8 +63,44 @@ this one.
 - The evidence schema is `butterfly-evidence/2`; `/1` files are still read.
 - serde_json is 1.0.157: `cargo audit` fails on 1.0.151 since
   RUSTSEC-2026-0649 and RUSTSEC-2026-0650 were published (2026-12-06).
+- `ingest --monarch-results` refuses a results file with a record that gives
+  a key twice in one object, which Monarch cannot write. It used to read the
+  last of the two values. Evidence that gives a case's or a procedure's
+  trace version twice is refused on load in the same way, whatever the two
+  versions are and whichever comes last.
 
 ### Fixed
+
+- Trace versions distinguish typed YAML strings from null values. Invalid
+  or duplicate waivers no longer authorize a subset of their cases. Shared
+  failures keep separate approvals per entry, including IDs containing
+  commas. Direct implicit scripts accept a leading `./` under the same
+  checks as the plain path (BF-TRACE-021, BF-TRACE-025, BF-TRACE-027,
+  BF-TRACE-031).
+
+- Trace credit and waivers now match the exact identifiers in YAML and
+  TOML. A space inside quotes can change which test or case is named.
+  Regenerate the versions and rerun affected tests (BF-TRACE-019,
+  BF-TRACE-021, BF-TRACE-025).
+- Distinct script conflicts remain visible when long paths share a prefix.
+  The shortened paths show both ends and a fingerprint. When script
+  digests share their first 12 digits, the report shows enough digits to
+  tell the versions apart (BF-TRACE-027).
+
+- Linked Monarch procedures require the configured script as the sole
+  artifact. Windows stream names can indicate a conflicting script even
+  when the host is unknown (BF-TRACE-027).
+- Trace versions preserve whitespace inside YAML values, including nested
+  expectations. Regenerate versions and rerun whitespace-sensitive tests
+  collected with an earlier version (BF-TRACE-021).
+- Loading saved Monarch trace versions rejects positional arrays and
+  unexpected fields, as ingest already does (BF-MONARCH-005).
+
+- A Monarch trace can no longer earn execution credit by moving a linked
+  script or changing the spelling of a Unicode alias. Butterfly checks
+  conflicting inputs against both the declared and physical paths. Linked
+  and nonportable scripts need an exact matching observation on the same
+  operating system. Missing proof blocks release (BF-TRACE-027).
 
 - **The image's code without source-coverage evidence is counted once per
   address.** An address with several names, such as an ELF C1 that is its
@@ -403,12 +439,25 @@ nothing below is waiting on the tag.
   - **Results.** `O-TC-RUN` and `O-TP-RUN` are decided from runs bound to
     the analysed build by executable digest and Git commit: Monarch results
     in the evidence, JUnit XML with a run manifest (`butterfly-run/1`), and
-    `butterfly-results/1` JSON Lines. Every attempt is read under
-    `retries = all | last`: under `all` a pass counts only where every
-    attempt passed and every attempt is reported. A JUnit report whose
-    suite says more of its tests failed or were skipped than its test
-    cases show gives no pass to a test case that states nothing of its
-    outcome. A result for another version of its case or
+    `butterfly-results/1` JSON Lines. A Monarch run counts its one verdict
+    of a test as every attempt when its results state `retries: 0`, and
+    records the versions it was given with `--trace-versions` (the file
+    `butterfly trace digests --json` prints), which `ingest
+    --monarch-results` keeps in the evidence. A Monarch run that lists an
+    implicit procedure's script among the files it read is held to that
+    script too, whatever version it recorded: stale where it read the
+    script with another digest, and not checked where it read, with another
+    digest, a file whose path only ends with the script's, naming that file
+    whatever else leaves the run unchecked. A path is read as the run's host
+    spells one (`host_os`, now kept in the evidence): a `\` separates its
+    components on Windows only, on Windows and macOS a name in another
+    case may be the script's, and where the host is not recorded a path
+    that the two readings disagree on may be the script. Every attempt is
+    read under `retries = all | last`: under `all` a pass counts only where
+    every attempt passed and every attempt is reported. A JUnit report whose
+    suite says more of its tests failed or were skipped than its test cases
+    show gives no pass to a test case that states nothing of its outcome. A
+    result for another version of its case or
     procedure is stale (`TR-C-02`); a failure stays failed whatever
     explains it, and a waiver declares it only under a profile that sets
     `accept_waivers`. A test that ran and no procedure names is `TR-U-04`.
