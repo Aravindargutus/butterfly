@@ -28,6 +28,15 @@ pub struct BuildRecord {
     pub origins: Option<String>,
 }
 
+/// The first line `clang --version` prints, as upstream LLVM and the
+/// distributions that repackage it spell it. Ubuntu's apt clang (the CI
+/// runner's) names itself `Ubuntu clang version 18.1.3 (1ubuntu1)`.
+const CLANG_VERSION_PREFIXES: [&str; 5] = ["clang version ", "Homebrew clang version ", "Apple clang version ", "Debian clang version ", "Ubuntu clang version "];
+
+fn is_clang(compiler: &str) -> bool {
+    CLANG_VERSION_PREFIXES.iter().any(|p| compiler.starts_with(p))
+}
+
 impl BuildRecord {
     pub fn canonical(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("build record only contains strings, arrays and options")
@@ -50,12 +59,7 @@ impl Provenance {
             return Err("build record does not name this exact Git revision. Rebuild from the selected commit".into());
         }
         let supported = match (b.language.as_str(), b.system.as_str()) {
-            ("c", "make" | "cmake") | ("c++", "cmake") => {
-                b.compiler.starts_with("Homebrew clang version ")
-                    || b.compiler.starts_with("clang version ")
-                    || b.compiler.starts_with("Apple clang version ")
-                    || b.compiler.starts_with("Debian clang version ")
-            }
+            ("c", "make" | "cmake") | ("c++", "cmake") => is_clang(&b.compiler),
             ("rust", "cargo") => b
                 .compiler
                 .strip_prefix("rustc ")
@@ -99,5 +103,30 @@ impl Provenance {
             return Err("build record does not bind the instrumented executable for this profile run".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_clang;
+
+    #[test]
+    fn every_packaged_clang_names_a_controlled_compiler() {
+        for name in [
+            "clang version 23.1.7",
+            "Homebrew clang version 23.1.7",
+            "Apple clang version 17.0.0 (clang-1700.6.3.2)",
+            "Debian clang version 18.1.8 (++20240731024944+3b5b5c1ec4a3-1~exp1~20240731145000.144)",
+            "Ubuntu clang version 18.1.3 (1ubuntu1)",
+        ] {
+            assert!(is_clang(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn another_compiler_or_a_bare_word_is_not_clang() {
+        for name in ["gcc (Ubuntu 13.3.0-6ubuntu2~24.04) 13.3.0", "Ubuntu clang", "clang", "my clang version 1", ""] {
+            assert!(!is_clang(name), "{name}");
+        }
     }
 }
