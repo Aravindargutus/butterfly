@@ -312,7 +312,10 @@ jobs:
           # --nocapture so a passing-but-skipping test's "skipping:" line
           # reaches the log; the harness hides a passing test's stdout without
           # it, which is how skipped suites went unnoticed here.
-          cargo test --locked -- --nocapture 2>&1 | tee test.log
+          # The log stays outside the checkout: an untracked file inside it
+          # makes the source revision unknown (BF-REVISION-001), and the
+          # Monarch suites bind results to this checkout's revision.
+          cargo test --locked -- --nocapture 2>&1 | tee "$RUNNER_TEMP/test.log"
           test "${PIPESTATUS[0]}" -eq 0
           # The exploratory multi-variant suite needs `butterfly build
           # examples/c/butterfly-build.toml`, which is not part of this
@@ -329,10 +332,10 @@ jobs:
           # for. It is verified by scripts/ci-local.sh instead, which
           # builds it wherever QEMU exists and fails if the suite then skips.
           # Building the fixture here is what removes this exclusion.
-          grep "skipping:" test.log | grep -Fv "butterfly build examples/c/butterfly-build.toml" | grep -Fv "examples/rust-qemu/build.sh" > skipped.txt || true
-          if [ -s skipped.txt ]; then
+          grep "skipping:" "$RUNNER_TEMP/test.log" | grep -Fv "butterfly build examples/c/butterfly-build.toml" | grep -Fv "examples/rust-qemu/build.sh" > "$RUNNER_TEMP/skipped.txt" || true
+          if [ -s "$RUNNER_TEMP/skipped.txt" ]; then
             echo "::error::a test suite was skipped -- every suite must run in CI"
-            cat skipped.txt
+            cat "$RUNNER_TEMP/skipped.txt"
             exit 1
           fi
 
