@@ -27,7 +27,7 @@ const assert = require('node:assert/strict');
 const {spawnSync} = require('node:child_process');
 const {ROOT, BIN, scratch, ingest, serve, stop, browser, waitFor} = require('../harness.cjs');
 
-const REV = '0123456789abcdef0123456789abcdef01234567';
+const {createHash} = require('node:crypto');
 
 function bf(dir, args) {
   const r = spawnSync(BIN, args, {cwd: dir, encoding: 'utf8'});
@@ -39,11 +39,30 @@ function project(dir) {
   const got = ingest('c-per-test', dir);
   if (got.skip) return got;
   const ev = JSON.parse(fs.readFileSync(got.evidence, 'utf8'));
-  // the revision a result is bound to, fixed so the fixture does not depend
-  // on the checkout it runs in
-  ev.provenance.sourceRevision = {vcs: 'git', id: {revision: REV}, state: 'clean', verifiedCount: 1, capturedAt: 'ingest'};
-  fs.writeFileSync(got.evidence, JSON.stringify(ev));
-  const object = ev.provenance.inputs.find(i => i.role === 'object').sha256;
+  // As in testsupport/fixtures/receipt.rs, simulate a controlled builder
+  // for this test only. Let ingest generate the audit from the real files.
+  const rev = ev.provenance.sourceRevision;
+  assert.equal(rev.state, 'clean', 'trace fixture needs an unchanged Git checkout');
+  const revision = rev.id.revision;
+  const root = fs.realpathSync(path.join(ROOT, 'examples/c-per-test'));
+  const build = path.join(root, 'build');
+  const info = fs.readFileSync(path.join(build, 'build-info.txt'), 'utf8').replace('build_system=shell', 'build_system=make');
+  const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+  const hashes = role => ev.provenance.inputs.filter(i => i.role === role).map(i => i.sha256);
+  const object = hashes('object')[0];
+  const receipt = {
+    schema: 'butterfly-build/1', policy: 'clean-snapshot/1', revision,
+    builder: 'browser test fixture', system: 'make', language: 'c',
+    compiler: /^compiler=(.+)$/m.exec(info)[1], compiler_sha256: digest('fixture compiler'),
+    target: /^target=(.+)$/m.exec(info)[1], command: ['make'],
+    executable: object, objects: [object], dwarf: hashes('dwarf'),
+    build_info: digest(info), coverage: hashes('coverage-json')[0], origins: null
+  };
+  fs.writeFileSync(path.join(dir, 'fixture-info.txt'), info);
+  fs.writeFileSync(path.join(dir, 'fixture-receipt.json'), JSON.stringify(receipt));
+  const bound = bf(dir, ['ingest', build, '--source-root', root, '--tests', path.join(build, 'tests'),
+    '--build-info', 'fixture-info.txt', '--build-record', 'fixture-receipt.json', '-o', got.evidence]);
+  assert.equal(bound.code, 0, bound.err);
 
   const records = path.join(ROOT, 'crates/trace/tests/fixtures/trace-complete');
   for (const f of ['requirements.yaml', 'cases.yaml', 'procedures.yaml']) fs.copyFileSync(path.join(records, f), path.join(dir, f));
@@ -66,7 +85,7 @@ function project(dir) {
   if (r.code !== 0) throw new Error(`trace digests: ${r.err}`);
   const header = {...JSON.parse(r.out), schema: 'butterfly-results/1', run_id: 'ci-1', attempts: 'all'};
   const lines = [JSON.stringify(header), ...tests.map(t => JSON.stringify({
-    build: {executable_sha256: object, revision: REV}, attempt: 1, test: t, outcome: t === 'limits::rate_robust' ? 'fail' : 'pass'}))];
+    build: {executable_sha256: object, revision}, attempt: 1, test: t, outcome: t === 'limits::rate_robust' ? 'fail' : 'pass'}))];
   fs.mkdirSync(path.join(dir, 'out'));
   fs.writeFileSync(path.join(dir, 'out/results.jsonl'), lines.join('\n') + '\n');
 

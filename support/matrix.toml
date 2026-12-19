@@ -1035,7 +1035,7 @@ area = "feature"
 group = "Honesty"
 name = "Source revision: the git commit or SVN revision, and whether the files the build used are that revision's, judged by their hashes where the VCS allows it"
 state = "not-supported"
-reason = "Not yet demonstrated: ingest records it for git and SVN, and it is tested on temporary repositories (git: clean, modified, submodules, SHA-256, fsmonitor; SVN: mixed revisions, switched, sparse, externals, keywords and eol-style, a locked or newer-format working copy), but no example shows a clean and a modified build. SVN files with svn:keywords, svn:eol-style or svn:special are judged by svn status, not by hash."
+reason = "Not yet demonstrated: ingest records it for git and SVN, and it is tested on temporary repositories (git: clean, modified, submodules, SHA-256, fsmonitor; SVN: mixed revisions, switched, sparse, externals, keywords and eol-style, a locked or newer-format working copy), but no example shows a clean and a modified build. V1 requires a stable checkout and literal coverage paths. Debug-only remapping requires a verified origin map for credit. Declared coverage remapping refuses ingestion of source coverage. Untracked nested repositories and incomplete inventories withhold credit. SVN checks expanded keywords, line endings, scheduled replacements and links against BASE. See the source revision eligibility table in README.md."
 tracking = [304]
 
 [[row]]

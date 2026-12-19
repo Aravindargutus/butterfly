@@ -422,12 +422,14 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
     };
     // asking its version ran the compiler, before the build writes by name
     still(&[&cov_held])?;
+    let coverage_flags;
     match kind {
         "clang" | "gcc" | "rustc" => {
             let cc = if cov_cc.is_empty() { default_cc(kind) } else { cov_cc.clone() };
             let mut argv = split_cmd(&cc);
             argv.extend(common_flags.iter().cloned());
             argv.extend(abs_paths(&cfg.coverage.flags));
+            coverage_flags = butterfly_ingest::build_flags::encode(argv.iter().skip(1).map(String::as_str))?;
             argv.extend(sources.iter().cloned());
             argv.push("-o".into());
             argv.push(instr_exe.display().to_string());
@@ -435,6 +437,7 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
         }
         "custom" => {
             let argv: Vec<String> = cfg.coverage.command.iter().map(|a| a.replace("{out}", &instr_exe.display().to_string())).collect();
+            coverage_flags = butterfly_ingest::build_flags::encode(argv.iter().map(String::as_str))?;
             run("coverage build", Cwd::Path(&src_root), &argv, &[])?;
         }
         other => bail!("unknown compiler kind {other:?} (clang | gcc | rustc | custom)"),
@@ -528,7 +531,7 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
                 // recorded with the flags it was built with (#325 F2).
                 let added = stack_usage_flag(kind, &cfg.compiler.common_flags, &v.flags);
                 flags.extend(added.iter().map(|f| f.to_string()));
-                flags_text = format!("{} {} {}", cfg.compiler.common_flags.join(" "), v.flags.join(" "), added.unwrap_or_default());
+                flags_text = butterfly_ingest::build_flags::encode(cc.split_whitespace().skip(1).chain(flags.iter().map(String::as_str)))?;
                 if kind == "rustc" {
                     let mut argv = split_cmd(&cc);
                     argv.extend(flags);
@@ -545,7 +548,7 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
             }
             _ => {
                 let argv: Vec<String> = v.command.iter().map(|a| a.replace("{out}", &vexe.display().to_string())).collect();
-                flags_text = argv.join(" ");
+                flags_text = butterfly_ingest::build_flags::encode(argv.iter().map(String::as_str))?;
                 run("variant build", Cwd::Held(&vheld), &argv, &[])?;
             }
         }
@@ -584,7 +587,7 @@ pub fn build(config_path: &Path) -> Result<(Vec<(String, PathBuf)>, PathBuf)> {
                 v.name,
                 compiler_version,
                 flags_text.trim(),
-                cfg.coverage.flags.join(" ")
+                coverage_flags
             )
             .as_bytes(),
         )?;

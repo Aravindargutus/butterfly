@@ -13,6 +13,9 @@
 //! Runs only when examples/c-per-test has been built, from a clean working
 //! copy (the results are bound to its commit); skipped otherwise.
 
+#[path = "../../testsupport/fixtures/receipt.rs"]
+mod receipt;
+
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -146,6 +149,10 @@ fn ingest(root: &Path, run: &Run, dir: &Path, extra: &[&str]) -> (Output, PathBu
     let ev = dir.join("evidence.json");
     let o = Command::new(BIN)
         .args(["ingest", run.build.to_str().unwrap(), "--source-root", root.to_str().unwrap()])
+        .arg("--build-record")
+        .arg(receipt::cli(root, &run.build, dir, true))
+        .arg("--build-info")
+        .arg(dir.join("fixture-info.txt"))
         .args(["--llvm-bin", &llvm_bin(root)])
         .args(["--monarch-results", run.results.to_str().unwrap(), "--monarch-profiles", run.cov.to_str().unwrap()])
         .args(extra)
@@ -1031,6 +1038,10 @@ fn the_builds_recorded_tools_are_never_run() {
         .env_remove("BUTTERFLY_LLVM_BIN")
         .env_remove("LLVM_BIN")
         .args(["ingest", run.build.to_str().unwrap(), "--source-root", root.to_str().unwrap()])
+        .arg("--build-record")
+        .arg(receipt::cli(root.as_path(), &run.build, dir.as_path(), true))
+        .arg("--build-info")
+        .arg(dir.join("fixture-info.txt"))
         .args(["--monarch-results", run.results.to_str().unwrap(), "--monarch-profiles", run.cov.to_str().unwrap(), "-o", dir.join("ev2.json").to_str().unwrap()])
         .output()
         .unwrap();
@@ -1097,6 +1108,10 @@ fn llvm_bin_in_the_environment_chooses_the_tools() {
         .env_remove("BUTTERFLY_LLVM_BIN")
         .env("LLVM_BIN", llvm_bin(&root))
         .args(["ingest", run.build.to_str().unwrap(), "--source-root", root.to_str().unwrap()])
+        .arg("--build-record")
+        .arg(receipt::cli(root.as_path(), &run.build, dir.as_path(), true))
+        .arg("--build-info")
+        .arg(dir.join("fixture-info.txt"))
         .args(["--monarch-results", run.results.to_str().unwrap(), "--monarch-profiles", run.cov.to_str().unwrap(), "-o", ev.to_str().unwrap()])
         .output()
         .unwrap();

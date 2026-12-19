@@ -58,6 +58,12 @@ enum Cmd {
         /// intend to include.
         #[arg(long)]
         allow_external_source: bool,
+        /// Original paths and digests for debug-only remaps. Keep coverage paths literal.
+        #[arg(long)]
+        source_origins: Option<PathBuf>,
+        /// Trusted clean-snapshot build record. Required for Monarch test credit.
+        #[arg(long)]
+        build_record: Option<PathBuf>,
         /// Directory containing llvm-objdump (default: rustup llvm-tools).
         #[arg(long)]
         llvm_bin: Option<PathBuf>,
@@ -1053,6 +1059,8 @@ fn main() -> Result<()> {
             build_info,
             source_root,
             allow_external_source,
+            source_origins,
+            build_record,
             llvm_bin,
             trace,
             ozone_report,
@@ -1107,6 +1115,8 @@ fn main() -> Result<()> {
                 opts.source_root = source_root;
             }
             opts.allow_external_source = allow_external_source;
+            opts.source_origins = source_origins;
+            opts.build_record = build_record;
             opts.llvm_bin = llvm_bin;
             opts.ozone_report = ozone_report;
             if trace.is_some() {

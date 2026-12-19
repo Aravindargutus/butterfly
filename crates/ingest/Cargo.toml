@@ -26,6 +26,10 @@ toml = "0.8"
 libc.workspace = true
 yaml-rust2.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Xcode's installed CodeResources records SHA-256 in base64.
+base64 = "0.22"
+
 [dev-dependencies]
 # The one place that decides what a missing fixture means (#227). Test-only:
 # nothing in src/ touches it.

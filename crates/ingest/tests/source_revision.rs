@@ -394,16 +394,24 @@ fn a_source_root_in_a_subdirectory_finds_the_repository_above_it() {
     assert_eq!(changes(&r), vec![("fw/src/a.c".to_string(), Change::Content)], "paths are relative to the repository's top");
 }
 
+/// A file outside the working copy is listed as unversioned, not judged.
+/// A name outside it that no file is at here is a doubt: a source of the
+/// working copy, its name remapped (`-fdebug-prefix-map`,
+/// `--remap-path-prefix`), is named so, and an edit to it read clean
+/// (review of 4fd7b20).
 #[test]
 fn sources_outside_the_repository_are_listed_as_unversioned_not_modified() {
     let d = standard();
     let sdk = scratch("sdk");
     write(&sdk, "include/sdk.h", "#define SDK 1\n");
-    let r = run(&d, &[d.join("src/a.c")], &[sdk.join("include/sdk.h"), PathBuf::from("/usr/include/definitely-not-here.h")]);
+    let r = run(&d, &[d.join("src/a.c")], &[sdk.join("include/sdk.h")]);
     assert_eq!(r.state, SourceState::Clean, "{r:#?}");
-    assert_eq!(r.unversioned_count, 2);
+    assert_eq!(r.unversioned_count, 1);
     assert!(r.unversioned.contains(&sdk.join("include/sdk.h").display().to_string()), "{:?}", r.unversioned);
     assert!(r.modified.is_empty());
+    let gone = PathBuf::from("/usr/include/definitely-not-here.h");
+    let why = unknown_reason(&run(&d, &[d.join("src/a.c")], &[sdk.join("include/sdk.h"), gone.clone()]));
+    assert!(why.starts_with(&format!("{}: the line tables name it outside the working copy, and no file is at that name on this machine", gone.display())), "{why}");
 }
 
 // ---- names without a directory --------------------------------------------
@@ -779,11 +787,13 @@ fn an_absolute_name_is_judged_only_by_the_md5_the_line_tables_record() {
     let r = run_recorded(&d, &a, &[(a[0].clone(), md5_of("int a(void) {\n  return 2;\n}\n"))]);
     assert_eq!((changes(&r), r.verified_count), (vec![], 0), "{r:#?}");
     assert!(unknown_reason(&r).starts_with("src/a.c: the line tables record an MD5"), "{r:#?}");
-    // outside the working copy: listed, not judged, so no doubt
+    // External files still have to agree with any recorded digest.
     let outside = scratch("abs-outside");
     write(&outside, "sys.h", "#define S 1\n");
     let r = run_recorded(&d, &a, &[(outside.join("sys.h"), md5_of("#define S 0\n"))]);
-    assert_eq!((r.state.clone(), r.unversioned.clone()), (SourceState::Clean, vec![outside.join("sys.h").display().to_string()]), "{r:#?}");
+    assert!(unknown_reason(&r).contains("MD5"));
+    let r = run_recorded(&d, &a, &[(outside.join("sys.h"), md5_of("#define S 1\n"))]);
+    assert_eq!(r.state, SourceState::Clean);
     // however many: one doubt per reason, five named
     let names: Vec<(PathBuf, Recorded)> = (0..7)
         .map(|i| {
@@ -1274,6 +1284,237 @@ fn dotdot_after_a_symlinked_directory_names_the_file_the_kernel_reaches() {
     assert_eq!((r.state.clone(), changes(&r)), (SourceState::Modified, vec![("a/util.c".to_string(), Change::Missing)]), "{r:#?}");
 }
 
+/// A Rust toolchain at `dir` built from `commit`: precompiled libraries,
+/// `core` naming `/rustc/<commit>/`, each holding the units `units`
+/// (`(crate, unit name)`).
+fn toolchain(dir: &Path, commit: &str, units: &[(&str, &str)]) -> PathBuf {
+    let lib = dir.join("lib/rustlib/x86_64-unknown-linux-gnu/lib");
+    fs::create_dir_all(&lib).unwrap();
+    fs::write(lib.join("libcore-0123456789abcdef.rlib"), format!("!<arch>\n... /rustc/{commit}/library/core/src/lib.rs ...")).unwrap();
+    for (krate, unit) in units {
+        let f = lib.join(format!("lib{krate}-0123456789abcdef.rlib"));
+        let mut b = fs::read(&f).unwrap_or_else(|_| b"!<arch>\n".to_vec());
+        b.extend_from_slice(format!(" {unit} ").as_bytes());
+        fs::write(f, b).unwrap();
+    }
+    dir.to_path_buf()
+}
+
+/// As `run`, with these Rust toolchains on the machine, and each line-table
+/// name given by these units (`DW_AT_name`, `DW_AT_comp_dir`).
+fn run_with_toolchains(start: &Path, read: &[PathBuf], dwarf: &[(PathBuf, Vec<(String, String)>)], sysroots: Vec<PathBuf>) -> SourceRevision {
+    let bytes: Vec<Vec<u8>> = read.iter().map(|p| fs::read(p).unwrap()).collect();
+    let mut files: Vec<BuildFile> =
+        read.iter().zip(&bytes).map(|(p, b)| BuildFile { path: p.clone(), bytes: Some(b.as_slice()), recorded: Recorded::Nothing, spelled: None }).collect();
+    files.extend(dwarf.iter().map(|(p, _)| BuildFile { path: p.clone(), bytes: None, recorded: Recorded::Nothing, spelled: None }));
+    let mut req = Request::new(start.to_path_buf(), files);
+    req.git = Some(git_exe());
+    req.rust_sysroots = sysroots;
+    req.line_units = dwarf
+        .iter()
+        .map(|(p, u)| {
+            (
+                p.clone(),
+                u.iter()
+                    .map(|(name, dir)| butterfly_ingest::objectcode::SourceUnit {
+                        name: name.clone(),
+                        dir: dir.clone(),
+                        rust: Some(butterfly_ingest::objectcode::RustCompiler { producer: "rustc".into(), target: "ELF/X86_64/true/true".into() }),
+                        ..Default::default()
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    let r = inspect(&req);
+    r.check().unwrap_or_else(|e| panic!("{e}: {r:#?}"));
+    r
+}
+
+/// The Rust toolchain's own sources: the precompiled standard library names
+/// them under `/rustc/<rustc's commit>/`, and `core` pulls in `portable-simd`
+/// and `stdarch` by `#[path]`, so every std-linked Rust binary's line tables
+/// hold names like `/rustc/<commit>/library/core/src/../../stdarch/...`, with
+/// a `..` after the missing `/rustc`. Such a name is outside the working
+/// copy, not a doubt, only where every unit whose line tables give it is
+/// one of the toolchain's own precompiled units: built in `/rustc/<commit>`,
+/// and held, by its full name, in a precompiled library of a toolchain here
+/// built from that commit. Neither the text nor a file of that name in
+/// rust-src is enough: a project can remap its own sources onto the same
+/// spelling, and an edit to one read clean (reviews of 494df9f and 9a3d872).
+#[test]
+fn the_rust_toolchains_own_names_are_outside_the_working_copy_only_where_its_own_units_give_them() {
+    if Path::new("/rustc").symlink_metadata().is_ok() {
+        butterfly_testsupport::fixture_missing("a machine without /rustc, where the toolchain's names are at no directory");
+        return;
+    }
+    let d = standard();
+    let app = [d.join("src/a.c")];
+    let commit = "8bab26f4f68e0e26f0bb7960be334d5b520ea452";
+    let root = format!("/rustc/{commit}");
+    let core = format!("{root}/library/core/src/lib.rs/@/core.318a34b566a36fe-cgu.0");
+    let std = format!("{root}/library/std/src/lib.rs/@/std.7648081134ee26d8-cgu.0");
+    let unit = |name: &str, dir: &str| (name.to_string(), dir.to_string());
+    let simd = PathBuf::from(format!("{root}/library/core/src/../../portable-simd/crates/core_simd/src/masks.rs"));
+    let ours = toolchain(&scratch("tc-ours"), commit, &[("core", &core), ("std", &std)]);
+    let by_core = vec![unit(&core, &root)];
+    // Literal names in a fake archive are not compilation units.
+    let r = run_with_toolchains(&d, &app, &[(simd.clone(), vec![unit(&core, &root), unit(&std, &root)])], vec![ours.clone()]);
+    assert!(unknown_reason(&r).contains("which no Rust toolchain here holds"));
+    let refused = |r: &SourceRevision, name: &Path, by: &str| {
+        let why = unknown_reason(r);
+        assert!(why.contains(&name.display().to_string()) && why.contains(by) && why.contains("only the Rust toolchain's own precompiled units give"), "{name:?}: {why}");
+    };
+    // The same rule applies to a dependency path.
+    let dep = PathBuf::from("/rust/deps/addr2line-0.25.1/src/frame.rs");
+    let r = run_with_toolchains(&d, &app, &[(dep.clone(), vec![unit(&std, &root)])], vec![ours.clone()]);
+    assert!(unknown_reason(&r).contains("Rust source ownership"));
+    // the same name, given by a project's unit: whose file it is is not known
+    let why = unknown_reason(&run_with_toolchains(&d, &app, &[(dep.clone(), vec![unit("src/f.c", "/build/proj")])], vec![ours.clone()]));
+    assert!(why.contains("Rust source ownership") && why.contains("src/f.c"), "{why}");
+    // a /rustc/<commit>/ name without a `..`, a project's whole tree mapped
+    // there (-fdebug-prefix-map <wc>=/rustc/<commit>): the unit says whose
+    let flat = PathBuf::from(format!("{root}/src/f.c"));
+    refused(&run_with_toolchains(&d, &app, &[(flat.clone(), vec![unit("src/f.c", &root)])], vec![ours.clone()]), &flat, "src/f.c");
+    // the review's case: the project's own unit, its source remapped onto a
+    // name rust-src holds, built in the project's directory
+    let mapped = PathBuf::from(format!("{root}/sensors/../library/core/src/lib.rs"));
+    let sensors = format!("{root}/sensors/../library/core/src/lib.rs/@/sensors.c757469362a7baa9-cgu.0");
+    refused(&run_with_toolchains(&d, &app, &[(mapped.clone(), vec![unit(&sensors, "/work/live-rs")])], vec![ours.clone()]), &mapped, "/work/live-rs");
+    // ... or saying it was built in /rustc/<commit>: no toolchain holds it
+    refused(&run_with_toolchains(&d, &app, &[(mapped.clone(), vec![unit(&sensors, &root)])], vec![ours.clone()]), &mapped, "sensors.c757469362a7baa9-cgu.0");
+    // the toolchain's unit and a project's both give it: a project's own unit
+    // naming the standard library where rustc has no rust-src to name
+    refused(
+        &run_with_toolchains(&d, &app, &[(simd.clone(), vec![unit(&core, &root), unit("h.rs/@/h.707ded882eacd1c0-cgu.0", "/work/h")])], vec![ours.clone()]),
+        &simd,
+        "which no Rust toolchain here holds",
+    );
+    // a toolchain unit's name, built elsewhere
+    refused(&run_with_toolchains(&d, &app, &[(simd.clone(), vec![unit(&core, "/work")])], vec![ours.clone()]), &simd, "built in /work");
+    // no unit recorded; no toolchain here; one built from another commit;
+    // one that does not hold that unit
+    refused(&run_with_toolchains(&d, &app, &[(simd.clone(), vec![])], vec![ours.clone()]), &simd, "no unit that gives it is recorded");
+    refused(&run_with_toolchains(&d, &app, &[(simd.clone(), by_core.clone())], vec![]), &simd, "which no Rust toolchain here holds");
+    let other = toolchain(&scratch("tc-other"), "969b803cbe1d4499f841ae0a49c637d8c70a0458", &[("std", &std)]);
+    refused(&run_with_toolchains(&d, &app, &[(simd.clone(), by_core.clone())], vec![other]), &simd, "which no Rust toolchain here holds");
+    let bare = toolchain(&scratch("tc-bare"), commit, &[]);
+    refused(&run_with_toolchains(&d, &app, &[(simd.clone(), by_core.clone())], vec![bare]), &simd, "which no Rust toolchain here holds");
+    // no such name: each stays the doubt any `..` after a missing name is
+    for name in [
+        format!("{root}/library/../../../etc/x.rs"),
+        format!("/rustc/{}/library/core/src/../x.rs", &commit[..39]),
+        format!("/rustc/{}/library/core/src/../x.rs", commit.to_uppercase()),
+        format!("/rustcx/{commit}/library/core/src/../x.rs"),
+    ] {
+        let why = unknown_reason(&run_with_toolchains(&d, &app, &[(PathBuf::from(&name), by_core.clone())], vec![ours.clone()]));
+        assert!(why.contains(&name) && why.contains("after a name that no directory is at now"), "{name}: {why}");
+    }
+}
+
+/// Through ingest, with clang's own line tables, for C and C++ (review of
+/// 4fd7b20): a source of the working copy whose name the build remapped out
+/// of it (`-fdebug-prefix-map`) onto a name no file is at here -- an
+/// ordinary prefix, or a Rust toolchain's /rustc/<commit> -- is never read
+/// clean: before an edit or after one, which file the build read is not
+/// known.
+#[test]
+fn ingest_does_not_read_a_c_or_cpp_source_remapped_out_of_the_working_copy_as_clean() {
+    let Some(clang) = clang() else {
+        butterfly_testsupport::fixture_missing("clang on PATH, to compile the objects whose line tables this reads");
+        return;
+    };
+    let commit = "8bab26f4f68e0e26f0bb7960be334d5b520ea452";
+    for (src, driver) in [("src/f.c", clang.clone()), ("src/g.cpp", clang.with_file_name("clang++"))] {
+        if !driver.is_file() {
+            butterfly_testsupport::fixture_missing("clang++ beside clang");
+            continue;
+        }
+        for to in ["/build/proj".to_string(), format!("/rustc/{commit}")] {
+            let d = repo_with("remap-cc", &[("src/a.c", "int a(void) {\n  return 1;\n}\n"), (src, "int is_fault(int n) {\n  return n < 0;\n}\n")]);
+            let top = d.canonicalize().unwrap();
+            let out = scratch("remap-cc-out");
+            let object = out.join("f.o");
+            let cc = Command::new(&driver)
+                .current_dir(&top)
+                .args(["-c", "-O0", "-g"])
+                .arg(format!("-fdebug-prefix-map={}={to}", top.display()))
+                .arg(src)
+                .arg("-o")
+                .arg(&object)
+                .output()
+                .unwrap();
+            assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+            fs::write(out.join("coverage.json"), export(&[top.join("src/a.c").to_str().unwrap()])).unwrap();
+            let ingest = || {
+                let opts = butterfly_ingest::IngestOptions {
+                    coverage_json: out.join("coverage.json"),
+                    objects: vec![object.clone()],
+                    source_root: Some(top.clone()),
+                    ..Default::default()
+                };
+                butterfly_ingest::ingest(&opts).unwrap().provenance.source_revision.unwrap()
+            };
+            let why = unknown_reason(&ingest());
+            assert!(why.contains(&format!("{to}/{src}")), "{src} -> {to}: {why}");
+            write(&top, src, "int is_fault(int n) {\n  return n > 0;\n}\n");
+            assert!(!matches!(ingest().state, SourceState::Clean), "{src} -> {to}: an edit reads clean");
+        }
+    }
+}
+
+/// Through ingest, with rustc's own line tables (review of 9a3d872): a
+/// project's crate whose source is remapped onto a name the standard library
+/// has (`--remap-path-prefix <src>=/rustc/<commit>/sensors/../library/core/src`)
+/// is not taken for the toolchain's, whatever rust-src holds: the unit that
+/// gives it is the project's.
+#[test]
+fn ingest_does_not_take_a_remapped_project_unit_for_the_rust_toolchains() {
+    if Path::new("/rustc").symlink_metadata().is_ok() {
+        butterfly_testsupport::fixture_missing("a machine without /rustc");
+        return;
+    }
+    let Some(rustc) = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("rustc")).find(|c| c.is_file())) else {
+        butterfly_testsupport::fixture_missing("rustc on PATH, to compile the unit whose line tables this reads");
+        return;
+    };
+    let vv = Command::new(&rustc).arg("-vV").output().unwrap();
+    let commit = String::from_utf8_lossy(&vv.stdout).lines().find_map(|l| l.strip_prefix("commit-hash: ").map(str::to_string)).unwrap();
+    let d = repo_with(
+        "rust-remap",
+        &[
+            ("src/a.c", "int a(void) {\n  return 1;\n}\n"),
+            ("src/lib.rs", "#![no_std]\n#[unsafe(no_mangle)]\npub extern \"C\" fn is_fault(n: i32) -> i32 {\n    (n < 0) as i32\n}\n"),
+        ],
+    );
+    let top = d.canonicalize().unwrap();
+    let out = scratch("rust-remap-out");
+    let object = out.join("mapped.o");
+    let run = Command::new(&rustc)
+        .current_dir(&top)
+        .args(["-g", "--edition", "2021", "--crate-name", "sensors", "--crate-type", "lib", "--emit=obj"])
+        .arg(format!("--remap-path-prefix={}=/rustc/{commit}/sensors/../library/core/src", top.join("src").display()))
+        .arg(top.join("src/lib.rs"))
+        .arg("-o")
+        .arg(&object)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    // the coverage export names a C file of the project, as a mixed build's
+    // would; the Rust unit is named only by its line tables
+    fs::write(out.join("coverage.json"), export(&[top.join("src/a.c").to_str().unwrap()])).unwrap();
+    let ingest = || {
+        let opts =
+            butterfly_ingest::IngestOptions { coverage_json: out.join("coverage.json"), objects: vec![object.clone()], source_root: Some(top.clone()), ..Default::default() };
+        butterfly_ingest::ingest(&opts).unwrap().provenance.source_revision.unwrap()
+    };
+    let why = unknown_reason(&ingest());
+    assert!(why.contains("sensors.") && why.contains("only the Rust toolchain's own precompiled units give"), "{why}");
+    // edited since: still not clean
+    write(&top, "src/lib.rs", "#![no_std]\n#[unsafe(no_mangle)]\npub extern \"C\" fn is_fault(n: i32) -> i32 {\n    (n > 0) as i32\n}\n");
+    assert!(!matches!(ingest().state, SourceState::Clean), "an edit to the remapped source reads clean");
+}
+
 /// An image whose line tables were not read names none of the files its
 /// code was compiled from: the record is unknown and names it, one doubt
 /// however many, unless a file is modified.
@@ -1750,4 +1991,1254 @@ fn a_placement_through_a_link_out_of_the_working_copy_is_shown_by_it() {
     let r = run_recorded(&d, &[d.join("src/app.c")], &[(PathBuf::from("../util.c"), md5_of(u))]);
     let by = format!("{} (through a link, at lib/util.c)", outer.join("util.c").display());
     assert!(matches!(&r.state, SourceState::Unknown(why) if why.contains(&by)), "{r:#?}");
+}
+
+#[test]
+fn original_sources_are_bound_to_the_objects_and_bytes_before_revision_credit() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    let Some(cc) = clang() else {
+        butterfly_testsupport::fixture_missing("clang");
+        return;
+    };
+    let code = "int sensor(int n){return n<0;}\n";
+    let d = repo_with("origins", &[("a.c", "int a(void){\nreturn 1;\n}\n"), ("original.c", code), ("copy.c", code)]);
+    let out = scratch("origin-build");
+    let original = d.join("original.c");
+    let copy = d.join("copy.c");
+    let obj = out.join("s.o");
+    let compile = Command::new(cc)
+        .current_dir(&d)
+        .arg("-gdwarf-5")
+        .arg(format!("-fdebug-prefix-map={}={}", original.display(), copy.display()))
+        .arg("-c")
+        .arg(&original)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .unwrap();
+    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    let coverage = out.join("cov.json");
+    fs::write(&coverage, export(&[d.join("a.c").to_str().unwrap()])).unwrap();
+    let mut options = butterfly_ingest::IngestOptions { coverage_json: coverage, objects: vec![obj.clone()], source_root: Some(d.clone()), ..Default::default() };
+    let digest = |file: &Path| format!("{:x}", Sha256::digest(fs::read(file).unwrap()));
+    let manifest = json!({"schema":"butterfly-source-origins/1","artifacts":[digest(&obj)],"files":[{"recorded":copy,"source":original,"sha256":digest(&original)}]});
+    let path = out.join("origins.json");
+    let save = |m: &serde_json::Value| fs::write(&path, m.to_string()).unwrap();
+    let run = |o: &butterfly_ingest::IngestOptions| butterfly_ingest::ingest(o).map(|e| e.provenance);
+    save(&manifest);
+    options.source_origins = Some(path.clone());
+    let proof = run(&options).unwrap();
+    assert_eq!(proof.source_revision.unwrap().state, SourceState::Clean);
+    assert!(proof.inputs.iter().any(|i| i.role == "source-origins" && i.sha256 == digest(&path)));
+    for pointer in ["/artifacts/0", "/files/0/recorded", "/files/0/sha256", "/schema"] {
+        let mut bad = manifest.clone();
+        *bad.pointer_mut(pointer).unwrap() = json!("wrong");
+        save(&bad);
+        assert!(run(&options).is_err(), "{pointer}");
+    }
+    let mut bad = manifest.clone();
+    bad["files"] = json!([]);
+    save(&bad);
+    assert!(run(&options).is_err());
+    // An alias can be used only with its build-time physical destination.
+    // The bytes at the second destination are identical, even after the
+    // original changes. The path check must be independent of that edit.
+    let alias = out.join("active.c");
+    std::os::unix::fs::symlink(&original, &alias).unwrap();
+    let mut via_link = manifest.clone();
+    via_link["files"][0]["source"] = json!(alias);
+    save(&via_link);
+    assert!(run(&options).unwrap_err().to_string().contains("physical path"));
+    via_link["files"][0]["resolved"] = json!(original);
+    save(&via_link);
+    assert_eq!(run(&options).unwrap().source_revision.unwrap().state, SourceState::Clean);
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&copy, &alias).unwrap();
+    assert!(run(&options).unwrap_err().to_string().contains("physical path"));
+
+    // An entry for an identical second unit must not collapse into the
+    // first. In particular the two units can have the very same identity.
+    let second = out.join("twin.o");
+    fs::copy(&obj, &second).unwrap();
+    let mut twice = manifest.clone();
+    twice["artifacts"] = json!([digest(&obj), digest(&second)]);
+    save(&twice);
+    options.objects.push(second);
+    assert!(run(&options).unwrap_err().to_string().contains("2 contributing"), "identical file entries were merged");
+    options.objects.pop();
+    save(&manifest);
+    write(&d, "README.md", "unrelated");
+    g(&d, &["add", "README.md"]);
+    g(&d, &["commit", "-qm", "add readme"]);
+    write(&d, "README.md", "changed");
+    // A map alone cannot prove a changed path was unrelated. A compiler
+    // can consume sources of any suffix, including inputs without rows.
+    assert!(unknown_reason(&run(&options).unwrap().source_revision.unwrap()).contains("README.md"));
+    write(&d, "README.md", "unrelated");
+    write(&d, "original.c", code.replace("n<0", "n>0"));
+    assert!(run(&options).is_err());
+    options.source_origins = None;
+    assert!(unknown_reason(&run(&options).unwrap().source_revision.unwrap()).contains("original.c"));
+}
+
+#[test]
+fn outside_sources_require_regular_files_and_matching_checksums() {
+    use std::os::unix::fs::symlink;
+    let d = standard();
+    let read = [d.join("src/a.c")];
+    let external = scratch("special");
+    let real = external.join("file.c");
+    fs::write(&real, "real").unwrap();
+    let fifo = external.join("fifo");
+    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let link = external.join("loop");
+    symlink(&link, &link).unwrap();
+    for path in [fifo, link, real.join("child")] {
+        assert!(matches!(run(&d, &read, &[path]).state, SourceState::Unknown(_)));
+    }
+    assert_eq!(run(&d, &read, std::slice::from_ref(&real)).state, SourceState::Clean);
+    assert!(matches!(run_recorded(&d, &read, &[(real, Recorded::Md5([1; 16]))]).state, SourceState::Unknown(_)));
+}
+
+#[test]
+fn a_map_of_all_visible_rows_does_not_clear_an_invisible_linked_source() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    let Some(cc) = clang() else {
+        butterfly_testsupport::fixture_missing("clang");
+        return;
+    };
+    let hidden = "int is_fault(int n){return n<0;}\n";
+    let d = repo_with("partial-lines", &[("controller.c", "extern int is_fault(int);\nint control(int n){\nreturn is_fault(n);\n}\n"), ("fault.c", hidden)]);
+    let out = scratch("partial-link");
+    let image = out.join("sensor");
+    let visible = d.join("controller.c");
+    for (src, flag, object) in [("controller.c", "-gdwarf-4", "controller.o"), ("fault.c", "-g0", "fault.o")] {
+        assert!(Command::new(&cc).args(["-fPIC", flag, "-c"]).arg(d.join(src)).arg("-o").arg(out.join(object)).status().unwrap().success());
+    }
+    let mode = if cfg!(target_os = "macos") { "-dynamiclib" } else { "-shared" };
+    assert!(Command::new(&cc).current_dir(&out).args([mode, "controller.o", "fault.o", "-o", "sensor"]).status().unwrap().success());
+    let digest = |file: &Path| format!("{:x}", Sha256::digest(fs::read(file).unwrap()));
+    let mut artifacts = vec![digest(&image)];
+    if cfg!(target_os = "macos") {
+        assert!(Command::new("xcrun").arg("dsymutil").arg(&image).status().unwrap().success());
+        artifacts.push(digest(&out.join("sensor.dSYM/Contents/Resources/DWARF/sensor")));
+    }
+    let coverage = out.join("cov.json");
+    fs::write(&coverage, export(&[visible.to_str().unwrap()])).unwrap();
+    let map = out.join("map.json");
+    fs::write(
+        &map,
+        json!({"schema":"butterfly-source-origins/1","artifacts":artifacts,
+        "files":[{"recorded":visible,"source":visible,"sha256":digest(&visible)}]})
+        .to_string(),
+    )
+    .unwrap();
+    let opts = butterfly_ingest::IngestOptions { coverage_json: coverage, objects: vec![image], source_root: Some(d.clone()), source_origins: Some(map), ..Default::default() };
+    let run = || butterfly_ingest::ingest(&opts).unwrap().provenance.source_revision.unwrap();
+    assert_eq!(run().state, SourceState::Clean);
+    write(&d, "fault.c", hidden.replace("n<0", "n>0"));
+    assert!(unknown_reason(&run()).contains("fault.c"));
+    write(&d, "fault.c", hidden);
+    assert_eq!(run().state, SourceState::Clean);
+}
+
+#[test]
+fn an_unnamed_gitlink_and_inputs_without_standard_extensions_are_audited() {
+    let d = standard();
+    let sub = d.join("lib");
+    write(&d, "lib/fault.ipp", "original");
+    g(&sub, &["init", "-q"]);
+    g(&sub, &["add", "-A"]);
+    g(&sub, &["commit", "-qm", "submodule"]);
+    g(&d, &["add", "lib"]);
+    g(&d, &["commit", "-qm", "record submodule"]);
+    let inspect = || {
+        run_recorded_with(&d, &[], &[(d.join("src/a.c"), Recorded::Nothing)], |q| {
+            q.line_units.entry(d.join("src/a.c")).or_default();
+        })
+    };
+    assert_eq!(inspect().state, SourceState::Clean);
+    write(&sub, "fault.ipp", "changed");
+    assert!(unknown_reason(&inspect()).contains("fault.ipp"));
+    write(&sub, "fault.ipp", "original");
+    assert_eq!(inspect().state, SourceState::Clean);
+    write(&d, "fault.def", "int is_fault(int n) { return n > 0; }");
+    assert!(unknown_reason(&inspect()).contains("fault.def"));
+    g(&d, &["add", "fault.def"]);
+    assert!(unknown_reason(&inspect()).contains("fault.def"));
+}
+
+#[test]
+fn an_ingest_without_line_tables_still_checks_unlisted_inputs() {
+    let d = standard();
+    let inspect = || run_recorded_with(&d, &[d.join("src/a.c")], &[], |q| q.audit_checkout = true);
+    assert_eq!(inspect().state, SourceState::Clean);
+    write(&d, "src/inc.h", "#define X 2");
+    assert!(unknown_reason(&inspect()).contains("inc.h"));
+    g(&d, &["restore", "src/inc.h"]);
+    assert_eq!(inspect().state, SourceState::Clean);
+    // A calibration input can have exactly the header of a coverage export.
+    write(&d, "calibration.json", format!(r#"{{"data":[{{"files":[]}}],"value":"{}"}}"#, "1".repeat(64)));
+    assert!(unknown_reason(&inspect()).contains("calibration.json"));
+}
+
+#[test]
+fn replacement_refs_do_not_change_what_the_named_commit_holds() {
+    let d = standard();
+    let original = head(&d);
+    write(&d, "src/a.c", "int a(void) { return 2; }");
+    g(&d, &["add", "src/a.c"]);
+    let tree = g(&d, &["write-tree"]);
+    let replacement = g(&d, &["commit-tree", tree.trim(), "-m", "different source"]);
+    g(&d, &["replace", "HEAD", replacement.trim()]);
+    assert_eq!(g(&d, &["status", "--porcelain"]).trim(), "");
+    let r = run(&d, &[d.join("src/a.c")], &[]);
+    assert_eq!(r.id.as_ref().unwrap().revision, original);
+    assert_eq!(r.state, SourceState::Modified, "{r:#?}");
+}
+
+#[test]
+fn loose_selector_needs_the_build_time_destination() {
+    let d = repo_with("selector", &[("a.c", "a"), ("b.c", "b")]);
+    let selected = d.join("active.c");
+    let audit = || run_recorded_with(&d, &[], &[(selected.clone(), Recorded::Nothing)], |q| q.audit_checkout = true);
+    for target in ["a.c", "b.c"] {
+        std::os::unix::fs::symlink(target, &selected).unwrap();
+        assert!(unknown_reason(&audit()).contains("active.c"));
+        g(&d, &["add", "active.c"]);
+        assert!(unknown_reason(&audit()).contains("active.c"));
+        fs::remove_file(&selected).unwrap();
+    }
+    std::os::unix::fs::symlink("b.c", &selected).unwrap();
+    g(&d, &["commit", "-qm", "record selector"]);
+    assert_eq!(audit().state, SourceState::Clean);
+}
+
+#[test]
+fn zero_exit_with_an_inventory_warning_is_not_a_complete_git_listing() {
+    let d = standard();
+    let tool = scratch("git-listing");
+    for answer in ["echo 'omitted generated/' >&2", "printf 'partial'"] {
+        let exe = stub(&tool, &format!("case \"$*\" in *ls-files*--others*) {answer}; exit 0;; esac\nexec '{}' \"$@\"", git_exe().display()));
+        let r = run_recorded_with(&d, &[], &[(d.join("src/a.c"), Recorded::Nothing)], |q| {
+            q.audit_checkout = true;
+            q.git = Some(exe);
+        });
+        assert!(unknown_reason(&r).contains("ls-files"), "{r:?}");
+    }
+}
+
+#[test]
+fn source_inventory_includes_the_checksum_of_a_header_without_line_rows() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    let Some(cc) = clang() else {
+        butterfly_testsupport::fixture_missing("clang");
+        return;
+    };
+    for ext in ["c", "cpp"] {
+        let d = repo_with("rowless", &[("a.c", "int a(void){\nreturn 1;\n}\n"), ("threshold.h", "typedef int level_t;\n#define CUT 0\n")]);
+        let name = format!("fault.{ext}");
+        write(&d, &name, "#include \"threshold.h\"\nint fault(level_t n){return n<CUT;}\n");
+        g(&d, &["add", &name]);
+        g(&d, &["commit", "-qm", "add sensor"]);
+        let src = d.join(&name);
+        let hdr = d.join("threshold.h");
+        let out = scratch("header-build");
+        let obj = out.join("fault.o");
+        assert!(Command::new(&cc).current_dir(&d).args(["-gdwarf-5", "-c"]).arg(&src).arg("-o").arg(&obj).status().unwrap().success());
+        let coverage = out.join("cov.json");
+        fs::write(&coverage, export(&[d.join("a.c").to_str().unwrap()])).unwrap();
+        let mut opts = butterfly_ingest::IngestOptions { coverage_json: coverage, objects: vec![obj.clone()], source_root: Some(d.clone()), ..Default::default() };
+        let run = |o: &butterfly_ingest::IngestOptions| butterfly_ingest::ingest(o).map(|e| e.provenance.source_revision.unwrap());
+        let digest = |p: &Path| format!("{:x}", Sha256::digest(fs::read(p).unwrap()));
+        let entry = |p: &Path| json!({"recorded":p,"source":p,"sha256":digest(p)});
+        let path = out.join("origins.json");
+        let save = |files: serde_json::Value| fs::write(&path, json!({"schema":"butterfly-source-origins/1","artifacts":[digest(&obj)],"files":files}).to_string()).unwrap();
+        assert_eq!(run(&opts).unwrap().state, SourceState::Clean);
+        opts.source_origins = Some(path.clone());
+        save(json!([entry(&src)]));
+        assert!(run(&opts).unwrap_err().to_string().contains("threshold.h"));
+        save(json!([entry(&src), entry(&hdr)]));
+        assert_eq!(run(&opts).unwrap().state, SourceState::Clean);
+        write(&d, "threshold.h", "typedef int level_t;\n#define CUT -9\n");
+        g(&d, &["commit", "-qam", "change threshold without rebuilding"]);
+        save(json!([entry(&src), entry(&hdr)]));
+        assert!(run(&opts).unwrap_err().to_string().contains("DWARF checksum"));
+        opts.source_origins = None;
+        assert!(unknown_reason(&run(&opts).unwrap()).contains("threshold.h"));
+    }
+}
+
+#[test]
+fn an_unresolved_merge_counts_once_even_when_the_file_matches_head() {
+    let d = standard();
+    g(&d, &["checkout", "-qb", "other"]);
+    write(&d, "README.md", "other\n");
+    g(&d, &["commit", "-qam", "other"]);
+    g(&d, &["checkout", "-q", "main"]);
+    write(&d, "README.md", "ours\n");
+    g(&d, &["commit", "-qam", "ours"]);
+    let merge = Command::new(git_exe())
+        .current_dir(&d)
+        .env_clear()
+        .env("HOME", &d)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "merge", "--no-edit", "other"])
+        .output()
+        .unwrap();
+    assert!(!merge.status.success());
+    assert_eq!(g(&d, &["ls-files", "-u"]).lines().count(), 3);
+    for text in ["ours\n", "different\n"] {
+        write(&d, "README.md", text);
+        let r = run_recorded_with(&d, &[], &[(d.join("src/a.c"), Recorded::Nothing)], |q| q.audit_checkout = true);
+        assert!(unknown_reason(&r).contains("README.md"));
+        assert_eq!(r.outside_build, Some(1));
+    }
+}
+
+#[test]
+fn rust_dwarf5_codegen_label_is_not_a_missing_project_file() {
+    let d = repo_with("rust-index-zero", &[("a.c", "int a(void){\nreturn 1;\n}\n"), ("sensor.rs", "#![no_std]\npub fn fault(x:i32)->bool{x<0}\n")]);
+    let out = scratch("index-zero-build");
+    let src = d.join("sensor.rs");
+    let coverage = out.join("cov.json");
+    fs::write(&coverage, export(&[d.join("a.c").to_str().unwrap()])).unwrap();
+    let mut objects = Vec::new();
+    for v in ["4", "5"] {
+        let o = out.join(format!("sensor{v}.o"));
+        assert!(Command::new("rustc")
+            .current_dir(&d)
+            .args(["-g", "--crate-type=lib", "--emit=obj"])
+            .arg(format!("-Cdwarf-version={v}"))
+            .arg(&src)
+            .arg("-o")
+            .arg(&o)
+            .status()
+            .unwrap()
+            .success());
+        objects.push(o);
+    }
+    let run = |order: Vec<PathBuf>| {
+        let opts = butterfly_ingest::IngestOptions { coverage_json: coverage.clone(), objects: order, source_root: Some(d.clone()), ..Default::default() };
+        butterfly_ingest::ingest(&opts).unwrap().provenance.source_revision.unwrap()
+    };
+    assert_eq!(run(objects.clone()).state, SourceState::Clean);
+    objects.reverse();
+    assert_eq!(run(objects.clone()).state, SourceState::Clean);
+    write(&d, "sensor.rs", "#![no_std]\npub fn fault(x:i32)->bool{x>0}\n");
+    assert_ne!(run(objects).state, SourceState::Clean);
+}
+
+// The fixture fixes the compiler spelling and coverage spelling independently.
+// In all cases the two tracked alternatives have opposite behaviour.
+fn coverage_binding(case: &str) {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::symlink;
+
+    let Some(cc) = clang() else {
+        butterfly_testsupport::fixture_missing("clang");
+        return;
+    };
+    let original = "int f(int n){\nreturn n<0;\n}\n";
+    let other = "int f(int n){\nreturn n>0;\n}\n";
+    let d = repo_with("coverage-binding", &[("a/f.c", original), ("b/f.c", other), ("host.c", "int host(void){\nreturn 1;\n}\n")]);
+    let out = scratch("coverage-origin");
+    let selected = d.join("sel");
+    let src = d.join("a/f.c");
+    let twin = d.join("b/f.c");
+    let alias = case == "alias";
+    let built = if alias {
+        for dir in ["a", "b"] {
+            symlink("../host.c", d.join(dir).join("host.c")).unwrap();
+        }
+        g(&d, &["add", "a/host.c", "b/host.c"]);
+        g(&d, &["commit", "-qm", "shared host"]);
+        symlink("a", &selected).unwrap();
+        selected.join("host.c")
+    } else {
+        src.clone()
+    };
+    let recorded = if case == "joint" { &twin } else { &built };
+    let obj = out.join("f.o");
+    let mut compiler = Command::new(cc);
+    if case == "joint" {
+        compiler.arg(format!("-ffile-prefix-map={}={}", src.display(), twin.display()));
+    }
+    let compiled = compiler.current_dir(&d).args(["-gdwarf-4", "-c"]).arg(&built).arg("-o").arg(&obj).output().unwrap();
+    assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stderr));
+    let digest = |p: &Path| format!("{:x}", Sha256::digest(fs::read(p).unwrap()));
+    let map = out.join("map.json");
+    fs::write(
+        &map,
+        json!({"schema":"butterfly-source-origins/1","artifacts":[digest(&obj)],
+        "files":[{"recorded":recorded,"source":built,"resolved":built.canonicalize().unwrap(),"sha256":digest(&built)}]})
+        .to_string(),
+    )
+    .unwrap();
+    let coverage = out.join("cov.json");
+    let info = out.join("build-info.txt");
+    let mut options = butterfly_ingest::IngestOptions {
+        coverage_json: coverage.clone(),
+        objects: vec![obj],
+        source_root: Some(d.clone()),
+        source_origins: Some(map.clone()),
+        ..Default::default()
+    };
+    let write_cov = |path: &Path| fs::write(&coverage, export(&[path.to_str().unwrap()])).unwrap();
+    let ingest = |o: &butterfly_ingest::IngestOptions| butterfly_ingest::ingest(o).map(|e| e.provenance.source_revision.unwrap());
+    write_cov(&built);
+    assert_eq!(ingest(&options).unwrap().state, SourceState::Clean);
+    if alias {
+        let loose = selected.join("f.c");
+        for dir in ["a", "b", "a"] {
+            fs::remove_file(&selected).unwrap();
+            symlink(dir, &selected).unwrap();
+            for pair in [[&built, &loose], [&loose, &built]] {
+                fs::write(&coverage, export(&pair.map(|p| p.to_str().unwrap()))).unwrap();
+                assert!(unknown_reason(&ingest(&options).unwrap()).contains("unversioned link"));
+            }
+        }
+        write_cov(&built);
+        assert_eq!(ingest(&options).unwrap().state, SourceState::Clean);
+        return;
+    }
+
+    write_cov(&twin);
+    options.build_info = Some(info.clone());
+    if case == "joint" {
+        fs::write(&info, format!("flags=-fdebug-prefix-map={}={}\n", src.display(), twin.display())).unwrap();
+        options.source_origins = None;
+        assert!(unknown_reason(&ingest(&options).unwrap()).contains("remapping"));
+        options.source_origins = Some(map.clone());
+        assert!(ingest(&options).unwrap_err().to_string().contains("coverage source"));
+        // Even byte-identical twins are different physical originals.
+        fs::write(&twin, original).unwrap();
+        assert!(ingest(&options).unwrap_err().to_string().contains("physical path"));
+        fs::write(&twin, other).unwrap();
+        write_cov(&src);
+        assert_eq!(ingest(&options).unwrap().state, SourceState::Clean);
+    } else {
+        // F11: the file that supplied the counts might have no debug
+        // information. A second unit legitimately maps this exact name.
+        // Check a matching origin as well as the conflicting twin.
+        for file in [&twin, &built] {
+            write_cov(file);
+            for flags in [
+                "-ffile-prefix-map=a=b",
+                "--remap-path-prefix=a=b",
+                "--remap-path-prefix a=b",
+                "-ffile-compilation-dir=b",
+                "-fcoverage-prefix-map=a=b",
+                "-fcoverage-compilation-dir=b",
+                "-ffile-prefix-map=a=b -fdebug-prefix-map=a=c",
+                "-fdebug-prefix-map=a=c -ffile-prefix-map=a=b",
+            ] {
+                fs::write(&info, format!("flags={flags}\n")).unwrap();
+                for proof in [None, Some(map.clone())] {
+                    options.source_origins = proof;
+                    assert!(ingest(&options).unwrap_err().to_string().contains("coverage remap"), "{flags}");
+                }
+            }
+        }
+        fs::write(&info, "flags=-gdwarf-4\n").unwrap();
+        assert_eq!(ingest(&options).unwrap().state, SourceState::Clean);
+    }
+}
+
+#[test]
+fn a_verified_sibling_does_not_prove_a_shared_selector() {
+    coverage_binding("alias");
+}
+#[test]
+fn coverage_must_use_the_original_named_by_the_mapping() {
+    coverage_binding("joint");
+}
+#[test]
+fn independent_coverage_remapping_needs_its_own_proof() {
+    coverage_binding("coverage");
+}
+
+#[test]
+fn walking_past_a_nested_repository_does_not_verify_its_contents() {
+    let d = repo_with("nested-directory", &[("caller.c", "int f(void){return 1;}")]);
+    let sub = d.join("generated");
+    fs::create_dir(&sub).unwrap();
+    let inspect = |name: &str| run_recorded_with(&d, &[], &[(d.join(name), Recorded::Nothing)], |q| q.audit_checkout = true);
+    let through = "generated/../caller.c";
+    assert_eq!(inspect(through).state, SourceState::Clean);
+    write(&sub, "fault.c", "int f(int n){return n>0;}");
+    assert!(unknown_reason(&inspect(through)).contains("generated/fault.c"));
+    g(&sub, &["init", "-q"]);
+    g(&sub, &["add", "."]);
+    g(&sub, &["commit", "-qm", "nested"]);
+    assert_eq!(g(&d, &["ls-files", "--others", "--exclude-standard"]), "generated/");
+    for name in [through, "caller.c"] {
+        let r = inspect(name);
+        assert!(unknown_reason(&r).contains("generated"), "{r:?}");
+        assert_eq!(r.outside_build, Some(1));
+    }
+    fs::rename(&sub, scratch("nested-moved").join("repository")).unwrap();
+    fs::create_dir(&sub).unwrap();
+    assert_eq!(inspect(through).state, SourceState::Clean);
+}
+
+// ---- the whole checkout, through ingest (decision on v6) -------------------
+
+/// Ingest at a source root, the coverage export and any build-info in
+/// `out`: the source revision, or why ingest refused.
+fn ingest_in(top: &Path, out: &Path, build_info: Option<&str>) -> Result<SourceRevision, String> {
+    let info = build_info.map(|text| {
+        let p = out.join("build-info.txt");
+        fs::write(&p, text).unwrap();
+        p
+    });
+    let opts = butterfly_ingest::IngestOptions { coverage_json: out.join("coverage.json"), source_root: Some(top.to_path_buf()), build_info: info, ..Default::default() };
+    butterfly_ingest::ingest(&opts).map(|ev| ev.provenance.source_revision.unwrap()).map_err(|e| format!("{e:#}"))
+}
+
+const SRC: &str = "int a(void) {\n  return 1;\n}\n";
+
+/// The checkout is judged whole on every ingest: an edited versioned file
+/// the build did not use and an untracked file nobody ignores each withhold
+/// credit, and say what to do. Nothing is excused for being Butterfly's own
+/// output, or for its name: generated files belong in an ignored directory,
+/// and in one, first and repeated ingests are clean (decision on v6).
+#[test]
+fn ingest_judges_the_whole_checkout_and_says_what_to_do_about_a_stray_file() {
+    let d = repo_with("checkout", &[("src/a.c", SRC), ("README.md", "# demo\n"), (".gitignore", "/build/\n")]);
+    let top = d.canonicalize().unwrap();
+    let out = top.join("build");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(out.join("coverage.json"), export(&[top.join("src/a.c").to_str().unwrap()])).unwrap();
+    let clean = || {
+        let r = ingest_in(&top, &out, None).unwrap();
+        assert_eq!(r.state, SourceState::Clean, "{r:#?}");
+    };
+    // a dedicated, ignored output directory: first and repeated ingests
+    clean();
+    fs::write(out.join("evidence.json"), "{}").unwrap();
+    fs::write(out.join("controller.o"), [0u8, 1, 2]).unwrap();
+    clean();
+
+    // an edited README the build never read
+    write(&top, "README.md", "# demo, edited\n");
+    let why = unknown_reason(&ingest_in(&top, &out, None).unwrap());
+    assert!(
+        why.starts_with(&format!(
+            "{}: a versioned file the build's recorded files do not include differs from the revision. Commit or restore it.",
+            top.join("README.md").display()
+        )),
+        "{why}"
+    );
+    assert!(why.ends_with("so test-result credit is withheld"), "{why}");
+    g(&top, &["checkout", "README.md"]);
+    clean();
+
+    // a generated file in a directory nobody ignores
+    write(&top, "gen/controller.o", [0u8, 1, 2]);
+    let why = unknown_reason(&ingest_in(&top, &out, None).unwrap());
+    assert!(
+        why.starts_with(&format!(
+            "{}: untracked and not ignored. If its directory holds only generated files, add that directory to .gitignore (svn:ignore in SVN) or build outside the working copy.",
+            top.join("gen/controller.o").display()
+        )),
+        "{why}"
+    );
+    fs::remove_dir_all(top.join("gen")).unwrap();
+    clean();
+    assert!(!top.join(".gitignore").exists() || fs::read_to_string(top.join(".gitignore")).unwrap() == "/build/\n", "ingest never edits .gitignore");
+
+    // a real source in the ignored directory, which the build compiled: the
+    // directory being ignored excuses nothing the build used
+    write(&top, "build/gen.c", SRC);
+    fs::write(out.join("coverage.json"), export(&[top.join("src/a.c").to_str().unwrap(), top.join("build/gen.c").to_str().unwrap()])).unwrap();
+    let r = ingest_in(&top, &out, None).unwrap();
+    assert!(!matches!(r.state, SourceState::Clean), "{r:#?}");
+}
+
+/// A coverage-changing remap declared in build-info is refused before any
+/// evidence; the flag counts only as an argument of its own, never as text
+/// inside a path, and a debug-only remap is not refused (decision on v6).
+#[test]
+fn ingest_refuses_a_declared_coverage_remap_only_for_the_flag_itself() {
+    let d = repo_with("declared", &[("src/a.c", SRC), (".gitignore", "/build/\n")]);
+    let top = d.canonicalize().unwrap();
+    let out = scratch("declared-out");
+    fs::write(out.join("coverage.json"), export(&[top.join("src/a.c").to_str().unwrap()])).unwrap();
+    for info in [
+        "compiler_path=/opt/--remap-path-prefix/bin/clang\nflags_instr=-g -fprofile-instr-generate -fcoverage-mapping\n",
+        "flags_instr=-g -I/work/-ffile-prefix-map/include -fprofile-instr-generate\n",
+    ] {
+        let r = ingest_in(&top, &out, Some(info)).unwrap_or_else(|e| panic!("{info:?} refused: {e}"));
+        assert_eq!(r.state, SourceState::Clean, "{info:?}: {r:#?}");
+    }
+    for flag in ["--remap-path-prefix=/a=/b", "--remap-path-prefix /a=/b", "-ffile-prefix-map=/a=/b", "-fcoverage-prefix-map=/a=/b"] {
+        let e = ingest_in(&top, &out, Some(&format!("flags_instr=-g {flag}\n"))).unwrap_err();
+        assert!(e.contains("coverage source identity cannot be verified with the declared coverage remap"), "{flag}: {e}");
+    }
+    let r = ingest_in(&top, &out, Some("flags_instr=-g -fdebug-prefix-map=/a=/b\n")).unwrap();
+    assert_eq!(unknown_reason(&r), "declared source path remapping needs --source-origins");
+}
+
+fn u1_flag_fixture(name: &str) -> (PathBuf, PathBuf) {
+    let top = repo_with(name, &[("src/a.c", SRC)]).canonicalize().unwrap();
+    let out = scratch(&format!("{name}-out"));
+    fs::write(out.join("coverage.json"), export(&[top.join("src/a.c").to_str().unwrap()])).unwrap();
+    (top, out)
+}
+
+#[test]
+fn u1_quoted_remaps_are_still_arguments() {
+    let (top, out) = u1_flag_fixture("flag-quotes");
+    for flag in [r#"'--remap-path-prefix' /a=/b"#, r#"'-ffile-prefix-map'=/a=/b"#, r#"'-ffile-'"prefix"-map="/a b=/c""#, r#"\-fcoverage-prefix-map=/a=/b"#] {
+        let e = ingest_in(&top, &out, Some(&format!("flags_instr=-g {flag}\n"))).unwrap_err();
+        assert!(e.contains("coverage source identity cannot be verified"), "{flag}: {e}");
+    }
+}
+
+#[test]
+fn u1_forwarded_remap_is_classified_by_the_inner_argument() {
+    let (top, out) = u1_flag_fixture("flag-forwarded");
+    for flag in ["-Xclang=-fcoverage-prefix-map=/a=/b", "-Xclang '-fcoverage-prefix-map=/a=/b'", "-Xclang=-fcoverage-compilation-dir=/other"] {
+        let e = ingest_in(&top, &out, Some(&format!("flags_instr=-g {flag} -fdebug-prefix-map=/x=/y\n"))).unwrap_err();
+        assert!(e.contains("coverage source identity cannot be verified"), "{flag}: {e}");
+    }
+    let r = ingest_in(&top, &out, Some("flags_target=-Xclang=-fdebug-prefix-map=/a=/b\n")).unwrap();
+    assert_eq!(unknown_reason(&r), "declared source path remapping needs --source-origins");
+}
+
+#[test]
+fn u1_path_words_never_become_flags() {
+    let (top, out) = u1_flag_fixture("flag-paths");
+    for arg in [
+        r#"-I"/tmp/a --remap-path-prefix more""#,
+        r#"-I/tmp/a\ --remap-path-prefix\ more"#,
+        r#"-I'/tmp/a -Xclang=-fcoverage-prefix-map=/a=/b more'"#,
+        r#"-DNAME='a -ffile-prefix-map text'"#,
+    ] {
+        let r = ingest_in(&top, &out, Some(&format!("compiler_path=/opt/a --remap-path-prefix compiler\nflags_target=-g {arg}\n"))).unwrap();
+        assert_eq!(r.state, SourceState::Clean, "{arg}: {r:#?}");
+    }
+    for arg in ["'unfinished", "trailing\\"] {
+        let e = ingest_in(&top, &out, Some(&format!("flags_instr={arg}\n"))).unwrap_err();
+        assert!(e.contains("compiler arguments") || e.contains("cannot establish source remapping"), "{e}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn u1_git_read_error_is_not_an_edit() {
+    use std::os::unix::fs::PermissionsExt;
+    let top = repo_with("read-err", &[("src/a.c", SRC), ("A_README", "unchanged"), ("Z_README", "unchanged")]).canonicalize().unwrap();
+    let out = scratch("read-err-out");
+    fs::write(out.join("coverage.json"), export(&[top.join("src/a.c").to_str().unwrap()])).unwrap();
+    let path = top.join("A_README");
+    let saved = fs::metadata(&path).unwrap().permissions();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let locked = fs::read(&path).is_err().then(|| ingest_in(&top, &out, None));
+    fs::set_permissions(&path, saved).unwrap();
+    if let Some(result) = locked {
+        let why = unknown_reason(&result.unwrap());
+        assert!(why.contains("A_README") && why.contains("read permissions") && !why.contains("Commit or restore"), "{why}");
+    }
+    assert_eq!(ingest_in(&top, &out, None).unwrap().state, SourceState::Clean);
+    fs::write(path, "changed").unwrap();
+    let later = top.join("Z_README");
+    let saved = fs::metadata(&later).unwrap().permissions();
+    fs::set_permissions(&later, fs::Permissions::from_mode(0o000)).unwrap();
+    let mixed = fs::read(&later).is_err().then(|| ingest_in(&top, &out, None));
+    fs::set_permissions(&later, saved).unwrap();
+    if let Some(result) = mixed {
+        let r = result.unwrap();
+        let why = unknown_reason(&r);
+        assert!(why.contains("A_README") && why.contains("Commit or restore"), "{why}");
+        assert_eq!(r.outside_build, None);
+    }
+    assert!(unknown_reason(&ingest_in(&top, &out, None).unwrap()).contains("Commit or restore"));
+}
+
+#[test]
+fn u1_bom_on_the_first_record_cannot_hide_a_remap() {
+    let (top, out) = u1_flag_fixture("first-bom");
+    for flag in ["-ffile-prefix-map=/a=/b", "--remap-path-prefix=/a=/b", "-fcoverage-prefix-map=/a=/b"] {
+        for signature in ["", "\u{feff}"] {
+            let e = ingest_in(&top, &out, Some(&format!("{signature}flags_instr={flag}\r\n"))).unwrap_err();
+            assert!(e.contains("coverage source identity cannot be verified"), "{e}");
+        }
+    }
+    let e = ingest_in(&top, &out, Some("\u{feff}\u{feff}flags_instr=-ffile-prefix-map=/a=/b")).unwrap_err();
+    assert!(e.contains("byte-order mark"), "{e}");
+    assert_eq!(ingest_in(&top, &out, Some("\u{feff}flags_instr=-g -O0\r\n")).unwrap().state, SourceState::Clean);
+    use sha2::{Digest, Sha256};
+    let path = out.join("build-info.txt");
+    let hash = format!("{:x}", Sha256::digest(fs::read(&path).unwrap()));
+    let opts = butterfly_ingest::IngestOptions { source_root: Some(top), build_info: Some(path), coverage_json: out.join("coverage.json"), ..Default::default() };
+    let proof = butterfly_ingest::ingest(&opts).unwrap().provenance;
+    assert_eq!(proof.build_info["flags_instr"], "-g -O0");
+    assert!(proof.inputs.iter().any(|i| i.role == "build-info" && i.sha256 == hash));
+}
+
+#[test]
+fn u1_dispatches_forwarded_clang_arguments_without_searching_values() {
+    let (top, out) = u1_flag_fixture("driver-forward");
+    for flag in [
+        "-Wp,-fcoverage-prefix-map=/a=/b",
+        "-Wp,-DMODE=1,-fcoverage-prefix-map=/a=/b,-UOLD",
+        "--driver-mode=cl /clang:-fcoverage-prefix-map=/a=/b",
+        "-clang:-ffile-prefix-map=/a=/b",
+        "/clang:-Xclang=-fcoverage-compilation-dir=/b",
+        "'/clang:-Wp,-DNAME=alpha,-fcoverage-prefix-map=/a b=/c'",
+    ] {
+        let e = ingest_in(&top, &out, Some(&format!("flags_instr={flag}\n"))).unwrap_err();
+        assert!(e.contains("coverage source identity cannot be verified"), "{flag}: {e}");
+    }
+    for flag in ["-Wp,-fdebug-prefix-map=/a=/b", "/clang:-fdebug-prefix-map=/a=/b"] {
+        let r = ingest_in(&top, &out, Some(&format!("flags_instr={flag}\n"))).unwrap();
+        assert!(unknown_reason(&r).contains("needs --source-origins"));
+    }
+    for flag in ["-I/opt/clang:-ffile-prefix-map=/a=/b", "-I/tmp/-Wp,-fcoverage-prefix-map=/a=/b", "-DNAME=/clang:-ffile-prefix-map=/a=/b", "-Wp,-DNAME=-ffile-prefix-map=/a=/b"] {
+        assert_eq!(ingest_in(&top, &out, Some(&format!("flags_instr={flag}\n"))).unwrap().state, SourceState::Clean, "{flag}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn u1_collapsed_link_is_ambiguous_even_without_a_debug_row() {
+    use std::os::unix::fs::symlink;
+    let top = repo_with("collapse", &[("a/sub/file", ""), ("a/f.c", SRC), ("b/f.c", "int a(void){\nreturn 0;\n}\n"), ("b/only.c", SRC)]).canonicalize().unwrap();
+    let out = scratch("collapse-out");
+    symlink("../a/sub", top.join("b/link")).unwrap();
+    g(&top, &["add", "b/link"]);
+    g(&top, &["commit", "-qm", "link"]);
+    assert_eq!(top.join("b/link/../f.c").canonicalize().unwrap(), top.join("a/f.c"));
+    let probe = |path: &str| {
+        fs::write(out.join("coverage.json"), export(&[top.join(path).to_str().unwrap()])).unwrap();
+        ingest_in(&top, &out, None)
+    };
+    for path in ["a/f.c", "b/link/../f.c", "b/only.c"] {
+        assert_eq!(probe(path).unwrap().state, SourceState::Clean, "{path}");
+    }
+    assert!(probe("b/f.c").unwrap_err().contains("ambiguous coverage source"));
+    write(&top, "b/f.c", SRC);
+    g(&top, &["commit", "-qam", "identical distinct file"]);
+    assert!(probe("b/f.c").unwrap_err().contains("ambiguous coverage source"));
+    // Two successive cancellations need no file at the middle destination.
+    write(&top, "c/deep/file", "");
+    write(&top, "c/t.c", SRC);
+    write(&top, "b/t.c", SRC);
+    symlink("../c/deep", top.join("a/bridge")).unwrap();
+    g(&top, &["add", "."]);
+    g(&top, &["commit", "-qm", "second link"]);
+    assert!(!top.join("a/t.c").exists());
+    assert_eq!(top.join("b/link/../bridge/../t.c").canonicalize().unwrap(), top.join("c/t.c"));
+    assert!(probe("b/t.c").unwrap_err().contains("ambiguous coverage source"));
+    // An inward link must not expand its own newly introduced prefix.
+    symlink("a/sub", top.join("inward")).unwrap();
+    g(&top, &["add", "inward"]);
+    g(&top, &["commit", "-qm", "inward link"]);
+    assert_eq!(probe("b/only.c").unwrap().state, SourceState::Clean);
+}
+
+#[test]
+fn u1_source_selection_requires_supported_compiler_arguments() {
+    let (top, out) = u1_flag_fixture("source-options");
+    for arg in [
+        "-ivfsoverlay inputs.yaml",
+        "-ivfsoverlay/overlay.yml",
+        "-vfsoverlay=overlay.yml",
+        "-Xclang -remap-file -Xclang 'b.c;a.c'",
+        "-Xclang=-remap-file=b.c;a.c",
+        "-Wp,-DNAME=1,-ivfsoverlay,virtual.yaml",
+        "/clang:-vfsoverlay /clang:inputs.yaml",
+        "-Zremap-cwd-prefix=/alternate",
+        "-Z remap-cwd-prefix=/alternate",
+        "-gZremap_cwd_prefix=/alternate --remap-path-scope=coverage",
+        "-Zfuture-selector=1",
+        "-Zcoverage-options=condition -Z remap-cwd-prefix=/alternate",
+        "@flags.txt",
+        "--config=flags.cfg",
+    ] {
+        let err = ingest_in(&top, &out, Some(&format!("flags_instr={arg}\nflags_target=-g -fdebug-prefix-map=/x=/y\n"))).unwrap_err();
+        assert!(err.contains("coverage source identity cannot be verified"), "{arg}: {err}");
+    }
+    for arg in [
+        "-Zcoverage-options=condition",
+        "-Z coverage-options=condition",
+        "-gZcoverage-options=condition",
+        "-I/dir/-vfsoverlay -DNAME=-ivfsoverlay",
+        "-DOPT=-Zremap-cwd-prefix=/x",
+        "-Wp,-DMODE=-remap-file",
+    ] {
+        assert_eq!(ingest_in(&top, &out, Some(&format!("flags_instr={arg}\n"))).unwrap().state, SourceState::Clean, "{arg}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn u1_check_each_physical_directory_before_following_the_rest_of_the_path() {
+    use std::os::unix::fs::symlink;
+    let top = repo_with("alias-chain", &[("a/sub/keep", ""), ("a/f.c", SRC), ("a/src/f.c", SRC), ("c/f.c", "int a(void){\nreturn 0;\n}\n"), ("c/only.c", SRC), ("long/keep", "")])
+        .canonicalize()
+        .unwrap();
+    let out = scratch("alias-chain-out");
+    for (target, path) in [("long", "b"), ("../a/sub", "long/link"), ("../c/f.c", "long/f.c"), ("../c", "long/src")] {
+        symlink(target, top.join(path)).unwrap();
+    }
+    g(&top, &["add", "."]);
+    g(&top, &["commit", "-qm", "directory and leaf aliases"]);
+    let probe = |path: &str| {
+        fs::write(out.join("coverage.json"), export(&[top.join(path).to_str().unwrap()])).unwrap();
+        ingest_in(&top, &out, None)
+    };
+    for tail in ["f.c", "src/f.c"] {
+        let raw = format!("b/link/../{tail}");
+        assert_eq!(top.join(&raw).canonicalize().unwrap(), top.join("a").join(tail));
+        assert_eq!(probe(&raw).unwrap().state, SourceState::Clean);
+        for prefix in ["b", "long", "B", "LONG"] {
+            let abbreviated = format!("{prefix}/{tail}");
+            if top.join(&abbreviated).is_file() {
+                let reason = probe(&abbreviated).unwrap_err();
+                assert!(reason.contains("ambiguous coverage source"), "{abbreviated}: {reason}");
+            }
+        }
+    }
+    assert_eq!(probe("b/src/only.c").unwrap().state, SourceState::Clean);
+}
+
+/// A directory that the compiler cancels may be above --source-root,
+/// or disappear along with the name of the checkout itself.
+#[cfg(unix)]
+#[test]
+fn u1_v4_cancelled_links_cross_source_and_checkout_boundaries() {
+    use std::os::unix::fs::symlink;
+    for (kind, target, link) in [("nested", "a/sub/deep", "pick"), ("return", "../a/sub/deep/more", "b/pick"), ("scope", "b/n/sub", "pick")] {
+        let top = repo_with(kind, &[("a/sub/deep/more/keep", ""), ("b/n/sub/keep", ""), ("b/only.c", SRC), ("b/f.c", SRC)]).canonicalize().unwrap();
+        let name = top.file_name().unwrap().to_str().unwrap();
+        let (input, actual) = match kind {
+            "nested" => {
+                symlink("..", top.join("b/up")).unwrap();
+                (top.join("b/up/pick/../../f.c"), top.join("a/f.c"))
+            }
+            "return" => (top.join("b/pick/../../..").join(name).join("b/f.c"), top.join("a").join(name).join("b/f.c")),
+            _ => (top.join("pick/../b/f.c"), top.join("b/n/b/f.c")),
+        };
+        symlink(target, top.join(link)).unwrap();
+        fs::create_dir_all(actual.parent().unwrap()).unwrap();
+        fs::write(&actual, SRC.replace("return 1", "return 0")).unwrap();
+        g(&top, &["add", "."]);
+        g(&top, &["commit", "-qm", "keep both physical files"]);
+        assert_eq!(input.canonicalize().unwrap(), actual);
+        let out = scratch("v4-crossing");
+        for root in [&top, &top.join("b")] {
+            let probe = |p: &str| {
+                fs::write(out.join("coverage.json"), export(&[top.join(p).to_str().unwrap()])).unwrap();
+                ingest_in(root, &out, None)
+            };
+            if kind == "nested" {
+                // Even a unique basename can re-enter through an unseen
+                // selector after b/up/.. leaves the inventory (F34).
+                assert!(probe("b/only.c").unwrap_err().contains("can leave the checkout"));
+            } else {
+                assert_eq!(probe("b/only.c").unwrap().state, SourceState::Clean);
+            }
+            assert!(probe("b/f.c").unwrap_err().contains("ambiguous coverage source"), "{kind} {}", root.display());
+        }
+    }
+}
+
+/// Rust can retain both paths, even when their lexical abbreviations
+/// are identical. Swapping file order must never swap function owners.
+#[cfg(unix)]
+#[test]
+fn u1_v4_exact_function_owners_survive_colliding_short_names() {
+    use serde_json::json;
+    use std::os::unix::fs::symlink;
+    let top = repo_with(
+        "retained-pair",
+        &[("a/sub/keep", ""), ("b/keep", ""), ("c/sub/keep", ""), ("a/f.rs", "fn hit() {\n  let a = 1;\n}\n"), ("c/f.rs", "fn miss() {\n  let a = 2;\n}\n")],
+    )
+    .canonicalize()
+    .unwrap();
+    symlink("../a/sub", top.join("b/first")).unwrap();
+    symlink("../c/sub", top.join("b/second")).unwrap();
+    g(&top, &["add", "."]);
+    g(&top, &["commit", "-qm", "two rust sources"]);
+    let out = scratch("v4-pair");
+    let opts = butterfly_ingest::IngestOptions { coverage_json: out.join("coverage.json"), source_root: Some(top.clone()), ..Default::default() };
+    let hit = top.join("b/first/../f.rs");
+    let miss = top.join("b/second/../f.rs");
+    let file = |name: &Path, n: u64| json!({"filename":name,"segments":[[1,1,n,true,true,false]],"branches":[],"summary":{}});
+    let function = |name: &str, path: &Path, n: u64| json!({"name":name,"count":n,"regions":[[1,1,3,2,n,0,0,0]],"branches":[],"filenames":[path]});
+    let ingest = |files: Vec<serde_json::Value>, recorded: &Path| {
+        let export = json!({"version":"3.1.0","type":"llvm.coverage.json.export","data":[{"files":files,
+            "functions":[function("hit",recorded,2),function("miss",&miss,0)]}]});
+        fs::write(&opts.coverage_json, export.to_string()).unwrap();
+        butterfly_ingest::ingest(&opts)
+    };
+    for pair in [vec![file(&hit, 2), file(&miss, 0)], vec![file(&miss, 0), file(&hit, 2)]] {
+        let ev = ingest(pair, &hit).unwrap();
+        assert_eq!(ev.provenance.source_revision.as_ref().unwrap().state, SourceState::Clean);
+        assert_eq!(ev.functions.len(), 2);
+        for (expected, owner, count) in [("hit", &hit, 2), ("miss", &miss, 0)] {
+            let f = ev.functions.iter().find(|f| f.name == expected).unwrap();
+            let src = &ev.files[f.file_id];
+            assert_eq!(src.path, owner.to_str().unwrap());
+            assert_eq!(src.function_ids, [f.id]);
+            assert_eq!(src.lines[0].count, Some(count));
+            assert_eq!(f.count, count);
+            assert_eq!(f.lines_covered > 0, count > 0);
+        }
+    }
+    for name in ["b/f.rs", "b/third/../f.rs"] {
+        let err = ingest(vec![file(&hit, 2), file(&miss, 0)], &top.join(name)).unwrap_err();
+        assert!(err.to_string().contains("ambiguous coverage"), "{err:#}");
+    }
+    assert!(ingest(vec![file(&hit, 2), file(&hit, 0)], &hit).unwrap_err().to_string().contains("duplicate coverage"));
+}
+
+/// When a compiler drops a loose selector and a parent traversal, the
+/// exported file can be the clean, unrelated sibling. Neither the absence
+/// of a line row nor an otherwise valid debug-only map makes B the owner.
+#[cfg(unix)]
+#[test]
+fn u1_v5_ignored_selector_cannot_hide_the_origin_of_coverage() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::symlink;
+
+    let d = repo_with("loose-selector", &[("a/sub/keep", ""), ("a/f.c", SRC), ("b/f.c", "int a(void) {\n  return 0;\n}\n"), ("b/only.c", SRC), (".gitignore", "/b/pick\n")]);
+    let out = scratch("loose-selector-out");
+    symlink("../a/sub", d.join("b/pick")).unwrap();
+    assert!(g(&d, &["status", "--porcelain"]).is_empty());
+    let input = d.join("b/pick/../f.c");
+    let physical = d.join("a/f.c");
+    let other = d.join("b/f.c");
+    assert_eq!(input.canonicalize().unwrap(), physical);
+    let mut opts = butterfly_ingest::IngestOptions { coverage_json: out.join("coverage.json"), source_root: Some(d.clone()), ..Default::default() };
+    let probe = |opts: &butterfly_ingest::IngestOptions, path: &Path| {
+        fs::write(&opts.coverage_json, export(&[path.to_str().unwrap()])).unwrap();
+        butterfly_ingest::ingest(opts).map(|ev| ev.provenance.source_revision.unwrap()).map_err(|e| format!("{e:#}"))
+    };
+    assert!(probe(&opts, &other).unwrap_err().contains("ambiguous coverage source"));
+    assert_eq!(probe(&opts, &d.join("b/only.c")).unwrap().state, SourceState::Clean);
+    let Some(cc) = clang() else {
+        butterfly_testsupport::fixture_missing("clang");
+        return;
+    };
+    let digest = |p: &Path| format!("{:x}", Sha256::digest(fs::read(p).unwrap()));
+    let flag = format!("-fdebug-prefix-map={}=/build/original", d.display());
+    let mut records = vec![];
+    // Clang opens the first spelling. A second unit legitimately supplies
+    // debug information for the file named by the shortened export.
+    for (name, src, recorded) in [("a.o", &input, "/build/original/b/pick/../f.c"), ("b.o", &other, other.to_str().unwrap())] {
+        let obj = out.join(name);
+        let mut cmd = Command::new(&cc);
+        if src == &input {
+            cmd.arg(&flag);
+        }
+        let result = cmd.args(["-g", "-gdwarf-4", "-c"]).arg(src).arg("-o").arg(&obj).output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        opts.objects.push(obj);
+        records.push(json!({"recorded":recorded,"source":src,"resolved":src.canonicalize().unwrap(),"sha256":digest(src)}));
+    }
+    let info = out.join("build-info.txt");
+    fs::write(&info, format!("flags_instr=-gdwarf-4 '{flag}'\n")).unwrap();
+    opts.build_info = Some(info);
+    let map = out.join("origins.json");
+    let hashes: Vec<_> = opts.objects.iter().map(|p| digest(p)).collect();
+    fs::write(&map, json!({"schema":"butterfly-source-origins/1","artifacts":hashes,"files":records}).to_string()).unwrap();
+    opts.source_origins = Some(map);
+    // A retained traversal or an unambiguous physical name is safe.
+    for control in [&input, &physical] {
+        assert_eq!(probe(&opts, control).unwrap().state, SourceState::Clean);
+    }
+    let err = probe(&opts, &other).unwrap_err();
+    assert!(err.contains("ambiguous coverage source"), "{err}");
+}
+
+/// A real inline body lives in a/common.h. The only counted header,
+/// b/common.h, has positive counts on the same line numbers.
+#[test]
+fn u1_v5_inlined_instructions_without_their_own_counters_are_unknown() {
+    use serde_json::json;
+    let Some(cc) = clang() else {
+        butterfly_testsupport::fixture_missing("clang");
+        return;
+    };
+    let header = "__attribute__((always_inline)) static inline int inner(int n) {\n volatile int v=n;\n return v==0;\n}\n";
+    let other = "__attribute__((noinline)) int other(int n) {\n volatile int v=n;\n return v<0;\n}\n";
+    let body = "#include \"a/common.h\"\n#include \"b/common.h\"\n\n\nint f(int n) {\n if (n==0) return inner(n);\n return other(n);\n}\n";
+    let d = repo_with("inline-owner", &[("a/common.h", header), ("b/common.h", other), ("fault.c", body)]);
+    let out = scratch("inline-owner");
+    let src = d.join("fault.c");
+    let obj = out.join("fault.o");
+    let result = Command::new(cc).args(["-O1", "-gdwarf-4", "-c"]).arg(&src).arg("-o").arg(&obj).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let counted = d.join("b/common.h");
+    let file = |p: &Path, start| json!({"filename":p,"segments":[[start,1,2,true,true,false]],"branches":[],"summary":{}});
+    let function = |p: &Path, name: &str, start, end| json!({"name":name,"count":2,"filenames":[p],"regions":[[start,1,end,2,2,0,0,0]],"branches":[]});
+    let export = json!({"version":"3.1.0","type":"llvm.coverage.json.export","data":[{"files":[file(&src,5),file(&counted,1)],"functions":[function(&src,"f",5,8),function(&counted,"other",1,4)]}]});
+    let coverage_json = out.join("coverage.json");
+    fs::write(&coverage_json, export.to_string()).unwrap();
+    let opts = butterfly_ingest::IngestOptions { coverage_json, objects: vec![obj], source_root: Some(d), ..Default::default() };
+    let ev = butterfly_ingest::ingest(&opts).unwrap();
+    let code = |name: &str| ev.functions.iter().find(|f| f.name == name).unwrap().object.as_ref().unwrap().blocks.iter().flat_map(|b| &b.instrs);
+    let inline: Vec<_> = code("f").filter(|i| matches!(i.line, Some(2 | 3))).collect();
+    assert!(!inline.is_empty(), "fixture must emit instructions for the inline header");
+    assert!(inline.iter().all(|i| i.file_id.is_none() && i.projected == butterfly_model::Status::Unknown));
+    assert!(code("other").any(|i| i.file_id == Some(1) && i.projected == butterfly_model::Status::Covered));
+}
+
+#[cfg(unix)]
+#[test]
+fn u1_v6_erased_external_hop_cannot_borrow_another_units_origin() {
+    use std::os::unix::fs::symlink;
+    let d = repo_with("exit-back", &[("a/d/sub/keep", ""), ("a/f.c", SRC), ("b/f.c", "int a(void){\nreturn 0;\n}\n")]);
+    let out = scratch("exit-back-out");
+    let ext = scratch("exit-back-selector");
+    symlink(&ext, d.join("b/via")).unwrap();
+    symlink(d.join("a/d/sub"), ext.join("pick")).unwrap();
+    g(&d, &["add", "b/via"]);
+    g(&d, &["commit", "-qm", "outbound link"]);
+    assert_eq!(d.join("b/via/pick/../../f.c").canonicalize().unwrap(), d.join("a/f.c").canonicalize().unwrap());
+    fs::write(out.join("coverage.json"), export(&[d.join("b/f.c").to_str().unwrap()])).unwrap();
+    for top in [&d, &d.join("b")] {
+        let error = ingest_in(top, &out, None).unwrap_err();
+        assert!(error.contains("external directory link"), "{error}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn u1_v7_external_selector_is_refused_even_with_a_debug_map() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::symlink;
+    let Some(cc) = clang() else {
+        butterfly_testsupport::fixture_missing("clang");
+        return;
+    };
+    let d = repo_with("selector", &[("a/f.c", SRC), ("a/g.c", SRC), ("b/f.c", SRC), ("b/g.c", SRC)]);
+    let ext = scratch("selector-outside");
+    let out = scratch("selector-build");
+    symlink(&ext, d.join("via")).unwrap();
+    g(&d, &["add", "via"]);
+    g(&d, &["commit", "-qm", "tracked selector"]);
+    let select = |dir: &str| {
+        symlink(d.join(dir), ext.join("new")).unwrap();
+        fs::rename(ext.join("new"), ext.join("pick")).unwrap();
+    };
+    select("a");
+    let src = d.join("via/pick/f.c");
+    let sibling = d.join("via/pick/g.c");
+    let obj = out.join("f.o");
+    assert!(Command::new(cc).args(["-gdwarf-4", "-c"]).arg(&src).arg("-o").arg(&obj).status().unwrap().success());
+    let map = out.join("origins.json");
+    let digest = |p: &Path| format!("{:x}", Sha256::digest(fs::read(p).unwrap()));
+    fs::write(
+        &map,
+        json!({"schema":"butterfly-source-origins/1","artifacts":[digest(&obj)],"files":[
+            {"recorded":src,"source":src,"resolved":src.canonicalize().unwrap(),"sha256":digest(&src)}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let probe = |names: &[&Path], bound: bool| {
+        let cov = out.join("coverage.json");
+        fs::write(&cov, export(&names.iter().map(|p| p.to_str().unwrap()).collect::<Vec<_>>())).unwrap();
+        let opts = butterfly_ingest::IngestOptions {
+            coverage_json: cov,
+            objects: vec![obj.clone()],
+            source_root: Some(d.clone()),
+            source_origins: bound.then(|| map.clone()),
+            ..Default::default()
+        };
+        butterfly_ingest::ingest(&opts).map(|e| e.provenance.source_revision.unwrap().state).map_err(|e| format!("{e:#}"))
+    };
+    for dir in ["a", "b", "a"] {
+        select(dir);
+        assert!(probe(&[&src], false).unwrap_err().contains("external selector"));
+        if dir == "a" {
+            assert!(probe(&[&src], true).unwrap_err().contains("external selector"));
+            for files in [[src.as_path(), sibling.as_path()], [sibling.as_path(), src.as_path()]] {
+                assert!(probe(&files, true).unwrap_err().contains("external selector"));
+            }
+        } else {
+            assert!(probe(&[&src], true).unwrap_err().contains("build-time physical path"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn u1_v6_git_ignores_only_its_actual_administrative_directory() {
+    use std::os::unix::fs::symlink;
+    for dir in [".svn", ".git", "cache"] {
+        let d = repo_with("admin-name", &[("a/d/sub/keep", ""), ("a/f.c", SRC), ("b/f.c", SRC), ("b/other.c", SRC), (".gitignore", "/b/cache/\n/b/.svn/\n/b/.git/\n")]);
+        let out = scratch("admin-name-out");
+        let hidden = d.join("b").join(dir);
+        fs::create_dir(&hidden).unwrap();
+        symlink("../../a/d/sub", hidden.join("pick")).unwrap();
+        assert_eq!(hidden.join("pick/../../f.c").canonicalize().unwrap(), d.join("a/f.c").canonicalize().unwrap());
+        assert!(g(&d, &["status", "--porcelain"]).is_empty());
+        fs::write(out.join("coverage.json"), export(&[d.join("b/f.c").to_str().unwrap()])).unwrap();
+        assert!(ingest_in(&d, &out, None).unwrap_err().contains("ambiguous coverage source"));
+        fs::write(out.join("coverage.json"), export(&[d.join("b/other.c").to_str().unwrap()])).unwrap();
+        assert_eq!(ingest_in(&d, &out, None).unwrap().state, SourceState::Clean);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn u1_v6_returning_external_selector_in_debug_only_code_withholds_credit() {
+    use std::os::unix::fs::symlink;
+    let Some(cc) = clang() else {
+        butterfly_testsupport::fixture_missing("clang");
+        return;
+    };
+    let top = repo_with("debug-return", &[("a/f.c", SRC), ("b/f.c", SRC), ("caller.c", SRC)]);
+    let out = scratch("debug-return-out");
+    symlink(top.join("a"), out.join("pick")).unwrap();
+    let obj = out.join("f.o");
+    assert!(Command::new(cc).args(["-gdwarf-4", "-c"]).arg(out.join("pick/f.c")).arg("-o").arg(&obj).status().unwrap().success());
+    let cov = out.join("coverage.json");
+    fs::write(&cov, export(&[top.join("caller.c").to_str().unwrap()])).unwrap();
+    let opts = butterfly_ingest::IngestOptions { coverage_json: cov, objects: vec![obj], source_root: Some(top.clone()), ..Default::default() };
+    for target in ["a", "b", "a"] {
+        symlink(top.join(target), out.join("new")).unwrap();
+        fs::rename(out.join("new"), out.join("pick")).unwrap();
+        let state = butterfly_ingest::ingest(&opts).unwrap().provenance.source_revision.unwrap().state;
+        assert!(matches!(&state, SourceState::Unknown(reason) if reason.contains("external link")), "{state:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn u1_v7_cancelled_link_can_leave_the_checkout_and_reenter_from_a_sibling() {
+    use std::os::unix::fs::symlink;
+    let outer = scratch("u1-f34");
+    let top = outer.join("project");
+    fs::create_dir_all(top.join("a/sub")).unwrap();
+    fs::create_dir_all(top.join("b")).unwrap();
+    g(&top, &["init", "-q"]);
+    g(&top, &["config", "user.name", "Fixture"]);
+    g(&top, &["config", "user.email", "fixture@example.org"]);
+    fs::write(top.join("a/f.c"), SRC).unwrap();
+    fs::write(top.join("b/f.c"), SRC.replace("return 1", "return 0")).unwrap();
+    fs::write(top.join("a/sub/keep"), "").unwrap();
+    symlink("..", top.join("b/up")).unwrap();
+    symlink(top.join("a/sub"), outer.join("include")).unwrap();
+    g(&top, &["add", "."]);
+    g(&top, &["commit", "-qm", "both predicates"]);
+    assert_eq!(top.join("b/up/../include/../f.c").canonicalize().unwrap(), top.join("a/f.c").canonicalize().unwrap());
+    let out = scratch("f34-export");
+    fs::write(out.join("coverage.json"), export(&[top.join("b/f.c").to_str().unwrap()])).unwrap();
+    assert!(ingest_in(&top, &out, None).unwrap_err().contains("can leave the checkout"));
+    fs::write(out.join("coverage.json"), export(&[top.join("a/f.c").to_str().unwrap()])).unwrap();
+    assert_eq!(ingest_in(&top, &out, None).unwrap().state, SourceState::Clean);
+}
+
+#[cfg(unix)]
+#[test]
+fn u1_v7_selector_of_an_ancestor_is_not_a_host_prefix() {
+    use std::os::unix::fs::symlink;
+    let outer = scratch("u1-f35");
+    let top = outer.join("project");
+    fs::create_dir_all(top.join("b")).unwrap();
+    g(&top, &["init", "-q"]);
+    g(&top, &["config", "user.name", "Fixture"]);
+    g(&top, &["config", "user.email", "fixture@example.org"]);
+    fs::write(top.join("b/f.c"), SRC).unwrap();
+    symlink("../selector/project/b", top.join("via")).unwrap();
+    symlink(&outer, outer.join("selector")).unwrap();
+    g(&top, &["add", "."]);
+    g(&top, &["commit", "-qm", "tracked alias"]);
+    let out = scratch("f35-export");
+    fs::write(out.join("coverage.json"), export(&[top.join("via/f.c").to_str().unwrap()])).unwrap();
+    assert!(ingest_in(&top, &out, None).unwrap_err().contains("external selector"));
+}
+
+/// F42. The disk and HEAD agree. Only the index contains a different blob.
+#[test]
+fn staged_only_bytes_are_checked_inside_and_outside_the_build() {
+    let d = standard();
+    let audit = || run_recorded_with(&d, &[d.join("src/a.c")], &[], |r| r.audit_checkout = true);
+    for (name, outside) in [("README.md", 1), ("src/a.c", 0)] {
+        let file = d.join(name);
+        let bytes = fs::read(&file).unwrap();
+        fs::write(&file, "index only\n").unwrap();
+        g(&d, &["add", "--", name]);
+        fs::write(&file, bytes).unwrap();
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            g(&d, &["update-index", flag, name]);
+            let rev = audit();
+            assert!(unknown_reason(&rev).contains(name), "{rev:?}");
+            assert_eq!(rev.outside_build, Some(outside));
+            g(&d, &["update-index", &flag.replacen("--", "--no-", 1), name]);
+        }
+        g(&d, &["restore", "--staged", "--", name]);
+        assert_eq!(audit().state, SourceState::Clean);
+    }
+}
+
+#[test]
+fn staged_deletion_is_counted_once_and_execute_bit_is_not_content() {
+    let d = standard();
+    let audit = || run_recorded_with(&d, &[d.join("src/a.c")], &[], |r| r.audit_checkout = true);
+    g(&d, &["update-index", "--chmod=+x", "README.md"]);
+    assert_eq!(audit().state, SourceState::Clean);
+    g(&d, &["rm", "--cached", "-f", "README.md"]);
+    let r = audit();
+    assert!(unknown_reason(&r).contains("README.md"));
+    assert_eq!(r.outside_build, Some(1));
+}
+
+/// F40. Read permission alone cannot establish who built an external input.
+/// Reject the overlay before the product receipt is consulted.
+#[test]
+fn generated_predicate_cannot_borrow_the_checkout_revision() {
+    let d = standard();
+    let out = scratch("external-predicate");
+    let pred = out.join("predicate.c");
+    let cov = out.join("coverage.json");
+    fs::write(&cov, export(&[pred.to_str().unwrap()])).unwrap();
+    let opts = butterfly_ingest::IngestOptions {
+        coverage_json: cov,
+        source_root: Some(d),
+        allow_external_source: true,
+        build_record: Some(out.join("unread-receipt.json")),
+        ..Default::default()
+    };
+    for op in ["<", ">", "<"] {
+        fs::write(&pred, format!("int f(int n) {{\n  return n {op} 0;\n}}\n")).unwrap();
+        let err = butterfly_ingest::ingest(&opts).unwrap_err();
+        assert!(err.to_string().contains("source ownership") && err.to_string().contains("predicate.c"), "{err:#}");
+    }
+}
+
+#[test]
+fn an_incomplete_or_malformed_staged_inventory_never_proves_clean() {
+    let d = standard();
+    let id = "a".repeat(40);
+    for answer in [
+        format!("printf '100644 {id} 0\\tREADME.md'"),
+        format!("printf '100644 {id}\\tREADME.md\\0'"),
+        format!("printf '100644 {id} 0\\tREADME.md\\0'; printf '100644 {id} 0\\tREADME.md\\0'"),
+        "printf '100644 abc 0\\tREADME.md\\0'".into(),
+        format!("printf '100640 {id} 0\\tREADME.md\\0'"),
+        "true".into(),
+        "echo 'incomplete inventory' >&2".into(),
+    ] {
+        let exe = stub(&scratch("bad-stage"), &format!("case \"$*\" in *ls-files*--stage*) {answer}; exit 0;; esac\nexec '{}' \"$@\"", git_exe().display()));
+        let r = run_recorded_with(&d, &[d.join("src/a.c")], &[], |q| {
+            q.audit_checkout = true;
+            q.git = Some(exe);
+        });
+        assert!(matches!(r.state, SourceState::Unknown(_)), "{answer}: {r:?}");
+    }
 }

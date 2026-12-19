@@ -60,11 +60,103 @@ this one.
 
 ### Changed
 
+- Test-result credit now requires a trusted compile-time record supplied
+  with `ingest --build-record` (BF-MONARCH-002). Use
+  `scripts/record_build.py` with a reviewed recipe and a fresh, isolated Git
+  snapshot. Rebuild old evidence that claimed a match without this record.
+  Without proof, results remain diagnostic, the results-required gate
+  exits 3 and Monarch profile ingest is refused.
 - The evidence schema is `butterfly-evidence/2`; `/1` files are still read.
 - serde_json is 1.0.157: `cargo audit` fails on 1.0.151 since
   RUSTSEC-2026-0649 and RUSTSEC-2026-0650 were published (2026-12-06).
 
 ### Fixed
+
+- **Source ownership and Monarch test credit (#37).** A staged-only
+  change withholds credit. Controlled builds refuse unproved external
+  project inputs, including headers with no counters. Re-ingest earlier
+  evidence that contains a build record to capture the new source audit.
+  An independent coverage hit cannot validate an unbound Monarch test.
+  Missing or ambiguous exports leave reach unchecked for that identity.
+
+- Source coverage now refuses unproved outbound directory crossings.
+  An external selector cannot silently switch a project input, and
+  nested folders named `.git` or `.svn` participate in the coverage
+  inventory. The README freezes V1 eligibility (BF-REVISION-001).
+
+- Coverage ingest checks ignored directory links and the original
+  spelling behind a debug-only remap. Unmatched inline instructions no
+  longer inherit coverage from a different file with the same basename
+  (BF-REVISION-001).
+
+- A tracked directory link above the selected source root or a path
+  that crosses the checkout boundary can no longer hide a second possible
+  coverage source. Distinct retained Rust paths keep their own functions
+  even if shortening the paths yields the same name (BF-REVISION-001).
+
+- Coverage ingest now checks intermediate directory aliases before
+  attributing hits. Rust paths retaining a parent traversal keep their
+  physical identity with an origin map. Ingest refuses Clang input
+  redirection, unexpanded argument files and Rust nightly options outside
+  the supported coverage configuration (BF-REVISION-001).
+
+- Source revision checks now recognise quoted and Clang-forwarded remap
+  flags while preserving paths with spaces. Git and SVN distinguish a
+  read failure from an edit. Later SVN directories no longer overwrite
+  the first diagnostic (BF-REVISION-001).
+- Coverage ingest recognises a leading UTF-8 signature and Clang's
+  preprocessor and CL driver forwarding. It refuses ambiguous source
+  names caused by a compiler collapsing a directory link and `..`.
+
+- Source revision now checks Rust unit ownership against structured library
+  records and rejects non-file debug paths. Remapped builds can supply
+  `ingest --source-origins` to bind the original files to the analyzed objects.
+  The map requires build-time physical paths and rejects shared file entries.
+  A shared directory link needs proof for every source. Coverage must agree
+  with the mapped file and its bytes. Ingest refuses source coverage if
+  declared options can remap it, even with a valid DWARF map. Git retains
+  untracked nested repositories reached through a parent step. Partial SVN
+  responses withhold credit. SVN checks changelists and reports
+  replaced parent directories even when their copied children look clean.
+  Unexplained edits, including in submodules and linked sources missing
+  from debug data, can now give `unknown` even with a map. This includes
+  profile-only runs and visible untracked files with generated-looking
+  contents. Git ignores replacement refs. SVN checks keyword-expanded
+  files against the local BASE even when size and timestamp match.
+  This includes unlisted files. Ingest verifies SVN symlink text, requires
+  evidence of unversioned link destinations, treats incomplete Git listings
+  as uncertain and checks DWARF headers that have no executable lines.
+- **A stray file in the checkout says what to do.** A versioned file the
+  build did not use and that differs from the revision: commit or restore
+  it. An untracked file or directory: ignore its directory if it holds
+  only generated files, or build outside the working copy. Nothing is
+  excluded automatically, Butterfly's own output included, and
+  `.gitignore` is never edited (BF-REVISION-001).
+- **A remapping flag is matched as an argument, not as text.** A directory
+  named `--remap-path-prefix` in a build-info path no longer refuses the
+  ingest (BF-REVISION-001).
+
+- **A Rust build's source revision is no longer always unknown.** Every
+  std-linked Rust binary names the standard library's sources under
+  `/rustc/<commit>/`, some with a `..` (`library/core/src/../../stdarch/...`).
+  With no `/rustc` on the machine, each `..` was a doubt, so the revision read
+  unknown and no Monarch or `[trace.results]` run could be bound to the build.
+  Such a name is now outside the working copy, as the toolchain's other
+  names are, where every compilation unit that gives it is one of the
+  toolchain's own: built in `/rustc/<commit>`, and held by name in a
+  precompiled library of a Rust toolchain on the machine built from that
+  commit. A project's own unit that gives one (a source remapped to
+  `/rustc/...`, or the standard library's code inlined where the toolchain
+  has no `rust-src` component) is still a doubt, which names that unit and
+  says to install `rust-src` (BF-REVISION-001). `rust-toolchain.toml` now
+  lists `rust-src`.
+- **A source remapped out of the working copy no longer reads clean.** A
+  name the line tables give outside the working copy was listed as
+  unversioned and not judged even where no file is at it, so a C, C++ or
+  Rust source whose debug name the build remapped (`-fdebug-prefix-map`,
+  `--remap-path-prefix`) read clean after an edit. Such a name, with no file
+  at it on the machine, is now a doubt, unless only the Rust toolchain's own
+  units give it (BF-REVISION-001).
 
 - **The image's code without source-coverage evidence is counted once per
   address.** An address with several names, such as an ELF C1 that is its
