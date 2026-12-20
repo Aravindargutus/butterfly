@@ -41,28 +41,25 @@ function scratch(tag) {
 
 /// The example's tests, collected by `butterfly collect` into `dir/run`:
 /// each test of its built `build/tests-instr` run on its own through a CTest
-/// project made for it (as crates/testsupport `collect_c_per_test`). Only a
-/// collected run gives per-test reach; an export carrying a test's name
-/// gives none. Returns the run folder and its run id, or a skip.
+/// project, the example's own CMakeLists.txt (as crates/testsupport
+/// `collect_c_per_test`). Only a collected run gives per-test reach; an
+/// export carrying a test's name gives none. Returns the run folder and its run id, or a skip.
 function collect(src, dir) {
   const info = fs.readFileSync(path.join(src, 'build/build-info.txt'), 'utf8');
   const field = k => (info.split('\n').find(l => l.startsWith(k)) || '').slice(k.length);
   if (spawnSync('cmake', ['--version']).status !== 0) return {skip: 'cmake is not installed (butterfly collect runs the tests through CTest)'};
-  const exe = fs.realpathSync(path.join(src, 'build/tests-instr'));
-  // inside the example's ignored build folder, so the run records the
-  // checkout's commit: a run of no source revision earns no credit
-  const proj = fs.mkdtempSync(path.join(src, 'build', 'ctest-'));
-  fs.writeFileSync(path.join(proj, 'CMakeLists.txt'), 'cmake_minimum_required(VERSION 3.21)\nproject(collected NONE)\nenable_testing()\n'
-    + field('tests=').split(',').map(t => `add_test(NAME ${t} COMMAND "${exe}" ${t})\n`).join(''));
+  // the example's own CMakeLists.txt registers each test of its built
+  // build/tests-instr; configured out of the tree, the run records the
+  // example's root as its source root, the one ingest --source-root names,
+  // and the commit of the checkout the example is in
   const build = path.join(dir, 'ctest-build');
   // it compiles nothing: it names the compiler that built the tests, for
   // collect to identify (a run whose compiler is not identified earns no
   // credit)
-  let r = spawnSync('cmake', ['-S', proj, '-B', build, `-DCMAKE_C_COMPILER=${field('compiler_instr_path=')}`], {encoding: 'utf8'});
+  let r = spawnSync('cmake', ['-S', src, '-B', build, `-DCMAKE_C_COMPILER=${field('compiler_instr_path=')}`], {encoding: 'utf8'});
   if (r.status !== 0) throw new Error(`cmake failed: ${r.stderr}`);
   const run = path.join(dir, 'run');
   r = spawnSync(BIN, ['collect', '--build', build, '--out', run, '--llvm-bin', field('llvm_bin=')], {encoding: 'utf8'});
-  fs.rmSync(proj, {recursive: true});
   if (r.status !== 0) throw new Error(`collect failed: ${r.stderr || r.stdout}`);
   return {run, runId: JSON.parse(fs.readFileSync(path.join(run, 'run-record.json'), 'utf8')).run_id};
 }
