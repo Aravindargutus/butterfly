@@ -30,3 +30,5 @@ yaml-rust2.workspace = true
 # The one place that decides what a missing fixture means (#227). Test-only:
 # nothing in src/ touches it.
 butterfly-testsupport = { path = "../testsupport" }
+# The proof-format unit tests write two records to read.
+tempfile.workspace = true

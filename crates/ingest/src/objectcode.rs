@@ -195,8 +195,15 @@ pub struct InlineRec {
 }
 
 pub fn load(path: &Path, llvm_bin: Option<&Path>, lim: &butterfly_model::limits::Limits) -> Result<Binary> {
+    load_with_dwarf(path, None, llvm_bin, lim)
+}
+
+/// [`load`], with a Mach-O image's debug information read from `dwarf`, a
+/// dSYM's DWARF file named by the caller, rather than from a bundle found
+/// beside the image. It is held to the same UUID check.
+pub fn load_with_dwarf(path: &Path, dwarf: Option<&Path>, llvm_bin: Option<&Path>, lim: &butterfly_model::limits::Limits) -> Result<Binary> {
     let bytes = butterfly_model::limits::read_bounded(path, butterfly_model::limits::Kind::Object, lim).map_err(|e| anyhow::anyhow!("{e}"))?;
-    load_from_bytes(bytes, path, llvm_bin, lim, false)
+    load_from_bytes(bytes, path, dwarf, llvm_bin, lim, false)
 }
 
 /// [`load`] for an object file discovered by name inside a build directory:
@@ -205,10 +212,10 @@ pub fn load(path: &Path, llvm_bin: Option<&Path>, lim: &butterfly_model::limits:
 pub fn load_discovered(path: &Path, llvm_bin: Option<&Path>, lim: &butterfly_model::limits::Limits) -> Result<Binary> {
     let file = crate::fsauth::open_discovered(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
     let bytes = butterfly_model::limits::read_bounded_from(file, path, butterfly_model::limits::Kind::Object, lim).map_err(|e| anyhow::anyhow!("{e}"))?;
-    load_from_bytes(bytes, path, llvm_bin, lim, true)
+    load_from_bytes(bytes, path, None, llvm_bin, lim, true)
 }
 
-fn load_from_bytes(bytes: Vec<u8>, path: &Path, llvm_bin: Option<&Path>, lim: &butterfly_model::limits::Limits, discovered: bool) -> Result<Binary> {
+fn load_from_bytes(bytes: Vec<u8>, path: &Path, dwarf: Option<&Path>, llvm_bin: Option<&Path>, lim: &butterfly_model::limits::Limits, discovered: bool) -> Result<Binary> {
     if bytes.starts_with(b"!<arch>\n") || bytes.starts_with(b"!<thin>\n") {
         bail!(
             "{} is a static library archive, which cannot be analysed directly.\n\
@@ -253,7 +260,7 @@ fn load_from_bytes(bytes: Vec<u8>, path: &Path, llvm_bin: Option<&Path>, lim: &b
     };
     let (mut inlines, mut subprogram_tus, mut noreturn_subprograms) = load_inlines(&file).unwrap_or_default();
     if is_macho && (line_rows.is_empty() || subprogram_tus.is_empty()) {
-        if let Some(dsym) = find_dsym(path) {
+        if let Some(dsym) = dwarf.map(Path::to_path_buf).or_else(|| find_dsym(path)) {
             let dbytes = if discovered {
                 let df = crate::fsauth::open_discovered(&dsym).map_err(|e| anyhow::anyhow!("{}: {e}", dsym.display()))?;
                 butterfly_model::limits::read_bounded_from(df, &dsym, butterfly_model::limits::Kind::Object, lim).map_err(|e| anyhow::anyhow!("{e}"))?
@@ -858,6 +865,28 @@ fn find_dsym(path: &Path) -> Option<PathBuf> {
     }
     let alt = PathBuf::from(format!("{}.dSYM", path.display())).join("Contents/Resources/DWARF").join(name);
     alt.exists().then_some(alt)
+}
+
+/// What the line tables of `image` record of each file they name, by the
+/// name the source revision judges it by: read from `dwarf`, a dSYM's DWARF
+/// file held to the image's UUID, when given, else from the image itself.
+pub fn line_table_checksums(image: &Path, dwarf: Option<&Path>, lim: &butterfly_model::limits::Limits) -> Result<std::collections::BTreeMap<String, NameMd5>> {
+    let read = |p: &Path| butterfly_model::limits::read_bounded(p, butterfly_model::limits::Kind::Object, lim).map_err(|e| anyhow::anyhow!("{e}"));
+    let bytes = read(image)?;
+    let file = object::File::parse(&*bytes).with_context(|| format!("{} is not a recognised object file", image.display()))?;
+    let (_, md5s) = match dwarf {
+        Some(d) => {
+            let dbytes = read(d)?;
+            let dfile = object::File::parse(&*dbytes).with_context(|| format!("parsing {}", d.display()))?;
+            let (img, dbg) = (file.mach_uuid().ok().flatten(), dfile.mach_uuid().ok().flatten());
+            if img.is_none() || img != dbg {
+                bail!("{} is not the debug information of {}", d.display(), image.display());
+            }
+            load_line_rows(&dfile)?
+        }
+        None => load_line_rows(&file)?,
+    };
+    Ok(md5s.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
 }
 
 pub(crate) struct DwarfSizes {

@@ -25,6 +25,8 @@ fn ingest(with_tests: bool, with_universe: bool) -> Option<Evidence> {
         let mut v: Vec<PathBuf> =
             std::fs::read_dir(root.join("build/tests")).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
         v.sort();
+        // linked as `ingest --run` links a collected run's exports
+        o.test_links = v.iter().map(|p| linked(&p.file_stem().unwrap().to_string_lossy())).collect();
         o.tests = v;
     }
     if with_universe {
@@ -162,7 +164,7 @@ fn the_reviews_two_line_reproduction_reports_no_test_and_one_open_line() {
 
     let mut lines = BTreeMap::new();
     lines.insert(0usize, vec![(1u32, 1u32)]); // the test reaches line 1 only
-    ev.tests = vec![TestRun { id: 0, name: "t".into(), path: "t.json".into(), functions: vec![0], lines }];
+    ev.tests = vec![TestRun { id: 0, name: "t".into(), path: "t.json".into(), functions: vec![0], lines, execution: linked("t") }];
     ev.functions[0].tests = vec![0];
 
     ev.validate().expect("a well-formed document");
@@ -200,7 +202,11 @@ fn shared_line(entered: Vec<usize>, g_req: Option<&str>, per_test: bool) -> reqm
             ..Default::default()
         }],
         functions: vec![fun(0, "f", Some("REQ-F"), u64::from(entered.contains(&0))), fun(1, "g", g_req, u64::from(entered.contains(&1)))],
-        tests: if per_test { vec![TestRun { id: 0, name: "t".into(), path: "t.json".into(), functions: entered, lines: BTreeMap::from([(0, vec![(1, 1)])]) }] } else { vec![] },
+        tests: if per_test {
+            vec![TestRun { id: 0, name: "t".into(), path: "t.json".into(), functions: entered, lines: BTreeMap::from([(0, vec![(1, 1)])]), execution: linked("t") }]
+        } else {
+            vec![]
+        },
         ..Default::default()
     };
     reqmatrix::compute(&ev).rows.into_iter().find(|r| r.requirement == "REQ-F").expect("a row for REQ-F")
@@ -224,4 +230,32 @@ fn a_neighbours_hit_on_a_shared_line_is_not_the_requirements() {
     assert_eq!(shared_line(vec![1], None, false).lines_covered, 0, "only g ran");
     assert_eq!(shared_line(vec![0, 1], None, false).lines_covered, 0, "both ran");
     assert_eq!(shared_line(vec![0], None, false).lines_covered, 1);
+}
+
+/// The link `ingest --run` (or a Monarch run's own profile) gives a test
+/// run: only a linked run says what its test reached.
+fn linked(test: &str) -> Option<butterfly_model::ExecutionLink> {
+    Some(butterfly_model::ExecutionLink {
+        adapter: "generic".into(),
+        run: "run-1".into(),
+        execution: "e1".into(),
+        test: test.into(),
+        results_sha256: "0".repeat(64),
+        export_sha256: "0".repeat(64),
+    })
+}
+
+/// The same exports, unlinked -- as `--tests` gives them, carrying only a
+/// test's name -- make no per-test matrix: no test is credited with any
+/// line, and the matrix says it is the aggregate proxy (BF-SETUP-070).
+#[test]
+fn exports_linked_to_no_execution_credit_no_test() {
+    let Some(mut ev) = ingest(true, true) else { return };
+    assert!(reqmatrix::compute(&ev).per_test_data, "linked, they do");
+    for t in &mut ev.tests {
+        t.execution = None;
+    }
+    let m = reqmatrix::compute(&ev);
+    assert!(!m.per_test_data);
+    assert!(m.rows.iter().all(|r| r.tests.is_empty()), "no test is credited from a name");
 }

@@ -1,0 +1,20 @@
+test_cases:
+  - id: TC-SENSOR-N
+    status: approved
+    verifies: [HLR-SENSOR-01, LLR-SENSOR-02]
+    category: normal
+    purpose: Check the active state with a valid reading
+    inputs: Reading of 42
+    conditions: Fresh process
+    expected: ACTIVE (1)
+    pass_criteria: Exactly 1 returned
+  - id: TC-SENSOR-R
+    status: approved
+    verifies: [HLR-SENSOR-01, LLR-SENSOR-01]
+    category: robustness
+    robustness: out-of-range-input
+    purpose: Check the safe state with a negative reading
+    inputs: Reading of -1
+    conditions: Fresh process
+    expected: SAFE (0)
+    pass_criteria: Exactly 0 returned

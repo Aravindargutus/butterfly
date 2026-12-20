@@ -498,6 +498,38 @@ impl HeldDir {
         }
     }
 
+    /// Create the file `name` here with `bytes`, only if nothing is there:
+    /// opened `O_CREAT | O_EXCL | O_NOFOLLOW` through this descriptor, so
+    /// neither a file, a directory nor a link (dangling or not) at the name
+    /// is ever replaced or written through. Flushed, with the directory.
+    /// A failure after the create leaves the incomplete file, for the
+    /// caller to report: it is never removed by name, which another may
+    /// hold by then.
+    pub fn create_new(&self, name: &std::ffi::OsStr, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let c = cstr(name)?;
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let fd = unsafe { libc::openat(self.file.as_raw_fd(), c.as_ptr(), flags, 0o666 as libc::c_uint) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut f = unsafe { File::from_raw_fd(fd) };
+        f.write_all(bytes)?;
+        f.flush()?;
+        f.sync_all()?;
+        let _ = self.file.sync_all();
+        Ok(())
+    }
+
+    /// The device and inode of this directory, as it is held: what a plan
+    /// binds, so that a directory moved or put in its place is noticed.
+    pub fn identity(&self) -> std::io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let m = self.file.metadata()?;
+        Ok((m.dev(), m.ino()))
+    }
+
     /// An empty directory at `name` here, whatever was there, held open in
     /// turn.
     pub fn fresh_subdir(&self, name: &std::ffi::OsStr) -> std::io::Result<HeldDir> {
@@ -829,6 +861,24 @@ pub fn write_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<Wrote> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn create_new_never_replaces_or_follows_what_is_at_the_name() {
+        let d = scratch("create-new");
+        let held = HeldDir::open(&d).unwrap();
+        held.create_new("a".as_ref(), b"new").unwrap();
+        assert_eq!(fs::read(d.join("a")).unwrap(), b"new");
+        assert!(held.create_new("a".as_ref(), b"again").is_err(), "an existing file");
+        assert_eq!(fs::read(d.join("a")).unwrap(), b"new");
+        fs::create_dir(d.join("dir")).unwrap();
+        assert!(held.create_new("dir".as_ref(), b"x").is_err(), "a directory");
+        std::os::unix::fs::symlink(d.join("target"), d.join("dangling")).unwrap();
+        assert!(held.create_new("dangling".as_ref(), b"x").is_err(), "a dangling link");
+        assert!(!d.join("target").exists(), "not created through the link");
+        std::os::unix::fs::symlink(d.join("a"), d.join("link")).unwrap();
+        assert!(held.create_new("link".as_ref(), b"x").is_err(), "a link to a file");
+        assert_eq!(fs::read(d.join("a")).unwrap(), b"new");
+    }
 
     fn scratch(tag: &str) -> PathBuf {
         butterfly_testsupport::scratch_dir(&format!("fsauth-{tag}"))

@@ -1,0 +1,27 @@
+requirements:
+  - id: SYS-SENSOR-01
+    type: system
+    status: approved
+    text: The system shall select a safe or active state from the sensor reading.
+  - id: HLR-SENSOR-01
+    type: high-level
+    status: approved
+    parents: [SYS-SENSOR-01]
+    verification_method: [test]
+    text: The controller shall select the safe state for a negative reading and the active state otherwise.
+  - id: LLR-SENSOR-01
+    type: low-level
+    status: implemented
+    parents: [HLR-SENSOR-01]
+    verification_method: [test]
+    text: A negative sensor reading shall put the controller in the safe state.
+    traceability:
+      code: ["src/controller.c::process_reading"]
+  - id: LLR-SENSOR-02
+    type: low-level
+    status: implemented
+    parents: [HLR-SENSOR-01]
+    verification_method: [test]
+    text: A nonnegative reading shall keep the controller active.
+    traceability:
+      code: ["src/controller.c::process_reading"]

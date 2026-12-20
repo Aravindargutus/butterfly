@@ -139,6 +139,17 @@ jobs:
       - name: Subversion
         run: sudo apt-get install -y -q subversion
 
+      # bubblewrap keeps a prepared build from writing into the checkout or
+      # the analysis build, and `butterfly prepare` refuses without it;
+      # Ninja for the generator rows (Module 03 matrix U4). The bwrap line
+      # shows the sandbox runs on this runner, so a prepare test cannot
+      # skip or fail for want of it unseen.
+      - name: Bubblewrap and Ninja
+        run: |
+          sudo apt-get install -y -q bubblewrap ninja-build
+          bwrap --ro-bind / / --dev /dev --proc /proc true && echo "bwrap runs"
+          ninja --version
+
       # Report the tools the builds will actually use. The profdata must be
       # the one paired with this clang: printing a different one is how a
       # version skew stayed invisible in the log until the merge failed.

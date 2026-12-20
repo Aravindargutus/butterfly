@@ -182,6 +182,10 @@ pub struct Config {
     /// `source_root` as written, for the configuration's digest: where the
     /// project sits on this machine is not part of what it says.
     pub source_root_written: Option<String>,
+    /// `source_root` as the configuration's path was named, before links
+    /// were resolved: only to recognise the evidence's saved root, which
+    /// ingest spells as the build named the folder. Not in the digest.
+    pub source_root_named: Option<PathBuf>,
     /// Source paths, relative to `source_root`, that are not airborne code
     /// -- a test harness -- and so owe no requirement (`O-CODE-REQ`).
     pub exclude: Vec<String>,
@@ -632,6 +636,7 @@ pub fn parse(text: &str, path: &Path) -> Result<Option<Config>, String> {
         release,
         source_root,
         source_root_written: raw.source_root,
+        source_root_named: None,
         exclude: raw.exclude,
         tags,
         results,

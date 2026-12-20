@@ -31,6 +31,298 @@ this one.
 
 ### Added
 
+- **`butterfly collect` binds which test each execution is, and what it came
+  to** (Module 04; BF-SETUP-011, -027, -031, -034, -047). Before anything
+  runs it refuses two tests registered under one name and any selection
+  CTest says selects more or less than that one test. Each execution records
+  its exact CTest arguments and exit status, and the record an inventory of
+  the tests with their commands and folders; `ingest --run` checks them. An
+  outcome needs the JUnit report and CTest's exit to agree, else it is
+  `error`; a skip keeps its reason in the results (`message`). **Fixed:** an
+  empty `.profraw`, which LLVM's runtime creates when a process starts and
+  never fills when it ends by `exec` or a signal, was merged as a profile, so
+  a test that measured nothing read as reaching nothing; it is now recorded
+  as `empty_profiles` and the test's reach is not measured. Evidence names
+  such executions in `provenance.unmeasuredExecutions`, and `claims` reports
+  `test-reach-not-measured` instead of "no test of that name was run". An
+  execution leaving an empty profile beside written ones is recorded as
+  `incomplete`: its written counters count toward the run's coverage, and no
+  reach of its own is taken from it (decision D4). The evidence then carries
+  an `INCOMPLETE COVERAGE` caveat, shown as serious by the report and the
+  viewer: a zero count is not proof of non-execution. A collection from
+  before this version is refused by ingest with "collect again".
+  **Minor**: new record and evidence fields; a run record written before this
+  version is refused by `ingest --run` and is collected again.
+- **`butterfly prepare`: Butterfly's own reference and coverage builds,
+  and ingest's build-equivalence check** (Module 03; BF-SETUP-010, -023,
+  -028, -033, -047). `prepare --analysis-build B` seeds two builds from B's
+  cache (INTERNAL and STATIC entries left out, types and exact values kept
+  with FORCE, CMake's quoting of a trailing space undone): a reference build
+  `ref-<12 hex>` with B's settings, and a coverage build `cov-<12 hex>` with
+  only the coverage options added, in `<checkout>-builds` (`--builds` to
+  choose: never inside the checkout or B, never through `..`). Both are
+  configured with a hidden launcher, `butterfly record-step`, as the C and
+  C++ compiler and linker launcher; checked through CMake's File API to
+  write every target's outputs and generated sources inside their own
+  folder before anything is built; and built in full (`--clean-first`), the
+  launcher recording each compile and link as it ran (`butterfly-steps.json`:
+  arguments, every input with its SHA-256 then, the output's SHA-256,
+  archive members, the files the linker reports it loaded (`-dependency_info`
+  on macOS, `--dependency-file` on Linux: libraries an object or a driver
+  `--config` file asks for included), what could not be resolved (a linker
+  script, specs, response files, another linker, a precompiled header); the
+  reference build's object code digest and the profile-runtime symbols its
+  objects refer to; for each coverage compile, the digest of the object code
+  it makes when run again without the coverage options and whether that
+  object has code at all, whether its preprocessed text is the same with and
+  without them, tokens at the same lines of the same files (Clang defines
+  `__LLVM_INSTR_PROFILE_GENERATE` under them; only the markers of the
+  compiler's own `<built-in>` text are left out; a project's `-P` is left
+  out of this run, response files read in full, and text with no markers
+  at all makes the proof unavailable), whether its object carries
+  coverage records, and the functions it defines with no profile counter,
+  read from the same compile with the profile names uncompressed. Functions
+  are told by symbol type: ELF `STT_FUNC` whatever the name, Mach-O code
+  symbols with the C prefix. A C++ constructor or destructor entry point
+  (C1, C3, D1, D0) that forwards to a base variant with a counter is
+  measured through it; other C++ entry points with no counter (thunks,
+  constructors of templates) are not supported in this version and make the
+  proof unavailable, the coverage staying on the coverage build). Cache entries naming a folder in B (an output directory,
+  FetchContent's base directory) name the same folder in each of
+  Butterfly's builds. Configure and build run where they cannot write into
+  the checkout, B or a folder a link in the checkout leads to
+  (`sandbox-exec` on macOS, bubblewrap on Linux; without one, prepare
+  refuses); B and the whole checkout, ignored files included, are also
+  compared before and after, and a change there is named as made by another
+  program. A coverage unit or link without the coverage options in effect
+  (a later `-fno-` form, a source's own COMPILE_OPTIONS), a unit with code
+  and no coverage records, or a function left out of measurement
+  (`no_profile_instrument_function`, `-fprofile-list`: exclusions are not
+  supported in this version) is refused (exit 2), and ingest withholds the
+  transfer for such a record on its own; only a unit shown to have no code,
+  compiled without the coverage options, needs no record. A precompiled
+  header is prepared and makes the proof unavailable, with its reason. An earlier marker is removed first, so a refusal never
+  leaves the builds marked prepared. A build that sets a compiler or linker
+  launcher in its cache is refused before anything is configured. `init` on a build whose tested
+  executable carries no coverage instrumentation plans this step, bound to
+  its seed (`--seed sha256:...`, refused once B's settings change); a build
+  it cannot prepare is a refusal. `collect` there copies both records and
+  the reference executable into the run. `ingest --run` transfers the
+  coverage to B's object code only when (1) B's executable is the
+  reference executable as the loader reads it (every load command but the
+  UUID and code signature, every section outside debug information, the
+  fixup, bind and export tables, the imported, exported and indirect symbols
+  by name; on ELF the program headers and allocated sections), and (2) the
+  reference and coverage records show the same compiles with equal
+  arguments (the instrumentation removed, each build's folder relocated in
+  path arguments only; a `-D` compared as written), reading equal inputs and
+  making the same object code once the instrumentation is removed, and the
+  same links of the same objects, archive members and other files by their
+  bytes, the coverage executable being the record's own link; and (3) B's
+  line table describes the sources the run measured (DWARF 5 checksums):
+  otherwise its instructions would be put on the wrong lines, and the object
+  code shown stays the coverage build's; ingest prints the outcome and the
+  object code it read once, after that check. A source whose preprocessed
+  text or the lines of its tokens change under the coverage options, or an
+  object referring to the profile runtime, is a mismatch. A link input
+  made inside the build by a step not recorded (a copy, a project's own
+  launcher), or a program holding its build folder's path, is proof
+  unavailable. A difference is a mismatch; what the records cannot
+  show (an unresolved input, a project shared library, another generator)
+  is proof unavailable; either withholds the transfer, named in the new
+  `provenance.buildEquivalence` and a caveat. Nothing read after the run
+  changes the result. **Minor**: new commands, run-record and evidence
+  fields (docs/qualification/versioning.md). Unix Makefiles with CMake 3.21
+  or later only. Init's source binding refuses an empty dependency file or a
+  compiled target's missing `DependInfo.cmake`, the sole target's included
+  (reviews of 702eb5e and dca5b00, P2). A collected run's evidence no longer
+  says its object code is a non-instrumented build when it is the
+  instrumented executable.
+- **Prepared coverage: the V1 support boundary** (Module 03 matrix r3,
+  frozen). The step records are `butterfly-build-steps/2` with a proof
+  revision (1); a record of another schema or revision, on either side, is
+  the one finding of the proof ("prepare both builds again"), and nothing
+  else is derived from it; `init` on a coverage build prepared by an
+  earlier check plans `prepare` again. A function owns a profile counter by
+  its own name only (Mach-O: the symbol, and the symbol without its `_`):
+  one left out of measurement is refused whatever it is called (an explicit
+  assembler name included); a symbol in code not known to be a function, a
+  C++ entry point with no counter of its own (a thunk, a template's
+  constructor variant), a constructor or destructor with no counter (one
+  the compiler defines implicitly), a compiler helper (`__cxx_global_var_init`), or a
+  counter two symbols could own make the proof unavailable, each named; the
+  assembler's own labels and the profile runtime's hook are nothing; a
+  function of a system header, which Clang gives no counter (it gains one
+  under `-mllvm -system-headers-coverage`, compiled once more to tell), is
+  the system's and no exclusion. Two
+  linked functions of one profile name (static functions in two sources of
+  one base name) are measured as neither: their lines carry no count, no
+  test reaches them, the transfer is unavailable and the run diagnostic.
+  Collect reads which functions own the counters from the raw profiles
+  (a name llvm-profdata lists twice) and seals it in the run, so this holds
+  with the reference build gone or records of an earlier proof format. A
+  run that does not say is read at ingest from its own raw profiles with
+  the llvm-profdata it names; if they cannot be read, no function's counts
+  are shown as measured and the run is diagnostic. `claims` reports such a function's
+  claim, by its full or short name on any source of its base name, as
+  `measurement-ambiguous`, not `code-not-found`, and a diagnostic
+  run's test claims as `run-diagnostic`, with its reason.
+  A claim's path is resolved as `trace` resolves it: the exact path from
+  the source root first, then the longer paths that end with it, in that
+  direction only. A claim is not checked whenever a function left out of
+  the measurement may be the one it names in that tier and scope, and it
+  then credits no measured function beside it and infers no omission from
+  it. A claim that matches more than one measured function is a new
+  disagreement kind, `code-ambiguous` (exit 3), listing every match in
+  `candidates`. An `implemented` requirement tagged only in left-out code is
+  `measurement-ambiguous`, not `implemented-no-code`. Tags of a same-named
+  source are never taken for a left-out function when that source defines
+  the measured function of its name. The viewer's requirement panel says
+  "not measured" and "part not measured" as the report does.
+  Response files are read in full, nested ones relative to the step's
+  folder as Clang reads them, eight deep (deeper is unavailable), so a `-P`
+  anywhere is left out of the location check. Each step records its
+  compiler or linker by resolved path and SHA-256: another program is a
+  mismatch, the same one through a link is equal. Prepare refuses
+  cross-compiling builds (a toolchain file naming another system), a
+  compiler that is a script or a compiler cache, and a folder of the
+  build's name that is not the seed's (no cache, another source or
+  generator, a seeded entry changed or missing, another seed of the same
+  short name), each before anything is written. An analysis executable with
+  no line table (plain `Release`) is unavailable, with advice;
+  `RelWithDebInfo` is proven. Documented limits: C++ on macOS is
+  unavailable ("not proven in this version"), and a DWARF 5 line table the
+  reader cannot read stops ingest with exit 2 and advice, writing nothing;
+  Ninja is prepared and unavailable; multi-configuration generators are
+  refused.
+- **Setup approval binds what the plan relies on, and collect checks the
+  collection it approved** (Module 02). `butterfly init`'s plan digest now
+  binds the project's commit and every path `git status` lists with its
+  digest; the compiled sources and the project headers they include, by
+  their bytes, whether Git tracks, ignores or has never seen them, for
+  every target CMake's Makefile generators list, nested ones included (a
+  built object whose dependency file is missing refuses the plan by name);
+  the
+  executable the tests run, by its bytes; the tools collect will run (the
+  compiler, ctest, llvm-profdata, llvm-cov and, on macOS, llvm-dwarfdump and
+  dsymutil, including which one a fallback would choose), by their files'
+  digests; and the collect command with its folder and `LLVM_BIN`. A change
+  at the prompt names each changed input and applies nothing. The printed
+  collect command carries `--operation sha256:...`, the digest of the
+  collection as planned (the tests registered, each with the arguments and
+  working directory CTest runs it with, the executable, the tools, the run
+  folder and the settings it will leave), which a new `butterfly collect
+  --operation` checks against the build and CTest's own test list before
+  anything runs: a test registered, an argument or folder changed or an
+  executable rebuilt after approval runs nothing. A build whose CTest files
+  hold what init does not read without running CTest (an `include`, as
+  TEST_INCLUDE_FILES writes, a condition or a variable) gets no checked
+  operation: the plan names why and offers a manual collect command, whose
+  run records no setup operation or plan. Once a plan is applied, the command also carries `--plan
+  sha256:...`, a reference to that plan which collect records but cannot
+  check, and which it accepts only beside `--operation`. Both are in the run
+  record, and `ingest --run` writes them to the evidence as
+  `provenance.setupOperation` and `provenance.setupPlan`. **Minor**: new
+  flags and new evidence fields (docs/qualification/versioning.md). A run
+  folder Git would see is refused with an eligible one offered; an existing
+  empty folder gets a new `run-1` inside it; repeating the same setup, a
+  template still as init wrote it included, is a no-op rather than a
+  refusal, and a no-op or a preview names no plan.
+- **`butterfly init DIR --starter c|c++`: a new C or C++ project** (Module
+  01B). In a new or empty folder only, it creates a CMake project with CTest
+  (`CMakeLists.txt`, `include/`, `src/`, `tests/`) and a `butterfly.toml`
+  with no `[trace]` section, through the same plan, digests and approval as
+  `init`. Sample code, sample tests, an illustrative tag, a new `.gitignore`
+  and record templates are each chosen on their own, and every sample is
+  labelled SAMPLE. A non-empty folder is refused, as is a file appearing in
+  it during creation; init never configures, builds, runs or commits, and
+  refuses another generator or runner rather than switching to it.
+- **`butterfly init`: Butterfly set up on a project as it is laid out**
+  (Module 01A, BF-SETUP-080 to -082). It reads the project without running
+  any project build or test (Git is only asked, read-only, about ignore
+  rules and what is committed): the CMake builds configured for this source root, the tests
+  each registers (from `CTestTestfile.cmake`), the executable they run, the
+  YAML files holding trace records, and any `[trace]` section. Two builds,
+  two executables, records in more than one folder, or no trace mode is a
+  choice it names, never a guess (exit 2, nothing written). `--trace use`
+  appends a `[trace]` section naming the project's own record files, once
+  the record reader accepts them; `--trace templates` creates commented,
+  inactive `.yaml.in` templates for the record families that are missing,
+  where the engineer says, and never where a `[trace.files]` glob would
+  read one; `--trace skip` leaves trace alone. An existing `[trace]` section
+  is never changed. The plan lists every folder and file with its bytes and
+  SHA-256 and the `butterfly.toml` diff, with a configuration digest (the
+  choices) and a plan digest (with everything observed); it is applied only
+  when approved in the terminal or with `--approve-config`, and only after
+  the project is read again and found unchanged. Files are created
+  exclusively, through folders that refuse a symlink; a path that leaves
+  the project or differs only in case is refused before any write; and
+  `butterfly.toml` is written last, only if it is still the bytes the plan
+  read. A failure part-way lists what was and was not done and removes
+  nothing; running `init` again offers only what is missing.
+- **`butterfly collect`: each test measured on its own, and the run closed.**
+  For a CMake build tested with CTest (3.21 or later), built by Clang with
+  coverage: each test runs alone (`-R ^name$`) in a fresh folder with its
+  own `LLVM_PROFILE_FILE` and JUnit report, and is closed before the next
+  runs: its profiles merged and exported, every file hashed. The run is
+  written as `butterfly-results/1` (the trace's case and procedure versions
+  in its header, with `--config`) and a `butterfly-collection/1` run record
+  listing every file by SHA-256, its own digest computed last, and is
+  published in one rename that never replaces anything: `--out` must name a
+  new folder, and a run that fails leaves nothing. On macOS the run keeps
+  the executable's debug information in `symbols/`, copied from a `.dSYM`
+  beside it that is this build's or written by `dsymutil` into the run,
+  checked against the executable's UUID and architecture and for a line
+  table; nothing is written in the build folder. One executable per run.
+- **`butterfly ingest --run DIR`** verifies a collected run before anything
+  of it is used: the record's digest, every file's, that each test's outcome
+  is the same in its JUnit report, the results and the record, that the
+  executable is still the one the tests ran, and that the folder holds no
+  file the record does not list. What is analysed is the run's executable,
+  by its digest, with the run's debug information: another object given
+  with `--object`, or an export found in a directory given beside it, is
+  refused. Each test's export is then linked to its execution
+  (`TestRun.execution`), and the bytes ingest read are checked against the
+  verified ones. A broken link refuses the whole run with exit 3, names it,
+  and writes nothing (BF-SETUP-069). A verified run is credited only when it
+  measured the code analysed now: its recorded commit is the sources'
+  commit, it was collected from a clean checkout, the files the build used
+  are unchanged, it was built by a compiler positively identified as an
+  LLVM clang other than Apple's (one that cannot be run or does not say it
+  is a clang earns nothing until it is identified), and on macOS it holds the
+  executable's debug information. Every source it measured must also be
+  proven the one the executable was compiled from, by the MD5 the build
+  recorded in its DWARF 5 line tables: a unit missing from the debug
+  information, DWARF 4 (no checksums) or a different checksum proves
+  nothing, since a clean checkout does not say the executable was built
+  from it. `collect` decides this when the run closes and records why in
+  `credit.withheld`; such a run's results carry no source revision, so the
+  trace binds none of them either, however they are read. Otherwise its
+  tests stay unlinked, its coverage is shown as diagnostic with the reason
+  on every page, and no requirement, claim, MC/DC witness or trace run
+  obligation is credited from it.
+- **`examples/sensor`**: the two-test CMake project the slice is
+  demonstrated on, with its trace records and a wrong and a corrected
+  claims document. A claim's path is read from the source root the analysis read
+(`provenance.sourceRoot`, new, recorded resolved by every ingest), never
+from the working copy's top directory or a file's whole path. A path that
+is absolute or climbs above the root names no file.
+- `ingest --run` refuses a `--source-root` other than the run's root, and
+  any `--source-root` that is not a folder, with exit 2, before writing.
+  `trace` refuses, with exit 2, a `source_root` that is empty, absolute,
+  missing, or not the evidence's recorded root. Evidence without a recorded
+  root whose labels fit several roots reports a claim that names different
+  code under them as `root-unavailable`, not a miss.
+- Every ingest is a snapshot of the project. `claims` and `trace` refuse
+  stale evidence (a recorded source edited, moved, deleted or relinked, or
+  the project folder moved) with exit 3, and credit nothing from it.
+  Claims and trace read every file's place from the saved evidence alone,
+  never from links on disk.
+- The same snapshot decision covers `check --trace` and `butterfly serve`
+  (trace page and claims: "Project changes detected", previous results
+  only as historical), and relative source paths. Every changed file says
+  how it changed.
+
 - **Object-code MC/DC on the command line and in the evidence.**
   `butterfly omcdc plugin` builds the QEMU trace plugin; `butterfly omcdc
   plan` maps a project's declared decisions in a flight ELF and prepares a
@@ -60,6 +352,18 @@ this one.
 
 ### Changed
 
+- **A per-test coverage export that only carries a test's name gives no
+  per-test reach.** Nothing tied such an export (`ingest --tests`) to the
+  execution it came from, so two exchanged exports gave each test the
+  other's reach: a wrong claim agreed and the trace page drew the exchanged
+  lines. Claims, the requirements matrix, the report and the trace page now
+  use only test runs linked to their execution, from `ingest --run` or a
+  Monarch run's own profiles; the others are listed as not linked, and the
+  claims they would have answered are reported as not checked, never as
+  agreement (BF-SETUP-070, BF-TRACE-032 amended). Nor does such an export
+  name the tests that produced an MC/DC vector: the vectors are shown by
+  number, and the viewer drops names saved by older evidence too. `--tests`
+  still records each export's attribution.
 - The evidence schema is `butterfly-evidence/2`; `/1` files are still read.
 - serde_json is 1.0.157: `cargo audit` fails on 1.0.151 since
   RUSTSEC-2026-0649 and RUSTSEC-2026-0650 were published (2026-12-06).

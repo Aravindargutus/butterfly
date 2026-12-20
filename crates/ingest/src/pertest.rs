@@ -93,7 +93,14 @@ fn ranges(lines: impl Iterator<Item = u32>) -> Vec<(u32, u32)> {
 /// to say this export is not of this run, and keeping the rest of it would be
 /// keeping the parts that happened to be consistent (review of #41).
 pub fn attribute(ev: &Evidence, id: usize, name: &str, path: &Path, text: &str) -> Result<(TestRun, Vec<VectorMatch>), String> {
-    let cov = coverage::parse(text).map_err(|e| format!("{e}"))?;
+    attribute_withholding(ev, id, name, path, text, &[])
+}
+
+/// [`attribute`], with the functions named in `withhold` taken out of the
+/// export first, as they were of the aggregate ([`coverage::withhold`]).
+pub fn attribute_withholding(ev: &Evidence, id: usize, name: &str, path: &Path, text: &str, withhold: &[String]) -> Result<(TestRun, Vec<VectorMatch>), String> {
+    let mut cov = coverage::parse(text).map_err(|e| format!("{e}"))?;
+    coverage::withhold(&mut cov, withhold);
 
     let file_of: BTreeMap<&str, usize> = ev.files.iter().enumerate().map(|(i, f)| (f.path.as_str(), i)).collect();
     // Key functions by (file_path, demangled_name, line_start, col_start) so
@@ -217,7 +224,7 @@ pub fn attribute(ev: &Evidence, id: usize, name: &str, path: &Path, text: &str) 
              A per-test export from a different build cannot be attributed, and its coverage is not counted here."
         ));
     }
-    Ok((TestRun { id, name: name.to_string(), path: path.display().to_string(), functions, lines }, vector_matches))
+    Ok((TestRun { id, name: name.to_string(), path: path.display().to_string(), functions, lines, execution: None }, vector_matches))
 }
 
 /// This function's MC/DC vectors, matched onto the merged decisions already

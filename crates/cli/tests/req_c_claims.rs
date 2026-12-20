@@ -34,7 +34,8 @@ fn bf(cwd: &Path, args: &[&str]) -> (i32, String, String) {
 }
 
 /// The documented ingest of c-per-test (examples/c-per-test/README.md), into
-/// a scratch directory. `per_test` adds `--tests build/tests`.
+/// a scratch directory. `per_test` collects the tests with `butterfly
+/// collect` and adds `--run`: only a collected run gives per-test reach.
 fn evidence(tag: &str, per_test: bool) -> Option<(PathBuf, PathBuf)> {
     let ex = example();
     if !ex.join("build/coverage.json").exists() {
@@ -43,9 +44,12 @@ fn evidence(tag: &str, per_test: bool) -> Option<(PathBuf, PathBuf)> {
     }
     let d = tmp(tag);
     let ev = d.join("evidence.json");
-    let mut args = vec!["ingest", "build", "--source-root", ".", "--requirements", "requirements.txt", "-o", ev.to_str().unwrap()];
-    if per_test {
-        args.extend(["--tests", "build/tests"]);
+    let run = if per_test { Some(butterfly_testsupport::collect_c_per_test(bin().as_ref(), &ex, &d)?) } else { None };
+    let mut args = vec!["ingest", "--source-root", ".", "--requirements", "requirements.txt", "-o", ev.to_str().unwrap()];
+    match &run {
+        // the run gives the coverage and the one executable its tests ran
+        Some(r) => args.extend(["--run", r.to_str().unwrap()]),
+        None => args.insert(1, "build"),
     }
     let (code, _, err) = bf(&ex, &args);
     assert_eq!(code, 0, "ingest c-per-test: {err}");

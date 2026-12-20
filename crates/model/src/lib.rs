@@ -784,6 +784,56 @@ pub struct Provenance {
     /// -- it never reads as clean.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_revision: Option<revision::SourceRevision>,
+    /// The source root the analysis read and displays files from, when one
+    /// was given (`--source-root`, or the root a collected run records):
+    /// the root a requirement's code path is read from. It is not the
+    /// working copy's top directory, which may lie above it. `None` when
+    /// the root was inferred, and in evidence written before it was
+    /// recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_root: Option<String>,
+    /// For a collected run (`ingest --run`) that names one: the digest of
+    /// the `butterfly init` plan its collect command was printed by, as
+    /// given to collect and recorded in the run (BF-SETUP-026). A
+    /// reference: collect does not check it; `setup_operation` is what
+    /// was checked. `None` otherwise, and in evidence written before it
+    /// was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_plan: Option<String>,
+    /// For a collected run that was checked against one: the digest of the
+    /// collection `butterfly init` planned -- the tests registered, the
+    /// executable, the tools, the run folder and the settings -- which the
+    /// run matched before any test ran. `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_operation: Option<String>,
+    /// For a collected run on Butterfly's coverage build: whether it was
+    /// shown equivalent to the analysis build it was prepared from
+    /// (BF-SETUP-010), and so whether the coverage is transferred to the
+    /// analysis build's object code. `None` for a run on any other build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_equivalence: Option<BuildEquivalence>,
+    /// For a collected run: the executions that ran and wrote no coverage
+    /// profile. Their verdicts are in the run's results; what they reached
+    /// was not measured, which is not the same as reaching nothing (T05.14).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmeasured_executions: Vec<UnmeasuredExecution>,
+    /// The functions taken out of the measurement, and why: they exist, and
+    /// what was counted for them is not theirs (two functions under one
+    /// profile name). A claim naming one is not checked, never a function
+    /// that is missing (review of 8fe66b8, P2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmeasured_functions: Vec<UnmeasuredFunction>,
+    /// The collected runs whose tests are credited nothing, and why: a test
+    /// claim of theirs is not checked for that reason, not for a want of
+    /// collecting (review of 8fe66b8, P2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostic_runs: Vec<DiagnosticRun>,
+    /// For a collected run (`ingest --run`): whether each source the
+    /// coverage is credited to is proven, by the checksums the build
+    /// recorded in its debug information, to be the one the analysed image
+    /// was compiled from. Absent where it was not asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_identity: Option<SourceIdentity>,
     /// Human-readable caveats the viewer must show (e.g. "object coverage is
     /// projected from source coverage, not measured").
     pub caveats: Vec<String>,
@@ -1293,6 +1343,150 @@ pub struct TestRun {
     /// regions, so a project with many tests stays a readable file rather
     /// than N x M integers.
     pub lines: BTreeMap<usize, Vec<(u32, u32)>>,
+    /// The one execution this coverage was measured from, established from
+    /// the bytes ingest used: a verified `butterfly collect` run record, or
+    /// a Monarch run's own profile. Without it the run is a coverage export
+    /// that only carries a test's name, and it gives no per-test reach:
+    /// a name says nothing about which execution produced the file, so an
+    /// exchanged or foreign export would be credited to the wrong test
+    /// (setup plan r6.1 §4.1; BF-SETUP-069, -070).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecutionLink>,
+}
+
+impl TestRun {
+    /// Whether this run's coverage is linked to the execution it was
+    /// measured from: only then does it say what that test reached.
+    pub fn is_bound(&self) -> bool {
+        self.execution.is_some()
+    }
+}
+
+/// `provenance.sourceIdentity`: how many credited sources were checked,
+/// and why each one not proven is not.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceIdentity {
+    pub checked: u64,
+    pub unproven: Vec<String>,
+}
+
+/// A function the measurement leaves out: see
+/// [`Provenance::unmeasured_functions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnmeasuredFunction {
+    /// Its profile name, as a claim names it after `::`.
+    pub name: String,
+    /// The sources it is in: as the build's records show them when
+    /// `owners_known`, else those the export put it in, which may not be all
+    /// of them.
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub owners_known: bool,
+    /// The requirements tagged in the sources it may be in, by the tag
+    /// rules of this ingest: what it may implement, and is not measured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<String>,
+    pub reason: String,
+}
+
+/// A run whose tests are credited nothing: see
+/// [`Provenance::diagnostic_runs`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticRun {
+    pub run: String,
+    pub reasons: Vec<String>,
+}
+
+/// One execution of a collected run that wrote no coverage profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnmeasuredExecution {
+    /// The test, as the run names it.
+    pub test: String,
+    /// The run and the execution in it.
+    pub run: String,
+    pub execution: String,
+}
+
+/// Whether a coverage build was shown equivalent to its analysis build
+/// (BF-SETUP-010): the coverage is transferred to the analysis build's
+/// object code only when `status` is `proven`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildEquivalence {
+    /// `proven`, `mismatch` or `unavailable`.
+    pub status: String,
+    pub analysis_build: String,
+    pub coverage_build: String,
+    /// The analysis build's counterpart of the executable the tests ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_executable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_executable_sha256: Option<String>,
+    /// Translation units compared.
+    pub units: usize,
+    /// Each difference, and each thing that could not be read.
+    #[serde(default)]
+    pub findings: Vec<String>,
+    /// The libraries the executable links in each build, in order.
+    #[serde(default)]
+    pub analysis_libraries: Vec<String>,
+    #[serde(default)]
+    pub coverage_libraries: Vec<String>,
+    /// Profile names two functions of the program share: what LLVM counted
+    /// under each is shown as neither's, and the run credits nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_profile_names: Vec<String>,
+}
+
+/// How a test run's coverage is tied to one execution of one test.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionLink {
+    /// `generic` for a `butterfly collect` run, `monarch` for a Monarch run.
+    pub adapter: String,
+    /// The run's identifier as its results name it: the `run_id` of the
+    /// `butterfly-results/1` file, or the Monarch results file's SHA-256.
+    pub run: String,
+    /// The execution within the run (`e1`, `e2`, ... for a collection; the
+    /// test's identity for Monarch).
+    pub execution: String,
+    /// The test, as the results name it.
+    pub test: String,
+    /// SHA-256 of the results file that holds this execution's outcome.
+    pub results_sha256: String,
+    /// SHA-256 of the coverage export the lines were read from.
+    pub export_sha256: String,
+}
+
+impl Evidence {
+    /// The test runs whose coverage is linked to an execution: the only
+    /// ones that say what a test reached.
+    pub fn bound_tests(&self) -> impl Iterator<Item = &TestRun> {
+        self.tests.iter().filter(|t| t.is_bound())
+    }
+
+    /// Drop every MC/DC vector witness that is not a bound test run, and
+    /// say how many were dropped. Which test produced a vector is known only
+    /// from an export bound to its execution (BF-SETUP-070); the vectors
+    /// themselves, and their counts, are the aggregate's and stay.
+    pub fn withhold_unbound_witnesses(&mut self) -> usize {
+        let bound: Vec<bool> = self.tests.iter().map(TestRun::is_bound).collect();
+        let mut dropped = 0;
+        for f in &mut self.functions {
+            for d in &mut f.decisions {
+                for v in &mut d.vectors {
+                    let before = v.tests.len();
+                    v.tests.retain(|&t| bound.get(t).copied().unwrap_or(false));
+                    dropped += before - v.tests.len();
+                }
+            }
+        }
+        dropped
+    }
 }
 
 /// One MC/DC decision (a boolean expression with >= 1 condition).
@@ -3050,6 +3244,33 @@ pub fn safe_path_component(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_bound_runs_are_named_as_vector_witnesses() {
+        // review of 8d0f205, P1-03
+        let mut ev = Evidence::default();
+        let link = |t: &str| ExecutionLink {
+            adapter: "generic".into(),
+            run: "r".into(),
+            execution: "e1".into(),
+            test: t.into(),
+            results_sha256: String::new(),
+            export_sha256: String::new(),
+        };
+        ev.tests = vec![
+            TestRun { id: 0, name: "bound".into(), path: String::new(), functions: vec![], lines: BTreeMap::new(), execution: Some(link("bound")) },
+            TestRun { id: 1, name: "named".into(), path: String::new(), functions: vec![], lines: BTreeMap::new(), execution: None },
+        ];
+        let mut f = Function::default();
+        let mut d = Decision::default();
+        let v = |tests: Vec<usize>| TestVector { values: vec![Some(true)], result: true, executed: true, tests };
+        d.vectors = vec![v(vec![0, 1]), v(vec![1])];
+        f.decisions = vec![d];
+        ev.functions = vec![f];
+        assert_eq!(ev.withhold_unbound_witnesses(), 2);
+        let v = &ev.functions[0].decisions[0].vectors;
+        assert_eq!((v.len(), v[0].tests.clone(), v[1].tests.clone()), (2, vec![0], vec![]), "the vectors stay; only the unbound names go");
+    }
+
     use super::*;
 
     /// `Default` and Serde must agree about a missing `instantiations`.
@@ -3639,7 +3860,7 @@ mod tests {
     #[test]
     fn validate_checks_mcdc_pair_vector_tests_and_changes_refs() {
         let mut ev = tiny();
-        ev.tests.push(TestRun { id: 0, name: "t0".into(), path: "t0.json".into(), functions: vec![0], lines: BTreeMap::new() });
+        ev.tests.push(TestRun { id: 0, name: "t0".into(), path: "t0.json".into(), functions: vec![0], lines: BTreeMap::new(), execution: None });
         ev.functions[0].tests = vec![0];
         ev.functions[0].decisions.push(Decision {
             line: 1,

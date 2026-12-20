@@ -640,10 +640,18 @@ function coverageTag(t, id) {
       else if (got.unclear) got.unclear.forEach(g => unclear.add(g));
     }
   }
-  if (!total) return h('span', { class: 'rp-tag' }, 'coverage attributed; no code here claims this requirement');
+  // code tagged with it that the measurement left out: never shown
+  // complete, and all of it left out is not measured, never "no code"
+  // (ownership contract O-15, as the report and the summary say it)
+  const left = ((S.ev.provenance || {}).unmeasuredFunctions || []).filter(u => (u.requirements || []).includes(id)).map(u => u.name);
+  if (!total) {
+    if (left.length) return h('span', { class: 'rp-tag', style: 'color:var(--unc)' }, `not measured: it is tagged in ${left.join(', ')}, which the measurement left out`);
+    return h('span', { class: 'rp-tag' }, 'coverage attributed; no code here claims this requirement');
+  }
+  const part = left.length ? `; part not measured: ${left.join(', ')}, which the measurement left out, is tagged with it too` : '';
   const apart = unclear.size ? `; lines it hit that ${[...unclear].map(g => (S.ev.functions[g] || {}).name || g).join(', ')} also hold${unclear.size === 1 ? 's' : ''}, which it entered too, are not told apart and not counted` : '';
-  return h('span', { class: 'rp-tag ' + (reached === total ? 'ok' : ''), style: reached ? '' : 'color:var(--unc)' },
-    `its coverage reached ${reached} of ${total} line(s) this requirement claims${apart}`);
+  return h('span', { class: 'rp-tag ' + (reached === total && !left.length ? 'ok' : ''), style: reached && !left.length ? '' : 'color:var(--unc)' },
+    `its coverage reached ${reached} of ${total} line(s) this requirement claims${apart}${part}`);
 }
 
 // Monarch's verdicts for one requirement (#16), from the results file the
@@ -1404,12 +1412,12 @@ function renderTop() {
 // report recognises it (crates/view/src/report.rs), and is shown ahead of
 // the overlay statement in every mode -- a changed baseline matters with no
 // overlay at all.
-const SERIOUS_CAVEAT = /^(BASELINE CHANGED|EXPLORATORY)/;
+const SERIOUS_CAVEAT = /^(BASELINE CHANGED|EXPLORATORY|INCOMPLETE COVERAGE)/;
 const PROJECTED_CAVEAT = "Object-code coverage is PROJECTED from source-level coverage through the DWARF line table; it is not measured. Treat green instructions as 'implied by source coverage', not as executed.";
 function caveatParts(mode, measured, caveats) {
   caveats = caveats || [];
   const parts = caveats.filter(c => SERIOUS_CAVEAT.test(c)).map(c => ({
-    lead: c.startsWith('BASELINE CHANGED') ? 'Baseline changed' : 'Exploratory build', text: c, serious: true }));
+    lead: c.startsWith('BASELINE CHANGED') ? 'Baseline changed' : c.startsWith('INCOMPLETE COVERAGE') ? 'Incomplete coverage' : 'Exploratory build', text: c, serious: true }));
   if (mode === 'measured' && measured) {
     const from = [measured.format, measured.source].filter(Boolean).join(': ');
     // The trace's OWN caveats (crates/model Measured.caveats, written by
@@ -1710,6 +1718,15 @@ function renderGates() {
     // making. The sentence above already says what to do instead.
     if (g.thresholdsGiven && g.command) detail.append(h('div', { class: 'gate-cmd' }, h('code', {}, g.command),
       h('span', { class: 'muted' }, ` · exits ${g.wouldExit}`)));
+    if (g.projectChanges && g.projectChanges.length) {
+      const old = g.historicalClaims;
+      const back = h('div', {});
+      detail.append(projectChangedBanner(g.projectChanges, old ? () => {
+        back.innerHTML = '';
+        back.append(historicalBanner(null), h('div', { class: 'muted' },
+          `previous claims: ${(old.agreed || []).length} agreed, ${(old.disagreements || []).length} disagreed, ${(old.notChecked || []).length} not checked`));
+      } : null, () => location.reload()), back);
+    }
     if (g.claims && g.claims.disagreements && g.claims.disagreements.length) {
       detail.append(h('div', { class: 'gate-breach' }, h('b', {}, 'claims'), ` ${g.claims.disagreements.length} place(s) where the requirements document and the measurement disagree`));
     }
@@ -4292,10 +4309,15 @@ function renderGaps(body, f) {
 // cannot say -- no per-test exports were ingested, or none of them reproduced
 // this vector -- which is not the same as "no test did", and the caller must
 // fall back to the vector number rather than guess (#48).
+//
+// Only a test whose export is bound to its execution is named: an export that
+// carries only a name may be another test's, and the pair would then be said
+// to be proven by a test that never reached the condition (review of 8d0f205,
+// P1-03). Evidence written before ingest withheld those is filtered here too.
 function vectorTestNames(v) {
   const ids = (v && v.tests) || [];
   if (!ids.length || !S.ev.tests || !S.ev.tests.length) return undefined;
-  const names = ids.map(id => S.ev.tests[id] && S.ev.tests[id].name).filter(Boolean);
+  const names = ids.map(id => S.ev.tests[id]).filter(r => r && tLinked(r)).map(r => r.name);
   return names.length ? names : undefined;
 }
 // Several tests producing the same vector is ordinary, and either one proves
@@ -5337,6 +5359,7 @@ function drawTraceInner() {
   if (t.loading) { body.dataset.loading = '1'; body.append(h('div', { class: 'empty' }, 'Checking trace.json against this evidence…')); }
   else if (t.error) body.append(traceProblem('The trace could not be fetched', [String(t.error.message || t.error)], true));
   else if (data && data.state === 'current') {
+    if (t.historical) body.append(historicalBanner(() => { S.trace = { ...t, data: t.historical, historical: null, idx: null }; drawTrace(); }));
     if (r.mode === 'code') renderTraceCode(body, t.idx, r.sel);
     else renderTraceReq(body, t.idx, r.sel);
   } else if (data) body.append(traceNotCurrent(data));
@@ -5375,9 +5398,36 @@ function traceProblem(title, reasons, retry) {
     retry ? h('button', { class: 'ghost', onclick: () => traceLoad() }, 'Try again') : null);
 }
 
+// V1 support rule: the evidence is a snapshot of the project. When the
+// project changed after it was taken, this says what changed and how,
+// and offers the previous results only as historical, with no credit.
+function projectChangedBanner(changes, onHistory, onRefresh = () => traceLoad()) {
+  return h('div', { class: 'trace-problem project-changed', role: 'alert' },
+    h('h2', {}, '⚠️ Project changes detected'),
+    h('p', {}, 'The current project no longer matches the collected coverage evidence, so nothing in it earns credit now.'),
+    h('ul', {}, changes.map(c => h('li', {}, 'Changed file: ', h('code', {}, c.file), ' — ', c.how))),
+    h('p', {}, 'Rebuild and rerun your tests to refresh the evidence.'),
+    h('div', {},
+      h('button', { class: 'ghost', title: "Rebuild and rerun the tests first (prepare, collect, ingest), then serve the new evidence", onclick: onRefresh }, 'Refresh evidence'),
+      onHistory ? h('button', { class: 'ghost', onclick: onHistory }, 'View previous results') : null));
+}
+
+function historicalBanner(onBack) {
+  return h('div', { class: 'trace-problem project-changed historical', role: 'note' },
+    h('b', {}, 'Historical — '), 'these are the previous results, for the project as it was measured. The project has changed since, so they earn no current verification credit.',
+    onBack ? [' ', h('button', { class: 'ghost', onclick: onBack }, 'Back to the changes')] : null);
+}
+
 // What the page says when there is no current trace to show. Never a
 // number, never a verdict.
 function traceNotCurrent(d) {
+  if (d.state === 'project-changed') {
+    const t = S.trace;
+    return projectChangedBanner(d.projectChanges || [], d.historical ? () => {
+      S.trace = { ...t, historical: d, data: d.historical, idx: traceIndex(d.historical) };
+      drawTrace();
+    } : null);
+  }
   if (d.state === 'off') {
     return h('div', { class: 'trace-problem' }, h('h2', {}, 'No trace was given to this server'),
       h('p', {}, 'The trace page shows a trace sidecar, and only one it is given: nothing is found by itself. Build one and serve it:'),
@@ -5409,7 +5459,8 @@ function traceChips(chips) {
   const chip = (label, val, cls, title) => chips.append(h('span', { class: 'chip', title: title || label }, cls ? h('i', { class: 'dot', style: `background: var(--${cls})` }) : null, h('span', { class: 'lbl' }, label), h('b', {}, val)));
   if (t.loading) { chip('trace.json', 'checking…', 'unk'); return; }
   if (!d || t.error) { chip('trace.json', 'not fetched', 'unc'); return; }
-  const state = { current: 'current', stale: 'stale', unreadable: 'unreadable', off: 'not given', 'other-variant': `variant ${d.variant}` }[d.state] || d.state;
+  if (t.historical) { chip(d.sidecar || 'trace.json', 'historical — no credit', 'unc', 'the project changed after the evidence was taken'); return; }
+  const state = { 'project-changed': 'project changed', current: 'current', stale: 'stale', unreadable: 'unreadable', off: 'not given', 'other-variant': `variant ${d.variant}` }[d.state] || d.state;
   chip(d.sidecar || 'trace.json', state, d.state === 'current' ? 'cov' : d.state === 'off' || d.state === 'other-variant' ? 'unk' : 'unc',
     d.state === 'current' ? `bound to this evidence, ${d.config} and the ${d.profile} profile, and the files it read; checked ${t.at ? t.at.toLocaleTimeString() : ''}` : 'see the page for why');
   if (d.profile) chip('profile', d.profile, null, 'the profile it is checked under (serve --trace-profile, else [trace] default_profile)');
@@ -5998,13 +6049,14 @@ function renderTraceCode(body, idx, sel) {
 }
 
 // The tests the trace says verify what this function implements, each with
-// the coverage measured for a run of that name in this evidence: never
-// inferred from the links, and none where no run carries the name.
+// the coverage measured for that execution in this evidence: never inferred
+// from the links, and never from a test's name.
 // The per-test coverage of execution `e`, or why it has none. An evidence
 // file holds one source of it (the ingest refuses two): a Monarch run's own
 // profiles, which are that run's and bind only to a Monarch execution of
-// it; or coverage exports, which name a test and no adapter or run, and so
-// bind by name only where one adapter alone runs a test of that name. Two
+// it; or a collection's exports, each linked by the engine to one
+// execution (adapter, run and test) from a verified collection record. An
+// export with no such link is not used, whatever name it carries. Two
 // executions are one test only where adapter and test are both the same.
 function tCoverage(idx, e) {
   const runs = (S.ev && S.ev.tests) || [];
@@ -6027,14 +6079,15 @@ function tCoverage(idx, e) {
     }
     return m ? { why: `this evidence's per-test coverage is Monarch run ${String(tr.sha256).slice(0, 12)}'s, and this ${e.adapter} execution is not of it` } : { why: 'no per-test coverage recorded for it', plain: true };
   }
-  if (!m) return { why: 'no per-test coverage recorded for it', plain: true };
-  if (!idx.adaptersOf) {
-    idx.adaptersOf = new Map();
-    for (const x of idx.r.executions) { const a = idx.adaptersOf.get(x.test) || new Set(); a.add(x.adapter); idx.adaptersOf.set(x.test, a); }
-  }
-  const adapters = [...(idx.adaptersOf.get(e.test) || [])];
-  if (adapters.length > 1) return { why: `${adapters.join(' and ')} each run a test named ${e.test}, and a coverage export names no adapter` };
-  return { run: m, how: 'a coverage export under its test name' };
+  // Only a measurement linked to this very execution -- its adapter, its
+  // run and its test, as the engine verified them from the collection
+  // record -- says what it reached. An export that merely carries the
+  // test's name could be another execution's, exchanged or foreign, and
+  // would show the wrong test's reach (setup plan r6.1 §4.1, BF-SETUP-070).
+  const own = runs.find(r => r.execution && r.execution.adapter === e.adapter && r.execution.run === e.run && r.execution.test === e.test && r.name === e.test);
+  if (own) return { run: own, how: `its own measurement, execution ${own.execution.execution} of run ${e.run}` };
+  if (m) return { why: 'a coverage export carries its name, but nothing links it to this execution, so it is not used' };
+  return { why: 'no per-test coverage recorded for it', plain: true };
 }
 // One line per execution the trace runs for what `f` implements, as the
 // engine tells them apart (adapter, test and run), never merged by name.
@@ -6059,7 +6112,7 @@ function tReach(idx, f) {
   const bound = new Set(reach.filter(t => t.measured).map(t => t.cov.run));
   // each line its hit is surely f's, apart from those another function it
   // entered also holds, which line coverage cannot tell apart (nesting.rs)
-  const others = runs.filter(r => !bound.has(r) && tLinesIn(r, f).length).map(r => {
+  const others = runs.filter(r => tLinked(r) && !bound.has(r) && tLinesIn(r, f).length).map(r => {
     const own = [], shared = new Map();
     for (const [a, b] of tLinesIn(r, f)) for (let ln = a; ln <= b; ln++) {
       const o = hitOwner(r.functions, f.functionId, ln);
@@ -6068,7 +6121,18 @@ function tReach(idx, f) {
     }
     return { name: r.name, measured: true, ranges: tRangesOf(own), shared, other: true, namesake: reach.find(t => t.name === r.name) || null };
   }).filter(r => r.ranges.length || r.shared.size);
-  return { reach, others, perTest: runs.length > 0 };
+  return { reach, others, perTest: runs.some(tLinked), unlinked: runs.filter(r => !tLinked(r)).length };
+}
+
+// Whether a per-test run says what a test reached: one the engine linked
+// to the execution it was measured from (a verified collection), or a
+// Monarch run's own profile. A coverage export that only carries a test's
+// name could be any execution's, and its reach is never shown.
+function tLinked(r) {
+  if (r.execution) return true;
+  const tr = S.ev && S.ev.testResults;
+  const k = ((S.ev && S.ev.tests) || []).indexOf(r);
+  return !!(tr && (tr.tests || []).some(t => t.coverage && t.coverage.testRun === k));
 }
 // The ranges of function `f`'s lines a measured test hit, where its own
 // export says it entered `f`: a line range of the file says nothing of which
@@ -6387,13 +6451,14 @@ function tTracePanel(idx, f) {
   // ---- reach: measured, never inferred ----
   // the question a reviewer asks of a test: did it reach the lines this
   // requirement claims, not merely the function
-  const { reach, others, perTest } = tReach(idx, f);
+  const { reach, others, perTest, unlinked } = tReach(idx, f);
   const { groups } = tReqReach(idx, f, reach);
   // the source draws the first few measurements' dots, each its colour
   const colourOf = new Map(tDots(reach));
   const lens = S.traceLens && S.traceLens.fn === f.functionId ? S.traceLens.id : null;
   const rs = h('div', { class: 't-reach' });
-  if (!perTest) rs.append(h('div', { class: 't-small' }, 'This evidence has no per-test coverage, so no test\'s reach can be shown. Ingest with --tests to measure it.'));
+  if (!perTest) rs.append(h('div', { class: 't-small' }, 'This evidence has no per-test coverage linked to an execution, so no test\'s reach can be shown. Collect the tests with butterfly collect and ingest with --run to measure it.'));
+  if (unlinked) rs.append(h('div', { class: 't-small' }, `${unlinked} coverage export${unlinked === 1 ? ' carries' : 's carry'} a test's name but no link to the execution measured, so what ${unlinked === 1 ? 'it' : 'they'} reached is not shown.`));
   if (!groups.length) rs.append(h('div', { class: 't-small' }, 'This function is credited with no requirement, so no requirement\'s lines can be reached.'));
   for (const g of groups) {
     const on = lens === g.id;
@@ -6424,7 +6489,7 @@ function tTracePanel(idx, f) {
   for (const r of others) rs.append(h('div', { class: 't-r t-in' }, h('span', { class: 't-rdot none' }), h('code', {}, r.name), (r.ranges.length ? ` reached lines ${tRanges(r.ranges)}; ` : ' ')
     + (r.shared.size ? `hit ${r.shared.size === 1 ? 'line' : 'lines'} ${tRanges(tRangesOf([...r.shared.keys()]))}, which ${[...new Set([...r.shared.values()].flat())].join(', ')} also hold${new Set([...r.shared.values()].flat()).size === 1 ? 's' : ''} and it entered too: not told apart; ` : '')
     + (r.namesake ? `the ${r.namesake.adapter} execution of that name is not bound to it: ${r.namesake.cov.why}` : 'it verifies nothing this function is credited with')));
-  rs.append(h('div', { class: 't-small' }, 'Drawn only where a per-test measurement is bound to the execution: a Monarch run\'s own profile, or a coverage export under a test name one adapter alone runs. Never inferred from the links above.'));
+  rs.append(h('div', { class: 't-small' }, 'Drawn only where a per-test measurement is bound to the execution: a Monarch run\'s own profile, or a collected run\'s export the engine verified as that execution\'s. Never inferred from the links above, nor from a test\'s name.'));
   const measured = groups.some(g => g.tests.some(t => t.measured)) || others.length > 0;
   out.append(h('section', {}, h('h3', {}, 'Reach ', h('span', { class: measured ? 'badge blue' : 'badge' }, measured ? 'measured' : 'not measured'), ' ',
     h('span', { class: 'muted' }, measured ? 'per test, on the lines each requirement claims' : perTest ? 'no test listed here has per-test coverage in this evidence' : 'this evidence has no per-test coverage')), rs));

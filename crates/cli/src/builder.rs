@@ -223,7 +223,7 @@ fn coverage_toolchain_info(compiler: &(String, Option<PathBuf>), profdata: &Path
 /// components up is the install prefix and `<prefix>/bin` holds the tools.
 /// `-print-prog-name` is tried first because a compiler that answers it
 /// answers precisely.
-fn clang_llvm_bin(cc: &str, dir: &Path) -> Option<PathBuf> {
+pub(crate) fn clang_llvm_bin(cc: &str, dir: &Path) -> Option<PathBuf> {
     let argv = split_cmd(cc);
     let (prog, args) = argv.split_first()?;
     let run = |extra: &str| probe(prog, args, &[extra], dir);

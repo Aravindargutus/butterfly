@@ -6,6 +6,10 @@
 //! deterministic, read-only with respect to its inputs, and every value it
 //! emits must be traceable to an input listed in the provenance block.
 
+/// The caveat of a projection onto a build other than the instrumented
+/// one; withdrawn where the object code shown is the instrumented one.
+pub const NON_INSTRUMENTED_CAVEAT: &str = "Source coverage comes from an instrumented build; the object code shown is the non-instrumented build of the same sources.";
+
 pub mod baseline;
 pub mod cfg;
 pub mod change;
@@ -14,12 +18,14 @@ pub mod constructs;
 pub mod coverage;
 pub mod datarefs;
 pub mod eh;
+pub mod equivalence;
 pub mod fsauth;
 pub mod gaps;
 pub mod gate;
 pub mod gcov;
 pub mod got;
 pub mod helper;
+pub mod identity;
 pub mod impact;
 pub mod jumptable;
 pub mod monarch;
@@ -97,6 +103,16 @@ pub struct IngestOptions {
     /// caveat, so evidence without an object's code says so (review of
     /// 5b3d964).
     pub objects_left_out: Vec<(PathBuf, String)>,
+    /// A Mach-O object's debug information, by the object's path: the DWARF
+    /// file of a dSYM kept elsewhere than beside it -- a collected run's own
+    /// (`butterfly ingest --run`). Held to the same UUID check as one found
+    /// beside it.
+    pub dwarf: Vec<(PathBuf, PathBuf)>,
+    /// Check that every source the coverage is credited to is the one the
+    /// analysed image was compiled from, by the line tables' checksums
+    /// ([`identity`]), and record the answer in
+    /// `provenance.sourceIdentity` (`butterfly ingest --run`).
+    pub prove_sources: bool,
     pub build_info: Option<PathBuf>,
     /// Root used to shorten displayed source paths.
     pub source_root: Option<PathBuf>,
@@ -140,6 +156,24 @@ pub struct IngestOptions {
     /// default: filenames in a coverage export are untrusted input, and
     /// their contents are embedded in the evidence.
     pub allow_external_source: bool,
+    /// Folders besides the source root whose files are read as inside it:
+    /// a collected run's own coverage build, whose generated sources the
+    /// export names (Module 03). Empty by default.
+    pub source_roots_also: Vec<PathBuf>,
+    /// For a transfer: a folder the measured sources are read from, and the
+    /// folder the analysis build's line table names them under (the
+    /// coverage build's generated sources are the analysis build's).
+    pub identity_relocate: Option<(PathBuf, PathBuf)>,
+    /// Profile names two functions of the program share: what is counted
+    /// under them is taken out of every export ([`coverage::withhold`]).
+    pub withhold_functions: Vec<String>,
+    /// Which functions own the counters is not known, and why: every
+    /// function's counts are withheld, as not measured, never as missed
+    /// (review of 6210b60, P1).
+    pub withhold_all: Option<String>,
+    /// For a name in `withhold_functions`, the sources the build's records
+    /// show give it.
+    pub withhold_owners: BTreeMap<String, Vec<String>>,
     /// The inputs discovery found by their name (or contents) in a
     /// directory, rather than being handed their path. Each is read only as
     /// the regular file at that name, never through a symlink, however its
@@ -156,6 +190,11 @@ pub struct IngestOptions {
     /// file stem: a Monarch test's identity (#20). Empty, or as long as
     /// `tests`.
     pub test_names: Vec<String>,
+    /// The execution each export in `tests` was measured from, when that
+    /// has been established (a verified collection record): empty, or as
+    /// long as `tests`. An export without one is attributed for display but
+    /// gives no per-test reach (`TestRun::execution`).
+    pub test_links: Vec<Option<butterfly_model::ExecutionLink>>,
 }
 
 /// Discover artifacts in a build directory: `coverage.json` (or any llvm
@@ -437,7 +476,7 @@ fn source_identities(bound: &Bound, root_given: bool) -> HashMap<String, PathBuf
         .collect()
 }
 
-fn contained_sources(names: &[&str], source_root: Option<&Path>, allow_external: bool, limits: &limits::Limits) -> Result<Bound> {
+fn contained_sources(names: &[&str], source_root: Option<&Path>, also: &[PathBuf], allow_external: bool, limits: &limits::Limits) -> Result<Bound> {
     use std::io::Read;
 
     let root = match source_root {
@@ -448,13 +487,20 @@ fn contained_sources(names: &[&str], source_root: Option<&Path>, allow_external:
     let mut b = Bound { root, outside: Vec::new(), linked: Vec::new(), read: HashMap::new(), failed: HashMap::new() };
     for name in names {
         let key = (*name).to_string();
-        let placed = match fsauth::open_placed(&b.root, Path::new(name)) {
+        let mut placed = match fsauth::open_placed(&b.root, Path::new(name)) {
             Ok(p) => p,
             Err(e) => {
                 b.failed.insert(key, e.to_string());
                 continue;
             }
         };
+        // outside the source root, but inside a folder also allowed: read
+        // as inside, placed against that folder the same way
+        if placed.standing == fsauth::Standing::Outside {
+            if let Some(p) = also.iter().filter_map(|r| fsauth::open_placed(r, Path::new(name)).ok()).find(|p| p.standing == fsauth::Standing::Inside) {
+                placed = p;
+            }
+        }
         match placed.standing {
             fsauth::Standing::Inside => {}
             fsauth::Standing::Outside => b.outside.push(key.clone()),
@@ -944,6 +990,62 @@ fn resolved_calls<'a>(
     resolved
 }
 
+/// The requirements a function the measurement left out may implement
+/// (reviews of 9b767ed and a147880): the tags of its own code, where the
+/// export records it, read by the rule a measured function's are; and every
+/// tag of a source it may be in that the export does not show, read whole,
+/// since where in it the function lies is not known. Its possible sources:
+/// those the build's records name, or, unrecorded or matching no analysed
+/// source, the export's and, for a file-scoped static, every analysed source
+/// of its base name. Never a source that defines a measured function of its
+/// name, which cannot also hold it (ownership contract R13).
+fn withheld_requirements(
+    name: &str,
+    files: &[SourceFile],
+    measured: &[Function],
+    withheld: &[coverage::Withheld],
+    recorded: Option<&Vec<String>>,
+    tags: &config::TagFinder,
+    resolve_file: &dyn Fn(&str) -> Option<usize>,
+) -> Vec<String> {
+    let mut ids: BTreeSet<String> = BTreeSet::new();
+    let mut shown: BTreeSet<usize> = BTreeSet::new();
+    for (_, _, body) in withheld.iter().filter(|w| w.0 == name) {
+        for (file, a, b) in body {
+            let Some(id) = resolve_file(file) else { continue };
+            shown.insert(id);
+            let f = &files[id];
+            let code = config::SourceCode::of(&f.text);
+            ids.extend(tags.find_in(&f.text, &code, *a, *b));
+            ids.extend(tags.find_lines_in(&f.text, &code, *a, *b, |_| true).into_values().flatten());
+        }
+    }
+    // one path ends with the other, component by component: a recorded
+    // spelling and the export's (/tmp and /private/tmp) are one file
+    let same = |a: &str, b: &str| {
+        let (a, b) = (objectcode::normalize(Path::new(a)), objectcode::normalize(Path::new(b)));
+        let (a, b): (Vec<&str>, Vec<&str>) = (a.split('/').filter(|x| !x.is_empty()).collect(), b.split('/').filter(|x| !x.is_empty()).collect());
+        let n = a.len().min(b.len());
+        n > 1 && a[a.len() - n..] == b[b.len() - n..]
+    };
+    let base = name.split_once(':').map(|(b, _)| b).filter(|b| !b.is_empty());
+    let by_base = |f: &SourceFile| base.is_some_and(|b| Path::new(&f.path).file_name().and_then(|x| x.to_str()) == Some(b));
+    let mut owners: Vec<usize> = recorded.map(|o| files.iter().filter(|f| o.iter().any(|r| same(r, &f.path))).map(|f| f.id).collect()).unwrap_or_default();
+    if owners.is_empty() {
+        owners = files.iter().filter(|f| by_base(f)).map(|f| f.id).collect();
+    }
+    let short = name.split_once(':').map(|(_, s)| s).filter(|s| !s.is_empty()).unwrap_or(name);
+    let defines = |id: usize| measured.iter().any(|f| f.file_id == id && f.name == short);
+    for id in owners.into_iter().filter(|id| !shown.contains(id) && !defines(*id)) {
+        let f = &files[id];
+        let code = config::SourceCode::of(&f.text);
+        let last = f.text.len() as u32;
+        ids.extend(tags.find_in(&f.text, &code, 1, last));
+        ids.extend(tags.find_lines_in(&f.text, &code, 1, last, |_| true).into_values().flatten());
+    }
+    ids.into_iter().collect()
+}
+
 pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     // one budget for the whole run: see crates/model/src/limits.rs (#5)
     let lim = limits::Limits::from_env();
@@ -951,7 +1053,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     let mut external_tools: Vec<ExternalTool> = Vec::new();
     let mut caveats = vec![
         "Object-code coverage is PROJECTED from source-level coverage through the DWARF line table; it is not measured. Treat green instructions as 'implied by source coverage', not as executed.".to_string(),
-        "Source coverage comes from an instrumented build; the object code shown is the non-instrumented build of the same sources.".to_string(),
+        NON_INSTRUMENTED_CAVEAT.to_string(),
     ];
 
     let by_name = |p: &Path, flag: &'static str| opts.found_by_name.iter().any(|f| f == p).then_some(flag);
@@ -1085,7 +1187,17 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     };
     // Which front end: the export says which tool produced it, so this is
     // not a guess and not a flag the operator has to remember (#45).
-    let cov = if gcov::looks_like(&cov_text) { gcov::parse(&cov_text)? } else { coverage::parse(&cov_text)? };
+    let mut cov = if gcov::looks_like(&cov_text) { gcov::parse(&cov_text)? } else { coverage::parse(&cov_text)? };
+    let withheld_names: Vec<String> = match &opts.withhold_all {
+        Some(_) => {
+            let mut all: Vec<String> = cov.functions.iter().map(|f| f.name.clone()).collect();
+            all.sort();
+            all.dedup();
+            all
+        }
+        None => opts.withhold_functions.clone(),
+    };
+    let withheld_functions = coverage::withhold(&mut cov, &withheld_names);
     // what the export itself could not say (older llvm-cov record layouts)
     caveats.extend(cov.caveats.iter().cloned());
 
@@ -1102,7 +1214,7 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     // embedded whole in the evidence. Open, bound and read in one step, so
     // the file that was checked is the file that was read (#1).
     let names: Vec<&str> = cov.files.iter().map(|f| f.filename.as_str()).collect();
-    let bound = contained_sources(&names, opts.source_root.as_deref(), opts.allow_external_source, &lim)?;
+    let bound = contained_sources(&names, opts.source_root.as_deref(), &opts.source_roots_also, opts.allow_external_source, &lim)?;
     if !bound.outside.is_empty() {
         if opts.allow_external_source {
             caveats.push(format!(
@@ -1143,6 +1255,26 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     let mut file_index: HashMap<String, usize> = HashMap::new();
     let mut basename_index: HashMap<String, Vec<usize>> = HashMap::new();
     let root = opts.source_root.clone().or_else(|| common_root(cov.files.iter().map(|f| f.filename.as_str())));
+    // the source root the analysis read, recorded once: the folder every
+    // source read was bounded by -- the one given, the run's, or the working
+    // directory -- resolved, so a link or a relative spelling of it is the
+    // same root (ownership contract draft 4.1, rule 1)
+    //
+    // Claims and trace read a file's place from the saved strings alone, so
+    // the root is saved spelled as the files are: the compiler names them
+    // as the build named the folder, which may be through a link (/tmp is
+    // /private/tmp on macOS, a linked checkout). Of the resolved root and the
+    // root as given, the one the recorded files lie under; the resolved one
+    // when both or neither do (review of a96be5b, our own scope check).
+    let given_root = {
+        let as_given = root.as_ref().map(|r| if r.is_absolute() { r.clone() } else { std::env::current_dir().map(|d| d.join(r)).unwrap_or_else(|_| r.clone()) });
+        let under = |r: &Path| cov.files.iter().filter(|f| Path::new(&f.filename).starts_with(r)).count();
+        let chosen = match as_given {
+            Some(g) if under(&g) > under(&bound.root) => g,
+            _ => bound.root.clone(),
+        };
+        Some(chosen.to_string_lossy().into_owned())
+    };
     for cf in &cov.files {
         let path = Path::new(&cf.filename);
         // the bytes the containment check itself read, off the descriptor it
@@ -1733,7 +1865,8 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         let mut bin = if by_name(obj_path, "--object").is_some() {
             objectcode::load_discovered(obj_path, opts.llvm_bin.as_deref(), &lim)?
         } else {
-            objectcode::load(obj_path, opts.llvm_bin.as_deref(), &lim)?
+            let dwarf = opts.dwarf.iter().find(|(o, _)| o == obj_path).map(|(_, d)| d.as_path());
+            objectcode::load_with_dwarf(obj_path, dwarf, opts.llvm_bin.as_deref(), &lim)?
         };
         // Switch jump tables (#171). Their targets are the indirect branch's
         // successors, and their bytes -- which the compiler may place inside
@@ -3481,6 +3614,17 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         req.unread_lines = unread_lines;
         revision::inspect(&req)
     };
+    let source_identity = opts.prove_sources.then(|| {
+        let relocated = |name: &str| -> String {
+            match &opts.identity_relocate {
+                Some((from, to)) => Path::new(name).strip_prefix(from).map(|rest| to.join(rest).display().to_string()).unwrap_or_else(|_| name.to_string()),
+                None => name.to_string(),
+            }
+        };
+        let names: Vec<String> = cov.files.iter().map(|cf| relocated(&cf.filename)).collect();
+        let sources: Vec<(&str, &[u8])> = cov.files.iter().zip(&names).filter_map(|(cf, name)| bound.read.get(&cf.filename).map(|(_, b)| (name.as_str(), b.as_slice()))).collect();
+        butterfly_model::SourceIdentity { checked: sources.len() as u64, unproven: identity::unproven(&sources, &dwarf_files) }
+    });
     // the git or svn that ran, and for SVN the svnversion beside it (#301)
     for t in source_revision.tool.iter().chain(source_revision.svn.as_ref().and_then(|s| s.svnversion_tool.as_ref())) {
         provenance::record(&mut external_tools, &mut caveats, t.clone(), None);
@@ -3502,6 +3646,35 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         arch,
         external_tools,
         source_revision: Some(source_revision),
+        source_root: given_root,
+        setup_plan: None,
+        setup_operation: None,
+        build_equivalence: None,
+        unmeasured_executions: Vec::new(),
+        // each name withheld, whether or not the export still showed it
+        unmeasured_functions: withheld_names
+            .iter()
+            .map(|n| UnmeasuredFunction {
+                name: n.clone(),
+                files: {
+                    let mut f: Vec<String> =
+                        opts.withhold_owners.get(n).cloned().unwrap_or_else(|| withheld_functions.iter().filter(|w| &w.0 == n).flat_map(|w| w.1.iter().cloned()).collect());
+                    f.sort();
+                    f.dedup();
+                    f
+                },
+                owners_known: opts.withhold_owners.contains_key(n),
+                requirements: withheld_requirements(n, &files, &functions, &withheld_functions, opts.withhold_owners.get(n), &tags, &resolve_file),
+                reason: match &opts.withhold_all {
+                    Some(why) => format!("which functions own the program's counters is not known ({why}), so what was counted for {n} may be another function's"),
+                    None => format!(
+                        "two functions of the program share the profile name {n}: LLVM counts them as one and puts the count on one of them, so what was counted is neither's"
+                    ),
+                },
+            })
+            .collect(),
+        diagnostic_runs: Vec::new(),
+        source_identity,
         caveats,
     };
     let mut ev = Evidence {
@@ -3635,15 +3808,18 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
             let n = names_taken.entry(base.clone()).or_insert(0);
             *n += 1;
             let name = if *n == 1 { base } else { format!("{base} ({n})") };
-            pertest::attribute(&ev, ev.tests.len(), &name, tp, &text).map(|(run, matches)| (run, matches, text))
+            pertest::attribute_withholding(&ev, ev.tests.len(), &name, tp, &text, &withheld_names).map(|(run, matches)| (run, matches, text))
         });
         // A Monarch test's export lives in a private directory removed after
         // the ingest, under a name that changes every run: it is named by
         // its test instead, in the run and the provenance alike, so the
         // evidence is the same from one ingest to the next (#21 review).
-        let label = opts.test_names.get(i).map(|id| format!("llvm-cov export of Monarch test {id}'s profile"));
+        // A collected run's export stays in its run folder and keeps its path.
+        let collected = opts.test_links.get(i).is_some_and(Option::is_some);
+        let label = opts.test_names.get(i).filter(|_| !collected).map(|id| format!("llvm-cov export of Monarch test {id}'s profile"));
         match outcome {
             Ok((mut run, matches, text)) => {
+                run.execution = opts.test_links.get(i).cloned().flatten();
                 let mut a = artifact("coverage-per-test", tp, text.as_bytes());
                 if let Some(l) = &label {
                     a.path = l.clone();
@@ -3678,8 +3854,33 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
         for (t, d) in tr.tests.iter_mut().zip(&prepared.decisions) {
             let mut d = d.clone();
             d.test_run = ev.tests.iter().find(|run| d.eligible && run.name == t.id).map(|run| run.id);
+            // A Monarch test's export is made here, from the profile Monarch
+            // recorded for that execution and verified by digest: it is
+            // linked to that execution, and to nothing else.
+            if let Some(k) = d.test_run {
+                let export_sha256 = ev.provenance.inputs.iter().find(|a| a.path == ev.tests[k].path).map(|a| a.sha256.clone()).unwrap_or_default();
+                ev.tests[k].execution = Some(butterfly_model::ExecutionLink {
+                    adapter: "monarch".into(),
+                    run: tr.sha256.clone(),
+                    execution: t.id.clone(),
+                    test: t.id.clone(),
+                    results_sha256: tr.sha256.clone(),
+                    export_sha256,
+                });
+            }
             t.coverage = Some(d);
         }
+    }
+    // A vector's named witnesses are the tests whose export is bound to
+    // their execution: an export carrying only a name may be another
+    // test's, and would name the wrong test as proving a pair (review of
+    // 8d0f205, P1-03). The vectors and their counts stay.
+    let withheld = ev.withhold_unbound_witnesses();
+    if withheld > 0 {
+        test_caveats.push(format!(
+            "MC/DC: {withheld} vector witness(es) from per-test export(s) bound to no execution are not named; \
+             the vectors are shown by number. Collect the tests with `butterfly collect` and ingest with --run to name them."
+        ));
     }
     if !opts.tests.is_empty() {
         // say what happened to every export that was offered, not only to the
@@ -4461,7 +4662,7 @@ mod tests {
         let spellings = [name(root.join("src/main.rs")), name(root.join("./src/main.rs")), name(root.join("src/../src/main.rs"))];
         let (linked, ext) = (name(root.join("src/linked.rs")), name(outside.join("ext.rs")));
         let names: Vec<&str> = spellings.iter().chain([&linked, &ext]).map(String::as_str).collect();
-        let bound = contained_sources(&names, Some(&root), true, &limits::Limits::from_env()).unwrap();
+        let bound = contained_sources(&names, Some(&root), &[], true, &limits::Limits::from_env()).unwrap();
         assert!(bound.failed.is_empty(), "{:?}", bound.failed);
         let ids = source_identities(&bound, true);
         for n in &spellings {

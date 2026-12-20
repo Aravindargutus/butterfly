@@ -17,9 +17,10 @@
 // records of crates/trace/tests/fixtures/trace-complete, with one run of
 // results in which `limits::rate_robust` fails. Two of the procedures are
 // pointed at tests per-test coverage measured (`t_clamp`, `t_ceiling`), so
-// that a test's reach has something to be drawn from: a coverage export
-// names no adapter or run, so the page binds it to an execution by test
-// name, where one adapter alone runs a test of that name.
+// that a test's reach has something to be drawn from. The tests are
+// collected by `butterfly collect`, and the results carry that collection's
+// run id: each measurement is linked to its execution of that run, never
+// bound by test name.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -38,11 +39,15 @@ function bf(dir, args) {
 function project(dir) {
   const got = ingest('c-per-test', dir);
   if (got.skip) return got;
-  const ev = JSON.parse(fs.readFileSync(got.evidence, 'utf8'));
+  // An integer past 2^53 -- usize::MAX, which `addressTakenBy` holds for an
+  // address taken by data -- does not survive JSON.parse: it is carried
+  // through as a string and written back as the digits it was.
+  const BIG = /([:\[,]\s*)(\d{16,})(?=\s*[,\]}])/g;
+  const ev = JSON.parse(fs.readFileSync(got.evidence, 'utf8').replace(BIG, '$1"butterfly-u64:$2"'));
   // the revision a result is bound to, fixed so the fixture does not depend
   // on the checkout it runs in
   ev.provenance.sourceRevision = {vcs: 'git', id: {revision: REV}, state: 'clean', verifiedCount: 1, capturedAt: 'ingest'};
-  fs.writeFileSync(got.evidence, JSON.stringify(ev));
+  fs.writeFileSync(got.evidence, JSON.stringify(ev).replace(/"butterfly-u64:(\d+)"/g, '$1'));
   const object = ev.provenance.inputs.find(i => i.role === 'object').sha256;
 
   const records = path.join(ROOT, 'crates/trace/tests/fixtures/trace-complete');
@@ -64,7 +69,7 @@ function project(dir) {
   const tests = JSON.parse(r.out).executions.map(x => x.test);
   r = bf(dir, ['trace', 'digests', '--json']);
   if (r.code !== 0) throw new Error(`trace digests: ${r.err}`);
-  const header = {...JSON.parse(r.out), schema: 'butterfly-results/1', run_id: 'ci-1', attempts: 'all'};
+  const header = {...JSON.parse(r.out), schema: 'butterfly-results/1', run_id: got.runId, attempts: 'all'};
   const lines = [JSON.stringify(header), ...tests.map(t => JSON.stringify({
     build: {executable_sha256: object, revision: REV}, attempt: 1, test: t, outcome: t === 'limits::rate_robust' ? 'fail' : 'pass'}))];
   fs.mkdirSync(path.join(dir, 'out'));
@@ -154,7 +159,7 @@ async function run({out}) {
       await waitFor(page, () => location.hash === '#/trace/req/LLR-LIM-002' && !!document.querySelector('.t-expand'), null, {what: 'the row to open'});
       const detail = await text('.t-expand');
       assert.match(detail, /Gap · O-TC-RUN · TC-LIM-RATE-R/);
-      assert.match(detail, /limits::rate_robust \(generic, TP-LIM-RATE; TC-LIM-RATE-R\): fail in run ci-1/);
+      assert.match(detail, /limits::rate_robust \(generic, TP-LIM-RATE; TC-LIM-RATE-R\): fail in run collect-[0-9a-f]{16}/);
       await page.getByRole('button', {name: 'Open rate_ok in the code view →'}).click();
       await waitFor(page, () => /^#\/trace\/code\/\d+$/.test(location.hash), null, {what: 'the code view'});
       await current();
