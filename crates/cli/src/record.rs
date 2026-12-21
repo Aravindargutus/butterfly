@@ -44,7 +44,16 @@ pub fn run(kind: &str, dir: &Path, argv: &[String]) -> Result<i32> {
     // step says so
     let report = dir.join(format!(".{}.{}.linked", std::process::id(), crate::collect::sha256_hex(argv.join("\0").as_bytes()).get(..16).unwrap_or_default()));
     let mut reported = None;
-    let status = if kind == "link" {
+    // a link that asks for its own linker dependency file (CMake does, with
+    // GNU ld) is run as given and that file is read: a second request would
+    // replace it, and the build would find its own file missing
+    let own = if kind == "link" && !cfg!(target_os = "macos") { requested_dependency_file(args) } else { None };
+    let status = if let Some(own) = own {
+        let status = Command::new(program).args(args).status().with_context(|| format!("cannot run {program}"))?;
+        let path = absolute(&std::env::current_dir().context("the folder the step ran in")?, &own);
+        reported = Some(std::fs::read(&path).map_err(|e| format!("the link's own dependency file {}: {e}", path.display())));
+        status
+    } else if kind == "link" {
         let option = if cfg!(target_os = "macos") { format!("-Wl,-dependency_info,{}", report.display()) } else { format!("-Wl,--dependency-file={}", report.display()) };
         let with = Command::new(program).args(args).arg(&option).output().with_context(|| format!("cannot run {program}"))?;
         if with.status.success() {
@@ -316,6 +325,39 @@ const LINKER_FLAGS: [&str; 20] = [
 /// Linker arguments followed by one value that names no input.
 const LINKER_VALUE: [&str; 9] = ["-rpath", "-install_name", "-soname", "-z", "-undefined", "-compatibility_version", "-current_version", "-macos_version_min", "-arch"];
 
+/// The linker options a driver's arguments pass through (`-Wl,a,b` and
+/// `-Xlinker a`), in order.
+fn linker_options(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < args.len() {
+        if args[k] == "-Xlinker" {
+            out.extend(args.get(k + 1).cloned());
+            k += 1;
+        } else if let Some(rest) = args[k].strip_prefix("-Wl,") {
+            out.extend(rest.split(',').map(str::to_string));
+        }
+        k += 1;
+    }
+    out
+}
+
+/// The dependency file a link asks GNU ld to write itself
+/// (`--dependency-file=f` or `--dependency-file f`), the last one if
+/// several, as ld takes it.
+fn requested_dependency_file(args: &[String]) -> Option<String> {
+    let opts = linker_options(args);
+    let mut found = None;
+    for (i, t) in opts.iter().enumerate() {
+        if let Some(f) = t.strip_prefix("--dependency-file=") {
+            found = Some(f.to_string());
+        } else if t == "--dependency-file" {
+            found = opts.get(i + 1).cloned();
+        }
+    }
+    found
+}
+
 /// `p` as the step named it, made absolute against its folder and resolved
 /// as the file system resolves it where it exists.
 fn absolute(cwd: &Path, p: &str) -> PathBuf {
@@ -445,7 +487,9 @@ fn record(kind: &str, cwd: &Path, given: &[String]) -> Step {
             let next = linker.get(j + 1).cloned().unwrap_or_default();
             j += 1;
             if LINKER_FLAGS.contains(&t) || t.starts_with("--hash-style=") || t.starts_with("--build-id") || (t.starts_with("-O") && t.len() <= 3) {
-            } else if LINKER_VALUE.contains(&t) {
+            } else if t.starts_with("--dependency-file=") {
+                // GNU ld writes it; it reads no file
+            } else if LINKER_VALUE.contains(&t) || t == "--dependency-file" {
                 j += 1;
             } else if t == "-platform_version" {
                 j += 3;
@@ -570,6 +614,20 @@ mod tests {
 
     /// Only a compiler that lacks `-system-headers-coverage` falls back to
     /// the plain named compile; any other failure stays a failure.
+    #[test]
+    fn a_link_that_writes_its_own_dependency_file_is_read_from_it_and_not_refused() {
+        let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        // CMake 3.27+ with GNU ld, as on Ubuntu 24.04
+        assert_eq!(requested_dependency_file(&s(&["main.o", "-Wl,--dependency-file=CMakeFiles/t.dir/link.d", "-o", "t"])), Some("CMakeFiles/t.dir/link.d".into()));
+        assert_eq!(requested_dependency_file(&s(&["-Xlinker", "--dependency-file", "-Xlinker", "a.d", "-Wl,--dependency-file,b.d"])), Some("b.d".into()));
+        assert_eq!(requested_dependency_file(&s(&["main.o", "-Wl,--gc-sections", "-o", "t"])), None);
+        assert_eq!(requested_dependency_file(&s(&["--dependency-file=x.d"])), None, "only an option passed to the linker");
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.o"), b"o").unwrap();
+        let step = record("link", d.path(), &s(&["cc", "main.o", "-Wl,--dependency-file=CMakeFiles/t.dir/link.d", "-Xlinker", "--dependency-file", "-Xlinker", "x.d", "-o", "t"]));
+        assert!(!step.unresolved.iter().any(|u| u.contains("dependency-file")), "{:?}", step.unresolved);
+    }
+
     #[test]
     fn a_compiler_without_system_headers_coverage_falls_back_to_the_named_compile() {
         let named: Result<Vec<u8>, String> = Ok(b"named".to_vec());

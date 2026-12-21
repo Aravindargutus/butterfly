@@ -1293,10 +1293,7 @@ fn executables(i: &Inputs, r: &Side, c: &Side, f: &mut Findings) {
                 // the layout after it shifts): no build elsewhere can equal
                 // it, and building again changes nothing (review of 2492bfb,
                 // P2-3)
-                let analysis_roots = spellings(i.analysis_build);
-                let embeds = |bytes: &[u8], roots: &[String]| roots.iter().any(|root| contains(bytes, root.as_bytes()));
-                let holds_folder = a.iter().zip(&b).any(|((wx, x), (wy, y))| wx == wy && x != y && embeds(x, &analysis_roots) && embeds(y, &r.roots));
-                if holds_folder {
+                if holds_build_folder(&a, &b, &spellings(i.analysis_build), &r.roots) {
                     f.unavailable.push(format!(
                         "the analysis executable {} holds its build folder's path ({what}), so no build in another folder can be the same program: the coverage cannot be transferred to it; it stays on the coverage build",
                         i.analysis_executable.display()
@@ -1490,6 +1487,16 @@ fn elf(b: &[u8]) -> Result<Program<'_>, String> {
         out.push((format!("section {name} at {:#x}, {} bytes", s.address(), s.size()), Cow::Borrowed(data)));
     }
     Ok(out)
+}
+
+/// Whether two programs differ in a part that holds, in each, its own build
+/// folder's path. Parts are paired by what they are, without where they are
+/// or their size: an ELF section's label carries both, and a path of
+/// another length moves and resizes it.
+fn holds_build_folder(a: &Program, b: &Program, a_roots: &[String], b_roots: &[String]) -> bool {
+    let part = |w: &str| w.split(" at 0x").next().unwrap_or(w).to_string();
+    let embeds = |bytes: &[u8], roots: &[String]| roots.iter().any(|root| contains(bytes, root.as_bytes()));
+    a.iter().zip(b).any(|((wx, x), (wy, y))| part(wx) == part(wy) && x != y && embeds(x, a_roots) && embeds(y, b_roots))
 }
 
 /// The first part in which two programs differ: what it is, and its bytes
@@ -2027,6 +2034,28 @@ mod tests {
         gnu.extend(b"Sh");
         assert_eq!(archive_members(&gnu), Some(vec![("a_rather_long_name.o".to_string(), b"L".to_vec()), ("short.o".to_string(), b"Sh".to_vec())]));
         assert_eq!(archive_members(b"not an archive"), None);
+    }
+
+    #[test]
+    fn a_program_holding_its_build_folder_is_told_on_elf_where_the_path_resizes_a_section() {
+        use std::borrow::Cow;
+        let roots = |r: &str| vec![r.to_string()];
+        let prog = |rodata: &[u8]| -> Program {
+            let size = rodata.len();
+            vec![
+                ("program header 2".into(), Cow::Owned(size.to_le_bytes().to_vec())),
+                (format!("section .rodata at {:#x}, {size} bytes", 0x1000), Cow::Owned(rodata.to_vec())),
+                (format!("section .data at {:#x}, 8 bytes", 0x2000 + size), Cow::Owned(vec![0; 8])),
+            ]
+        };
+        let analysis = prog(b"x\0/tmp/sensor project/build/data\0");
+        let reference = prog(b"x\0/tmp/sensor project-builds/ref-0123/data\0");
+        assert!(holds_build_folder(&analysis, &reference, &roots("/tmp/sensor project/build"), &roots("/tmp/sensor project-builds/ref-0123")));
+        // the same sections differing without the paths: not the folder
+        let other = prog(b"x\0something else of another length\0");
+        assert!(!holds_build_folder(&analysis, &other, &roots("/tmp/sensor project/build"), &roots("/tmp/sensor project-builds/ref-0123")));
+        // a folder named only in one of them: not the folder
+        assert!(!holds_build_folder(&analysis, &reference, &roots("/tmp/sensor project/build"), &roots("/elsewhere")));
     }
 
     #[test]
