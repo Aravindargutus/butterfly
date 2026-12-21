@@ -25,6 +25,46 @@ Install Git and rustup. For the C demo below, install Clang 18 or later with its
 | **Rust via [rustup](https://rustup.rs/)** | to build butterfly | `rustc --version` |
 | **`llvm-tools`** | `llvm-objdump` reads the object code; `llvm-cov`/`llvm-profdata` produce the coverage | `rustup component add llvm-tools` |
 | **your project's compiler** | clang/clang++ for C/C++, rustc for Rust | `clang --version` |
+| **bubblewrap (Linux only)** | `butterfly prepare` builds your project inside it, so the build cannot write into your sources or your own build folder | `bwrap --ro-bind / / true && echo ok` |
+
+> **Linux: install bubblewrap, and on Ubuntu 24.04 allow it once.**
+>
+> **Why it is needed:** `butterfly prepare` builds your project a second time
+> to measure coverage. While that build runs, bubblewrap keeps it from
+> writing anything into your checkout or your own build folder, so Butterfly
+> can promise it never changed your files. Without bubblewrap, `prepare`
+> refuses to run. (macOS uses its built-in `sandbox-exec`: nothing to
+> install.)
+>
+> ```sh
+> sudo apt-get install bubblewrap
+> ```
+>
+> **Ubuntu 24.04 and later need one more step.** Ubuntu 24.04 lets only the
+> programs it lists create the private space bubblewrap uses, and bubblewrap
+> is not on that list. Without this step every `butterfly prepare` stops
+> with `bwrap: setting up uid map: Permission denied`. Add bubblewrap to the
+> list once (it needs administrator rights and lasts across reboots):
+>
+> ```sh
+> sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
+> abi <abi/4.0>,
+> include <tunables/global>
+> profile bwrap /usr/bin/bwrap flags=(unconfined) {
+>   userns,
+>   include if exists <local/bwrap>
+> }
+> EOF
+> sudo apparmor_parser -r /etc/apparmor.d/bwrap
+> bwrap --ro-bind / / true && echo "bubblewrap works"
+> ```
+>
+> This allows bubblewrap, and nothing else, to do what Ubuntu 24.04
+> restricts. Ubuntu ships the same kind of exception for its own tools (for
+> example `lxc-usernsexec`). It does mean any user on the machine can use
+> bubblewrap that way, so check with whoever looks after the machine's
+> security before you add it. Ubuntu 22.04 does not have this restriction:
+> installing bubblewrap is enough there.
 
 butterfly does not need a system LLVM install: `llvm-tools` ships the matching
 `llvm-objdump`, `llvm-cov` and `llvm-profdata` with the Rust toolchain.
@@ -107,7 +147,9 @@ project `BUTTERFLY_LLVM_BIN` or `LLVM_BIN` comes first, then what
   objects does not**, and without the `.dSYM` the binary has no line table and
   every instruction lands in "no source line". Run `dsymutil <binary>` after
   linking. See [`examples/c-lib`](examples/c-lib#the-two-builds-and-one-macos-trap).
-* **Linux** — DWARF is in the binary; no extra step.
+* **Linux** — DWARF is in the binary; no extra step. `butterfly prepare`
+  needs bubblewrap, and on Ubuntu 24.04 the one-time AppArmor step in
+  [Prerequisites](#1-prerequisites).
 * **Cross / bare-metal targets** — nothing needs to run on your machine.
   butterfly reads the coverage export, the binary and an optional execution
   trace, so a target image analysed from a QEMU or hardware trace works the
