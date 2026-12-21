@@ -1609,7 +1609,11 @@ pub fn dependency_files(info: &str) -> Vec<String> {
 }
 
 /// The inputs a make-style dependency file names after its target, with
-/// `\ ` read as a space and line continuations joined.
+/// `\ ` read as a space and line continuations joined. Only the first
+/// rule's prerequisites: GNU ld's `--dependency-file` (and an `-MP`
+/// compile) adds an empty rule for every input after it (`path:`), which
+/// names no further input (Ubuntu CI of #44: each input was read again as
+/// `path:`, a file that does not exist).
 pub fn depfile_inputs(text: &str) -> Vec<String> {
     let body = text.split_once(": ").map(|(_, b)| b).or_else(|| text.split_once(":\n").map(|(_, b)| b)).or_else(|| text.split_once(':').map(|(_, b)| b)).unwrap_or("");
     let (mut out, mut cur) = (Vec::new(), String::new());
@@ -1620,7 +1624,14 @@ pub fn depfile_inputs(text: &str) -> Vec<String> {
                 cur.push(' ');
                 chars.next();
             }
-            '\\' if matches!(chars.peek(), Some('\n') | Some('\r')) => {}
+            // a continuation, `\r\n` included
+            '\\' if matches!(chars.peek(), Some('\n') | Some('\r')) => {
+                if chars.next() == Some('\r') && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+            }
+            // an unescaped end of line ends the rule
+            '\n' | '\r' => break,
             c if c.is_whitespace() => {
                 if !cur.is_empty() {
                     out.push(std::mem::take(&mut cur));
@@ -1683,6 +1694,23 @@ pub fn shell_words(s: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GNU ld's `--dependency-file`, as Ubuntu 22.04's binutils 2.38 writes
+    /// it: the rule, then an empty rule per input. Only the rule's inputs
+    /// count; none is read with a trailing colon (Ubuntu CI of #44).
+    #[test]
+    fn a_gnu_ld_dependency_file_names_each_input_once() {
+        let gnu = "m: /lib/x86_64-linux-gnu/Scrt1.o /lib/x86_64-linux-gnu/crti.o \\\n /usr/lib/gcc/x86_64-linux-gnu/14/crtbeginS.o m.o \\\n /usr/lib/gcc/x86_64-linux-gnu/14/libgcc.a\n\n/lib/x86_64-linux-gnu/Scrt1.o:\n\n/lib/x86_64-linux-gnu/crti.o:\n\n/usr/lib/gcc/x86_64-linux-gnu/14/crtbeginS.o:\n\nm.o:\n\n/usr/lib/gcc/x86_64-linux-gnu/14/libgcc.a:\n";
+        let want =
+            ["/lib/x86_64-linux-gnu/Scrt1.o", "/lib/x86_64-linux-gnu/crti.o", "/usr/lib/gcc/x86_64-linux-gnu/14/crtbeginS.o", "m.o", "/usr/lib/gcc/x86_64-linux-gnu/14/libgcc.a"];
+        assert_eq!(depfile_inputs(gnu), want);
+        // lld's form: the target alone on the first line
+        let lld = "m2: \\\n /lib/x86_64-linux-gnu/Scrt1.o \\\n m.o\n\n/lib/x86_64-linux-gnu/Scrt1.o:\n\nm.o:\n";
+        assert_eq!(depfile_inputs(lld), ["/lib/x86_64-linux-gnu/Scrt1.o", "m.o"]);
+        // CRLF continuations, an escaped space, and a compile depfile as clang writes it
+        assert_eq!(depfile_inputs("a.o: a\\ b.c \\\r\n c.h\r\n\r\nc.h:\r\n"), ["a b.c", "c.h"]);
+        assert_eq!(depfile_inputs("CMakeFiles/s.dir/a.c.o: /src/a.c /src/a.h \\\n  /usr/include/stdio.h\n"), ["/src/a.c", "/src/a.h", "/usr/include/stdio.h"]);
+    }
 
     /// A coverage compile by `argv`: whether it has code without the
     /// options, whether its object carries records, the functions none covers.

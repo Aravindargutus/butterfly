@@ -112,7 +112,7 @@ pub fn run(kind: &str, dir: &Path, argv: &[String]) -> Result<i32> {
             // system headers given counters, which Clang otherwise gives
             // none: such a function is the system's, not one left out
             let named_object = named(&cwd, &step.argv, &dir.join(format!("{name}.named.o")), false);
-            let system = named(&cwd, &step.argv, &dir.join(format!("{name}.system.o")), true);
+            let system = system_or_named(&named_object, named(&cwd, &step.argv, &dir.join(format!("{name}.system.o")), true));
             match std::fs::read(&step.output.path).map_err(|e| e.to_string()).and_then(|b| measurement(&b, &named_object?, &system?, &shadow_names?)) {
                 Ok(m) => {
                     step.coverage_mapped = Some(m.mapped);
@@ -156,6 +156,19 @@ fn add_input(step: &mut Step, p: PathBuf) {
             step.inputs.push(FileDigest { path: p.display().to_string(), sha256: crate::collect::sha256_hex(&bytes) });
         }
         Err(e) => step.unresolved.push(format!("its input {} cannot be read ({e})", p.display())),
+    }
+}
+
+/// The compile with system-header functions given counters, or, where the
+/// compiler has no such option (LLVM before 16: clang 14 on Ubuntu 22.04),
+/// the plain named compile. Then a function from a system header has no
+/// counter in either, so it reads as left out of measurement and the
+/// coverage build is refused naming it: never credited (#49 CI,
+/// ubuntu-22.04).
+fn system_or_named(named: &Result<Vec<u8>, String>, system: Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+    match system {
+        Err(e) if e.contains("Unknown command line argument '-system-headers-coverage'") => named.clone(),
+        r => r,
     }
 }
 
@@ -554,6 +567,20 @@ fn resolve_library(driver: &str, dirs: &[PathBuf], name: &str) -> Option<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a compiler that lacks `-system-headers-coverage` falls back to
+    /// the plain named compile; any other failure stays a failure.
+    #[test]
+    fn a_compiler_without_system_headers_coverage_falls_back_to_the_named_compile() {
+        let named: Result<Vec<u8>, String> = Ok(b"named".to_vec());
+        let llvm14 =
+            "it exited with exit status: 1: clang (LLVM option parsing): Unknown command line argument '-system-headers-coverage'.  Try: 'clang (LLVM option parsing) --help'";
+        assert_eq!(system_or_named(&named, Err(llvm14.into())), Ok(b"named".to_vec()));
+        assert_eq!(system_or_named(&named, Ok(b"system".to_vec())), Ok(b"system".to_vec()));
+        assert_eq!(system_or_named(&named, Err("controller.c:1: error: expected ';'".into())), Err("controller.c:1: error: expected ';'".into()));
+        let broken: Result<Vec<u8>, String> = Err("no compiler".into());
+        assert_eq!(system_or_named(&broken, Err(llvm14.into())), Err("no compiler".into()));
+    }
 
     fn expanded(cwd: &Path, args: &[&str]) -> (Vec<String>, Vec<String>) {
         let (mut out, mut unresolved) = (Vec::new(), Vec::new());
