@@ -114,7 +114,7 @@ async function run({out}) {
 
   try {
     // the server runs in the project, so the paths it shows are as given
-    srv = await serve(got.evidence, {readOnly: true, dir, out, cwd: dir, args: ['--trace', 'trace.json']});
+    srv = await serve(got.evidence, {readOnly: true, dir, out, cwd: dir, args: ['--trace', 'trace.json', '--source-root', path.join(ROOT, 'examples/c-per-test')]});
     const api = await (await fetch(`${srv.url}/api/trace`)).json();
     assert.equal(api.state, 'current', `the fixture's sidecar is current: ${JSON.stringify(api.reasons)}`);
     br = await browser();
