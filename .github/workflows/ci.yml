@@ -336,7 +336,9 @@ jobs:
           # --nocapture so a passing-but-skipping test's "skipping:" line
           # reaches the log; the harness hides a passing test's stdout without
           # it, which is how skipped suites went unnoticed here.
-          cargo test --locked -- --nocapture 2>&1 | tee test.log
+          # module08_mandatory_rows is the hosts workflow's (hosts.yml), on
+          # its own hosts and LLVM, with the host gate on
+          cargo test --locked -- --nocapture --skip module08_mandatory_rows 2>&1 | tee test.log
           test "${PIPESTATUS[0]}" -eq 0
           # The exploratory multi-variant suite needs `butterfly build
           # examples/c/butterfly-build.toml`, which is not part of this

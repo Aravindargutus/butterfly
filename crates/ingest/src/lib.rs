@@ -3885,17 +3885,20 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
     if !opts.tests.is_empty() {
         // say what happened to every export that was offered, not only to the
         // ones that worked
-        test_caveats.push(format!("per-test attribution: {} of {} export(s) attributed.", ev.tests.len(), opts.tests.len()));
+        // worded from the tests by `restate_attribution` below, once the
+        // caveats are in: kept is not attributed (F14)
+        test_caveats.push(format!("{} {} of {} export(s)", butterfly_model::ATTRIBUTION_CAVEAT, ev.tests.len(), opts.tests.len()));
         let untested = ev.functions.iter().filter(|f| f.tests.is_empty() && f.count > 0).count();
         if untested > 0 {
             test_caveats.push(format!(
-                "{untested} function(s) were executed in the merged coverage but by none of the {} attributed per-test export(s). \
+                "{untested} function(s) were executed in the merged coverage but by none of the {} per-test export(s) kept. \
                  Coverage that no named test accounts for cannot be shown to come from requirements-based testing (DO-178C 6.4.4).",
                 ev.tests.len()
             ));
         }
     }
     ev.provenance.caveats.extend(test_caveats);
+    ev.restate_attribution();
     if let Some(bp) = &opts.baseline {
         let t = read_input(bp, limits::Kind::Auxiliary, &lim, by_name(bp, "--baseline"))?;
         let base: Baseline = serde_json::from_str(&t).with_context(|| format!("{} is not a butterfly baseline", bp.display()))?;

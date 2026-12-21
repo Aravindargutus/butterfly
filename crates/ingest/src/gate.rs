@@ -56,10 +56,16 @@ pub struct Breach {
     /// The function it names, when it names one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function: Option<String>,
+    /// A `trace` breach of a current sidecar whose check fails: every
+    /// obligation that failed, as `{obligation, item, outcome, reason}`
+    /// (Module 06, G1). Absent from every other breach, a stale sidecar's
+    /// included: a stale trace has no verdict to detail.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed: Option<Vec<serde_json::Value>>,
 }
 
 fn breach(kind: &str, message: String) -> Breach {
-    Breach { kind: kind.into(), message, function: None }
+    Breach { kind: kind.into(), message, function: None, failed: None }
 }
 
 fn pct(covered: usize, total: usize) -> f64 {
@@ -684,6 +690,7 @@ pub fn regressions(ev: &Evidence, res: &Resolutions, prior: &Evidence, prior_res
                 kind: "regression-function".into(),
                 message: format!("`{}` fell from {}/{} to {}/{} covered lines", f.name, pf.lines_covered, pf.lines_total, f.lines_covered, f.lines_total),
                 function: Some(f.name.clone()),
+                failed: None,
             });
         }
     }

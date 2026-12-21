@@ -239,6 +239,9 @@ pub struct Options {
     pub preview: bool,
     pub non_interactive: bool,
     pub approve_config: Option<String>,
+    /// Offer the collection while butterfly.toml is uncommitted, as a
+    /// diagnostic run approved on its own (Module 05 F4, V01).
+    pub diagnostic: bool,
     /// `c` or `c++`: create a new project in `root`, a new or empty folder.
     pub starter: Option<String>,
     /// Starter options, each chosen on its own.
@@ -747,7 +750,12 @@ pub(crate) fn operation(build: &Path, out: &Path, tests: &[String], config: Opti
         .into_iter()
         .map(|(role, path)| {
             let sha256 = path.as_ref().and_then(|p| std::fs::read(p).ok()).map(|b| sha(&b));
-            json!({ "tool": role, "path": path.map(|p| p.display().to_string()), "sha256": sha256 })
+            // its version as the tool answers its version query: a tool
+            // replaced by another release changes the operation (H1). Not
+            // ctest's: the check of an operation calls no CTest before it
+            // decides (Module 04 COL-03); ctest is bound by its digest
+            let version = path.as_deref().filter(|_| role != "ctest").and_then(crate::collect::tool_version);
+            json!({ "tool": role, "path": path.map(|p| p.display().to_string()), "sha256": sha256, "version": version })
         })
         .collect();
     let config = config.map(resolved_path).transpose()?;
@@ -781,7 +789,9 @@ pub(crate) fn operation(build: &Path, out: &Path, tests: &[String], config: Opti
 
 /// The schema of an operation; `/2` binds the trace inputs (D-M4-8). A
 /// digest of an earlier schema is never the operation of today's collect.
-pub(crate) const OPERATION_SCHEMA: &str = "butterfly-operation/2";
+/// `/3` binds each tool's version and every compiler of the build
+/// (Module 08 H1).
+pub(crate) const OPERATION_SCHEMA: &str = "butterfly-operation/3";
 
 /// Every file the trace configuration `settings` (the contents of the file
 /// at `config`) reads records from, by its path relative to the
@@ -898,7 +908,15 @@ pub(crate) fn operation_changes(approved: &Value, now: &Value) -> Vec<String> {
     for r in roles {
         let (a, b) = (tool(approved, &r), tool(now, &r));
         if a != b {
-            out.push(format!("the approved {r} {} (SHA-256 {}) is now {} (SHA-256 {})", a["path"], short(&a["sha256"]), b["path"], short(&b["sha256"])));
+            out.push(format!(
+                "the approved {r} {} (SHA-256 {}, {}) is now {} (SHA-256 {}, {})",
+                a["path"],
+                short(&a["sha256"]),
+                a["version"].as_str().unwrap_or("no version"),
+                b["path"],
+                short(&b["sha256"]),
+                b["version"].as_str().unwrap_or("no version")
+            ));
         }
     }
     let keys: BTreeSet<&String> = [approved, now].iter().filter_map(|v| v.as_object()).flat_map(|o| o.keys()).collect();
@@ -1394,10 +1412,18 @@ fn replacement(root: &Path, given: &Path, tests: usize, program: &str) -> Option
         .find(|c| matches!(out_check(root, c, tests, program), OutCheck::Outside | OutCheck::Ignored))
 }
 
-/// Whether `butterfly.toml` is untracked or differs from its commit.
+/// Whether the checkout at `root` has a commit to be at.
+fn has_commit(root: &Path) -> bool {
+    Command::new("git").arg("-C").arg(root).args(["--no-optional-locks", "rev-parse", "--verify", "--quiet", "HEAD"]).output().is_ok_and(|o| o.status.success())
+}
+
+/// Whether `butterfly.toml` is untracked (or ignored) or differs from its
+/// commit, classified as collect classifies it -- tracked first, so the
+/// user's status display settings hide nothing (review of 4514887, P1-1).
+/// `None` outside a Git checkout.
 fn settings_uncommitted(root: &Path) -> Option<bool> {
-    let o = Command::new("git").arg("-C").arg(root).args(["--no-optional-locks", "status", "--porcelain", "--", "butterfly.toml"]).output().ok().filter(|o| o.status.success())?;
-    Some(!o.stdout.is_empty())
+    Command::new("git").arg("-C").arg(root).args(["--no-optional-locks", "rev-parse", "--is-inside-work-tree"]).output().ok().filter(|o| o.status.success())?;
+    Some(!crate::collect::config_uncommitted(root, None).is_empty())
 }
 
 /// A path as the engineer gave it, resolved against the current directory
@@ -1442,6 +1468,10 @@ fn plan(o: &Options) -> Result<Plan> {
     let (dev, ino) = held.identity()?;
     p.seen.insert(Seen::Dir { path: ".".into(), dev, ino });
     p.lines.push(format!("project    {}", root.display()));
+    // no verified configuration is defined in this version: none is
+    // claimed, and no run earns qualification credit (BF-SETUP-016, -032;
+    // Module 08 H4)
+    p.lines.push("verified   none: this version defines no verified configuration, so a run earns no qualification credit".into());
     bind_source(&mut p, &root);
 
     // --- settings -----------------------------------------------------
@@ -1983,6 +2013,25 @@ fn plan(o: &Options) -> Result<Plan> {
             }
         }
     }
+    // set when no collection is offered: nothing downstream of one is
+    // offered either
+    let mut collection_withheld = false;
+    // butterfly.toml untracked or differing from its commit as the project
+    // is now: a run collected from it is a diagnostic, and none is offered
+    // without --diagnostic (F4, V01). A plan that writes the configuration
+    // itself prints its commands for after the commit its note asks for
+    // (Module 01): collect checks the configuration again, and a run of an
+    // uncommitted one is a diagnostic that names it. Outside Git there is
+    // nothing to commit it to, and in a repository with no commit yet no
+    // run has a revision: either way every run is a diagnostic already, and
+    // says why.
+    let config_pending = settings_uncommitted(&root) == Some(true) && has_commit(&root);
+    // why a collection of the build could only be a diagnostic, from its
+    // toolchain (Module 08 H2, H3): none for a build init does not plan
+    let toolchain_diag: Vec<String> = match &build {
+        Some(b) => std::fs::read_to_string(b.join("CMakeCache.txt")).map(|c| crate::collect::toolchain_diagnostic(&c, b, None)).unwrap_or_default(),
+        None => Vec::new(),
+    };
     if let Some(append) = &settings_append {
         p.ops.push(Op::Settings { before: settings.as_ref().map(|b| sha(b)), append: append.clone() });
         cfg.insert("settings".into(), json!({ "action": if settings.is_some() { "append" } else { "create" }, "sha256": sha(append.as_bytes()) }));
@@ -2036,6 +2085,28 @@ fn plan(o: &Options) -> Result<Plan> {
             // "nothing to write" (self-review of dca5b00, P2-6)
             Err(why) => p.refused.push(format!("{} is not built for coverage, and Butterfly cannot prepare a coverage build of it: {why}", shown(&root, b))),
         }
+    } else if let (Some(_), Some(_), false, false) = (&build, &target, toolchain_diag.is_empty(), o.diagnostic) {
+        // a toolchain whose runs are diagnostic (Apple clang, a reader
+        // missing from the governing directory): no collection offered
+        // without --diagnostic, each reason named before collection
+        // (Module 08 H2, H3; the Module 05 rule, D5)
+        collection_withheld = true;
+        for why in &toolchain_diag {
+            p.notes.push(format!("no collection is offered: {why}. To collect it anyway, as a diagnostic run credited with nothing, run init again with --diagnostic"));
+        }
+        if config_pending {
+            p.notes.push("butterfly.toml is uncommitted too: commit it as well before a collection can be credited".into());
+        }
+    } else if let (Some(_), Some(_), true, false) = (&build, &target, config_pending, o.diagnostic) {
+        // an uncommitted configuration in a checkout with a commit: no
+        // collection at all -- no command, operation or action to run, and
+        // nothing downstream of a run not offered (F4, V01; review of
+        // 4514887, P1-1)
+        collection_withheld = true;
+        p.notes.push(
+            "no collection is offered while butterfly.toml is uncommitted: commit it, then run init again for a collection to plan. To collect now anyway, as a diagnostic run credited with nothing, run init again with --diagnostic"
+                .into(),
+        );
     } else if let (Some(b), Some(_)) = (&build, &target) {
         // the digest collect checks, printed on the ingest command too: the
         // run is ingested only as the operation approved (Module 04 F2)
@@ -2054,78 +2125,117 @@ fn plan(o: &Options) -> Result<Plan> {
                 argv.extend(["--test".to_string(), t.name.clone()]);
             }
         }
+        // a diagnostic run, approved with --diagnostic while butterfly.toml
+        // is uncommitted: the command carries the decision, so it stays a
+        // diagnostic whenever it runs, and it checks no operation (F4;
+        // review of 4514887, P1-2)
+        let diagnostic_only = config_pending || !toolchain_diag.is_empty();
+        if diagnostic_only {
+            argv.push("--diagnostic".into());
+        }
         let mut shell = argv.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" ");
-        let c = match &out_rel {
-            // the command is part of the plan: its arguments, the folder it
-            // runs in and the environment it reads are bound in the plan's
-            // digest, and the run it creates records that digest (cases A01
-            // and A24). Its run folder is a fresh path: nothing of what is
-            // in it is hashed before collect creates it.
-            Some(o) => {
-                let env = std::env::var("LLVM_BIN").ok();
-                // the collection itself, as it will be once this plan is
-                // applied: collect checks it before running anything, so a
-                // test registered, an executable rebuilt, a tool replaced or
-                // the settings changed after approval runs nothing under it
-                // (case A24; review of 0bc1acf)
-                let after = match (&settings_append, &settings) {
-                    (Some(a), Some(b)) => Some([b.as_slice(), a.as_bytes()].concat()),
-                    (Some(a), None) => Some(a.as_bytes().to_vec()),
-                    (None, b) => b.clone(),
-                };
-                let selected: Vec<String> = if tests.len() < registered { tests.iter().map(|t| t.name.clone()).collect() } else { Vec::new() };
-                let config = trace_on.then(|| root.join("butterfly.toml"));
-                let unmodelled = registrations(b).unmodelled;
-                let op = match operation(b, &root.join(o), &selected, config.as_deref(), None, if trace_on { after.as_deref() } else { None }) {
-                    // a collection init cannot describe without running
-                    // CTest is offered as a manual one: no operation is
-                    // checked, so none is claimed (review of 5932207)
-                    Err(_) if !unmodelled.is_empty() => {
-                        p.lines.push(format!(
+        let c = if diagnostic_only {
+            if config_pending {
+                p.notes.push(
+                    "the collection offered is a diagnostic run, approved with --diagnostic: butterfly.toml is uncommitted. Its command carries --diagnostic, so the run is credited with nothing even if butterfly.toml is committed before it runs; for a creditable run, commit butterfly.toml and run init again"
+                        .into(),
+                );
+            }
+            for why in &toolchain_diag {
+                p.notes.push(format!("the collection offered is a diagnostic run, approved with --diagnostic: {why}"));
+            }
+            match &out_rel {
+                Some(o) => {
+                    let env = std::env::var("LLVM_BIN").ok();
+                    p.lines.push("operation  none: a diagnostic run checks no planned operation and is credited with nothing".into());
+                    p.lines.push(format!("command    {shell}"));
+                    p.lines.push(format!("  in       {}", root.display()));
+                    p.lines.push(format!(
+                        "  env      {}",
+                        match &env {
+                            Some(v) => format!("LLVM_BIN={v}"),
+                            None => "LLVM_BIN not set: collect uses the LLVM tools beside the compiler".into(),
+                        }
+                    ));
+                    p.lines.push(format!("  creates  {o} (a new diagnostic run folder)"));
+                    p.commands.push(json!({ "argv": argv, "cwd": root.display().to_string(), "env": { "LLVM_BIN": env }, "operation": null, "diagnostic": true }));
+                    shell
+                }
+                None => format!("{shell} --out <a new, ignored folder>"),
+            }
+        } else {
+            match &out_rel {
+                // the command is part of the plan: its arguments, the folder it
+                // runs in and the environment it reads are bound in the plan's
+                // digest, and the run it creates records that digest (cases A01
+                // and A24). Its run folder is a fresh path: nothing of what is
+                // in it is hashed before collect creates it.
+                Some(o) => {
+                    let env = std::env::var("LLVM_BIN").ok();
+                    // the collection itself, as it will be once this plan is
+                    // applied: collect checks it before running anything, so a
+                    // test registered, an executable rebuilt, a tool replaced or
+                    // the settings changed after approval runs nothing under it
+                    // (case A24; review of 0bc1acf)
+                    let after = match (&settings_append, &settings) {
+                        (Some(a), Some(b)) => Some([b.as_slice(), a.as_bytes()].concat()),
+                        (Some(a), None) => Some(a.as_bytes().to_vec()),
+                        (None, b) => b.clone(),
+                    };
+                    let selected: Vec<String> = if tests.len() < registered { tests.iter().map(|t| t.name.clone()).collect() } else { Vec::new() };
+                    let config = trace_on.then(|| root.join("butterfly.toml"));
+                    let unmodelled = registrations(b).unmodelled;
+                    let op = match operation(b, &root.join(o), &selected, config.as_deref(), None, if trace_on { after.as_deref() } else { None }) {
+                        // a collection init cannot describe without running
+                        // CTest is offered as a manual one: no operation is
+                        // checked, so none is claimed (review of 5932207)
+                        Err(_) if !unmodelled.is_empty() => {
+                            p.lines.push(format!(
                             "operation  none checked: the build's CTest files say what init does not read without running CTest ({}). The command below is a manual collection; its run records no setup operation or plan",
                             unmodelled.join("; ")
                         ));
-                        None
+                            None
+                        }
+                        Ok((_, digest)) => {
+                            shell = format!("{shell} --operation {digest}");
+                            approved = Some(digest.clone());
+                            p.lines.push(format!("operation  {digest} (the collection below, checked by collect before it runs anything)"));
+                            Some(digest)
+                        }
+                        Err(e) => {
+                            p.refused.push(format!("the collection cannot be described for collect to check it: {e}"));
+                            None
+                        }
+                    };
+                    // a plan with nothing to write is never applied, so it
+                    // names no plan: nothing approved the command
+                    // a plan with nothing to write is never applied, so it
+                    // names no plan: nothing approved the command; and a plan
+                    // is named only beside the operation collect checks
+                    p.lines.push(if p.ops.is_empty() || op.is_none() {
+                        format!("command    {shell}")
+                    } else {
+                        format!("command    {shell} --plan <this plan's digest, once applied>")
+                    });
+                    p.lines.push(format!("  in       {}", root.display()));
+                    p.lines.push(format!(
+                        "  env      {}",
+                        match &env {
+                            Some(v) => format!("LLVM_BIN={v}"),
+                            None => "LLVM_BIN not set: collect uses the LLVM tools beside the compiler".into(),
+                        }
+                    ));
+                    p.lines.push(format!("  creates  {o} (a new run folder: its files are recorded, with their digests, when collect creates them)"));
+                    let checked = op.is_some();
+                    p.commands.push(json!({ "argv": argv, "cwd": root.display().to_string(), "env": { "LLVM_BIN": env }, "operation": op }));
+                    if checked {
+                        format!("{shell} --plan {PLAN_MARK}")
+                    } else {
+                        shell
                     }
-                    Ok((_, digest)) => {
-                        shell = format!("{shell} --operation {digest}");
-                        approved = Some(digest.clone());
-                        p.lines.push(format!("operation  {digest} (the collection below, checked by collect before it runs anything)"));
-                        Some(digest)
-                    }
-                    Err(e) => {
-                        p.refused.push(format!("the collection cannot be described for collect to check it: {e}"));
-                        None
-                    }
-                };
-                // a plan with nothing to write is never applied, so it
-                // names no plan: nothing approved the command
-                // a plan with nothing to write is never applied, so it
-                // names no plan: nothing approved the command; and a plan
-                // is named only beside the operation collect checks
-                p.lines.push(if p.ops.is_empty() || op.is_none() {
-                    format!("command    {shell}")
-                } else {
-                    format!("command    {shell} --plan <this plan's digest, once applied>")
-                });
-                p.lines.push(format!("  in       {}", root.display()));
-                p.lines.push(format!(
-                    "  env      {}",
-                    match &env {
-                        Some(v) => format!("LLVM_BIN={v}"),
-                        None => "LLVM_BIN not set: collect uses the LLVM tools beside the compiler".into(),
-                    }
-                ));
-                p.lines.push(format!("  creates  {o} (a new run folder: its files are recorded, with their digests, when collect creates them)"));
-                let checked = op.is_some();
-                p.commands.push(json!({ "argv": argv, "cwd": root.display().to_string(), "env": { "LLVM_BIN": env }, "operation": op }));
-                if checked {
-                    format!("{shell} --plan {PLAN_MARK}")
-                } else {
-                    shell
                 }
+                None => format!("{shell} --out <a new, ignored folder>"),
             }
-            None => format!("{shell} --out <a new, ignored folder>"),
         };
         p.next.insert(0, c);
         p.next.insert(
@@ -2170,6 +2280,8 @@ fn plan(o: &Options) -> Result<Plan> {
                 named.join(", "),
                 this.as_deref().unwrap_or("the run collect is about to write")
             ));
+        } else if collection_withheld {
+            // no run offered, so no evidence of one to trace
         } else {
             p.next.push(if build.is_some() {
                 "butterfly trace check --evidence evidence.json".into()

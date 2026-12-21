@@ -1487,7 +1487,49 @@ impl Evidence {
         }
         dropped
     }
+
+    /// Say again, from the tests themselves, what became of the per-test
+    /// exports: how many were kept, how many are bound to their test's
+    /// execution, and how many are kept as name-only observations, bound to
+    /// nothing (Module 05 F14, BIND-20). A count of exports kept is not a
+    /// count of exports attributed: an export matched to a test by its name
+    /// alone may be another test's, and credits no test.
+    ///
+    /// It rewrites the one caveat that starts with [`ATTRIBUTION_CAVEAT`],
+    /// in its place, whatever an earlier writer put there, so a file written
+    /// before this wording, or one whose tests were unbound after the
+    /// caveat was written, says what is true of it now. The number of
+    /// exports given is kept from the caveat (it is not recorded elsewhere),
+    /// and never taken as less than the number kept. Returns the old and the
+    /// new text when it changed one; nothing when there is no such caveat or
+    /// it already says this.
+    pub fn restate_attribution(&mut self) -> Option<(String, String)> {
+        let i = self.provenance.caveats.iter().position(|c| c.starts_with(ATTRIBUTION_CAVEAT))?;
+        let old = self.provenance.caveats[i].clone();
+        let kept = self.tests.len();
+        let given = old.split(" of ").nth(1).and_then(|r| r.split_once(" export(s)").map(|(n, _)| n)).and_then(|n| n.trim().parse::<usize>().ok()).unwrap_or(kept).max(kept);
+        let bound = self.tests.iter().filter(|t| t.is_bound()).count();
+        let unbound = kept - bound;
+        let new = if unbound == 0 {
+            format!("{ATTRIBUTION_CAVEAT} {kept} of {given} export(s) kept, each bound to its test's execution.")
+        } else {
+            format!(
+                "{ATTRIBUTION_CAVEAT} {kept} of {given} export(s) kept; {bound} bound to its test's execution, {unbound} not bound: \
+                 matched to a test by name only, they are kept as observations and credit no test. \
+                 Collect the tests with `butterfly collect` and ingest with --run to bind them."
+            )
+        };
+        if new == old {
+            return None;
+        }
+        self.provenance.caveats[i] = new.clone();
+        Some((old, new))
+    }
 }
+
+/// The start of the provenance caveat that says what became of the per-test
+/// exports; [`Evidence::restate_attribution`] owns its wording.
+pub const ATTRIBUTION_CAVEAT: &str = "per-test attribution:";
 
 /// One MC/DC decision (a boolean expression with >= 1 condition).
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
@@ -3269,6 +3311,32 @@ mod tests {
         assert_eq!(ev.withhold_unbound_witnesses(), 2);
         let v = &ev.functions[0].decisions[0].vectors;
         assert_eq!((v.len(), v[0].tests.clone(), v[1].tests.clone()), (2, vec![0], vec![]), "the vectors stay; only the unbound names go");
+    }
+
+    #[test]
+    fn the_attribution_caveat_says_what_the_tests_show() {
+        // Module 05 F14: kept is not attributed, and a file written before
+        // says so when it is read
+        let link =
+            ExecutionLink { adapter: "generic".into(), run: "r".into(), execution: "e1".into(), test: "a".into(), results_sha256: String::new(), export_sha256: String::new() };
+        let run = |id: usize, execution: Option<ExecutionLink>| TestRun { id, name: format!("t{id}"), path: String::new(), functions: vec![], lines: BTreeMap::new(), execution };
+        let mut ev = Evidence { tests: vec![run(0, None), run(1, None)], ..Default::default() };
+        let old = "per-test attribution: 2 of 3 export(s) attributed.";
+        ev.provenance.caveats = vec!["before".into(), old.into(), "after".into()];
+        let (was, now) = ev.restate_attribution().expect("restated");
+        assert_eq!(was, old);
+        assert!(now.starts_with("per-test attribution: 2 of 3 export(s) kept; 0 bound") && now.contains("2 not bound"), "{now}");
+        assert!(!now.contains("attributed"), "{now}");
+        assert_eq!(ev.provenance.caveats, vec!["before".to_string(), now.clone(), "after".into()], "in its place");
+        assert_eq!(ev.restate_attribution(), None, "said once");
+        // bound now: the same caveat says so
+        ev.tests[0].execution = Some(link.clone());
+        ev.tests[1].execution = Some(link);
+        let (_, now) = ev.restate_attribution().expect("restated");
+        assert_eq!(now, "per-test attribution: 2 of 3 export(s) kept, each bound to its test's execution.");
+        // no caveat, nothing to say
+        ev.provenance.caveats.clear();
+        assert_eq!(ev.restate_attribution(), None);
     }
 
     use super::*;

@@ -224,16 +224,24 @@ fn coverage_toolchain_info(compiler: &(String, Option<PathBuf>), profdata: &Path
 /// `-print-prog-name` is tried first because a compiler that answers it
 /// answers precisely.
 pub(crate) fn clang_llvm_bin(cc: &str, dir: &Path) -> Option<PathBuf> {
-    let argv = split_cmd(cc);
+    // a compiler path that is a file is the program whole, spaces and all
+    let argv = if (cc.contains('/') && dir.join(cc).is_file()) || Path::new(cc).is_absolute() && Path::new(cc).is_file() { vec![cc.to_string()] } else { split_cmd(cc) };
     let (prog, args) = argv.split_first()?;
     let run = |extra: &str| probe(prog, args, &[extra], dir);
-    let named = run("-print-prog-name=llvm-profdata").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_file()).and_then(|p| p.parent().map(Path::to_path_buf));
-    named.or_else(|| {
-        let res = PathBuf::from(run("--print-resource-dir")?);
-        let prefix = res.ancestors().nth(3)?;
-        let dir = prefix.join("bin");
-        dir.join("llvm-profdata").is_file().then_some(dir)
-    })
+    let canon = |p: &Path| std::fs::canonicalize(p).ok();
+    // the install the compiler is part of: its prefix's bin
+    let installed = run("--print-resource-dir").and_then(|r| PathBuf::from(r).ancestors().nth(3).map(|p| p.join("bin")));
+    // the directory beside the compiler only (Module 08 R5): clang
+    // answers -print-prog-name from PATH too when its own directory has
+    // no llvm-profdata, and a PATH copy is not the compiler's
+    // the program as probe runs it: in `dir`, or on PATH
+    let own = resolve(prog, dir).and_then(|p| canon(&p)).and_then(|p| p.parent().map(Path::to_path_buf));
+    let named = run("-print-prog-name=llvm-profdata")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_file())
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .filter(|d| canon(d).is_some() && (canon(d) == own || canon(d) == installed.as_deref().and_then(canon)));
+    named.or_else(|| installed.filter(|d| d.join("llvm-profdata").is_file()))
 }
 
 /// `<sysroot>/lib/rustlib/<host>/bin` for the given rustc invocation, which is

@@ -467,7 +467,10 @@ fn a09_02_a_tool_replaced_at_the_prompt_is_named_and_nothing_runs() {
         std::fs::copy(llvm.join(tool), tools.join(tool)).unwrap();
         std::fs::set_permissions(tools.join(tool), std::fs::Permissions::from_mode(0o755)).unwrap();
     };
-    for tool in ["llvm-profdata", "llvm-cov"] {
+    // the governing directory supplies every LLVM tool collect runs: on
+    // macOS a reader missing from it makes the run a diagnostic and no
+    // collection is offered (Module 08 R5, H3)
+    for tool in ["llvm-profdata", "llvm-cov"].into_iter().chain(if cfg!(target_os = "macos") { vec!["dsymutil", "llvm-dwarfdump"] } else { vec![] }) {
         copy(tool);
     }
     let mut pty = Pty::spawn(&p, &SETUP, &[("LLVM_BIN", &tools)]);
@@ -491,16 +494,18 @@ fn a09_02_a_tool_replaced_at_the_prompt_is_named_and_nothing_runs() {
         return;
     }
     copy("llvm-profdata");
-    // no dsymutil beside the LLVM tools: collect would fall back to
-    // Xcode's, until one is put there at the prompt
+    // the dsymutil approved removed at the prompt: a change of which
+    // dsymutil runs (there is no fallback to Xcode's since Module 08 R5)
     let mut pty = Pty::spawn(&p, &SETUP, &[("LLVM_BIN", &tools)]);
     pty.wait_for(PROMPT);
-    copy("dsymutil");
+    std::fs::remove_file(tools.join("dsymutil")).unwrap();
+    let before = snapshot(&p);
     pty.send("yes\n");
     let (code, out) = pty.finish();
     assert_eq!(code, 2, "a change of which dsymutil runs: {out}");
-    assert!(out.lines().any(|l| l.starts_with("changed    tool dsymutil: was ") && l.contains(&format!("now {}/dsymutil, SHA-256 ", tools.display()))), "{out}");
-    copy("llvm-dwarfdump");
+    assert!(out.lines().any(|l| l.starts_with(&format!("changed    tool dsymutil: was {}/dsymutil, SHA-256 ", tools.display()))), "{out}");
+    assert_eq!(snapshot(&p), before, "dsymutil removed: nothing written");
+    copy("dsymutil");
     for tool in ["llvm-dwarfdump", "dsymutil"] {
         let mut pty = Pty::spawn(&p, &SETUP, &[("LLVM_BIN", &tools)]);
         pty.wait_for(PROMPT);

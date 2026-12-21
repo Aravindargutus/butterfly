@@ -819,6 +819,18 @@ fn create_exclusive_at(dir: &File, name: &std::ffi::OsStr) -> std::io::Result<(s
 /// On any failure the destination is left exactly as it was and the
 /// temporary file is removed, so the last complete document survives.
 pub fn write_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<Wrote> {
+    write_atomic_until(dest, bytes, None)
+}
+
+/// [`write_atomic`] with a write failure injected after the first `n`
+/// bytes reached the file, so the cleanup of a write that fails part-way
+/// can be tested (Module 05 F0, I12). Debug builds only.
+#[cfg(debug_assertions)]
+pub fn write_atomic_failing_after(dest: &Path, bytes: &[u8], n: usize) -> std::io::Result<Wrote> {
+    write_atomic_until(dest, bytes, Some(n))
+}
+
+fn write_atomic_until(dest: &Path, bytes: &[u8], fail_after: Option<usize>) -> std::io::Result<Wrote> {
     use std::io::Write;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
@@ -834,6 +846,11 @@ pub fn write_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<Wrote> {
     let mut write = || -> std::io::Result<()> {
         if let Some(mode) = existing.as_ref().and_then(|st| inherited_mode(st, unsafe { libc::geteuid() })) {
             cvt(unsafe { libc::fchmod(f.as_raw_fd(), mode) })?;
+        }
+        if let Some(n) = fail_after {
+            f.write_all(&bytes[..n.min(bytes.len())])?;
+            f.flush()?;
+            return Err(std::io::Error::other(format!("injected write failure after {n} bytes")));
         }
         f.write_all(bytes)?;
         f.flush()?;

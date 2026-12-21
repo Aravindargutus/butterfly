@@ -71,41 +71,224 @@ pub struct Options {
     /// operation as it is now before anything runs; a difference runs
     /// nothing (case A24).
     pub operation: Option<String>,
+    /// A diagnostic run, decided before it ran (`--diagnostic`, printed by
+    /// `butterfly init --diagnostic`): it is recorded as one, whatever the
+    /// checkout is when it runs (Module 05 V01/V03).
+    pub diagnostic: bool,
+}
+
+/// The compiler the build compiles with, as its compile commands name it
+/// (Module 08 H1): the one driver of every compile command, so a C++
+/// program's is its `clang++`, by the path the build used; with several,
+/// the C++ compiler when it is one of them. A build with no compile
+/// commands: `CMAKE_C_COMPILER`, else `CMAKE_CXX_COMPILER`.
+pub(crate) fn compiler_of(cache: &str, build: &Path) -> Option<String> {
+    let drivers = compiler_drivers(cache, build);
+    let (c, cxx) = (cache_value(cache, "CMAKE_C_COMPILER"), cache_value(cache, "CMAKE_CXX_COMPILER"));
+    // a build with no compile commands keeps the compiler it always
+    // recorded, CMAKE_C_COMPILER; one with them, the C++ compiler when it
+    // compiled any of it
+    let commands = build.join("compile_commands.json").is_file();
+    match drivers.len() {
+        0 | 1 => drivers.into_iter().next(),
+        _ if !commands => c.filter(|x| drivers.contains(x)).or_else(|| drivers.into_iter().next()),
+        _ => cxx.filter(|x| drivers.contains(x)).or_else(|| drivers.into_iter().next()),
+    }
+}
+
+/// Every compiler the build's compile commands use, each once, sorted:
+/// the first word of each command as a POSIX shell reads it, so a path
+/// with a space, which CMake quotes, is one word. A build with no compile
+/// commands: `CMAKE_C_COMPILER`, else `CMAKE_CXX_COMPILER`.
+pub(crate) fn compiler_drivers(cache: &str, build: &Path) -> Vec<String> {
+    let commands: Value = std::fs::read(build.join("compile_commands.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    let drivers: BTreeSet<String> = commands
+        .as_array()
+        .map(|a| a.iter().filter_map(|e| e["arguments"][0].as_str().map(str::to_string).or_else(|| e["command"].as_str().and_then(first_word))).collect())
+        .unwrap_or_default();
+    if drivers.is_empty() {
+        // with no compile commands to say which compiled what, every
+        // compiler the build names is one of its compilers (self-review of
+        // 28ee0f9, P2-A)
+        let named: BTreeSet<String> = ["CMAKE_C_COMPILER", "CMAKE_CXX_COMPILER"].iter().filter_map(|k| cache_value(cache, k)).filter(|v| !v.is_empty()).collect();
+        return named.into_iter().collect();
+    }
+    drivers.into_iter().collect()
+}
+
+/// The first word of a command line as a POSIX shell splits it: single
+/// and double quotes and backslash escapes.
+fn first_word(cmd: &str) -> Option<String> {
+    // Windows command lines are not POSIX: a backslash there is a path
+    if cfg!(windows) {
+        return cmd.split_whitespace().next().map(str::to_string);
+    }
+    let (mut word, mut any, mut quote): (String, bool, Option<char>) = (String::new(), false, None);
+    let mut chars = cmd.trim_start().chars();
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (None, c) if c.is_whitespace() => break,
+            (None, '\\') => {
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                }
+                any = true;
+            }
+            // in double quotes a backslash escapes only $ ` " \ and newline
+            (Some('"'), '\\') => {
+                match chars.clone().next() {
+                    Some(n) if matches!(n, '$' | '`' | '"' | '\\' | '\n') => {
+                        word.push(n);
+                        chars.next();
+                    }
+                    _ => word.push('\\'),
+                }
+                any = true;
+            }
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                any = true;
+            }
+            (Some(q), c) if c == q => quote = None,
+            (_, c) => {
+                word.push(c);
+                any = true;
+            }
+        }
+    }
+    any.then_some(word)
+}
+
+/// The roles of a build's compilers past the first: each is bound and
+/// recorded, so the operation and the run cover every compile.
+const MORE_COMPILERS: [&str; 7] = ["compiler-2", "compiler-3", "compiler-4", "compiler-5", "compiler-6", "compiler-7", "compiler-8"];
+
+/// Why a build compiled by more than one compiler is a diagnostic: one of
+/// them not an LLVM clang other than Apple's, two LLVM releases, or more
+/// compilers than are bound. `None` with one compiler (its identity is
+/// [`identify_compiler`]'s) or when every one is the same eligible release.
+pub(crate) fn drivers_withheld(drivers: &[String]) -> Option<String> {
+    if drivers.len() < 2 {
+        return None;
+    }
+    let mut why = Vec::new();
+    let mut releases = BTreeSet::new();
+    for d in drivers {
+        match identify_compiler(d) {
+            (_, Some(w)) => why.push(format!("{d}: {w}")),
+            (Some(v), None) => {
+                releases.insert(llvm_version(&v).unwrap_or(v));
+            }
+            (None, None) => why.push(format!("{d}: not identified")),
+        }
+    }
+    if releases.len() > 1 {
+        why.push(format!("they are of {} LLVM releases ({}), and a run's profiles are read with one", releases.len(), releases.into_iter().collect::<Vec<_>>().join(", ")));
+    }
+    if drivers.len() > MORE_COMPILERS.len() + 1 {
+        why.push(format!("it uses {} compilers, more than the {} a run binds", drivers.len(), MORE_COMPILERS.len() + 1));
+    }
+    (!why.is_empty()).then(|| format!("the build compiles with {} compilers ({}), and its runs are diagnostic only: {}", drivers.len(), drivers.join(", "), why.join("; ")))
+}
+
+/// The governing tool directory of a collection (Module 08 R5): `--llvm-bin`,
+/// else `LLVM_BIN`, else the LLVM directory beside the compiler. Every LLVM
+/// tool of the run comes from it, and no other copy is used.
+pub(crate) fn governing_dir(cache: &str, build: &Path, llvm_bin: Option<&Path>) -> Option<PathBuf> {
+    llvm_bin
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("LLVM_BIN").filter(|v| !v.is_empty()).map(PathBuf::from))
+        .or_else(|| compiler_of(cache, build).and_then(|c| crate::builder::clang_llvm_bin(&c, build)))
+}
+
+/// The readers of a macOS run's debug information, which must be in the
+/// governing directory: no xcrun, Xcode or PATH copy stands in (R5).
+pub(crate) const MAC_READERS: [&str; 2] = ["dsymutil", "llvm-dwarfdump"];
+
+/// Why a collection of this build can only be a diagnostic, decided from
+/// its toolchain before anything runs (Module 08 H2, H3): Apple's clang,
+/// and on macOS a reader missing from the governing directory. One reason
+/// per line; empty when there is none.
+pub(crate) fn toolchain_diagnostic(cache: &str, build: &Path, llvm_bin: Option<&Path>) -> Vec<String> {
+    let mut why = Vec::new();
+    let drivers = compiler_drivers(cache, build);
+    for cc in &drivers {
+        if let (Some(v), Some(_)) = identify_compiler(cc) {
+            if v.starts_with("Apple clang") {
+                why.push(format!("the compiler {cc} is {v}: Apple clang runs are diagnostic only, credited with nothing"));
+            }
+        }
+    }
+    why.extend(drivers_withheld(&drivers));
+    if cfg!(target_os = "macos") {
+        if let Some(dir) = governing_dir(cache, build, llvm_bin) {
+            for t in MAC_READERS.iter().filter(|t| !dir.join(t).is_file()) {
+                why.push(format!(
+                    "the governing tool directory {} has no {t}: the run's debug information cannot be made and read with the tools matched to the compiler, so a run is a diagnostic (no xcrun, Xcode or PATH copy is used)",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    why
+}
+
+/// The first line of a tool's version query that says a version, as the
+/// tool answers it: llvm-profdata only through a subcommand (LLVM 14's has
+/// no top-level `--version`), every other tool `--version`. `None` when the
+/// query does not exit 0, whatever it printed.
+pub(crate) fn tool_version(tool: &Path) -> Option<String> {
+    version_text(tool).ok()?.lines().map(str::trim).find(|l| l.to_lowercase().contains("version")).map(str::to_string)
+}
+
+/// The arguments a tool answers its version with on every supported LLVM:
+/// llvm-profdata only through a subcommand (LLVM 14's top-level
+/// `--version` is "Unknown command!", exit 1), every other tool
+/// `--version`.
+fn version_args(tool: &Path) -> &'static [&'static str] {
+    if tool.file_name().is_some_and(|n| n.to_string_lossy().starts_with("llvm-profdata")) {
+        &["show", "--version"]
+    } else {
+        &["--version"]
+    }
+}
+
+/// What a tool's version query printed, stdout then stderr: an error when
+/// it cannot run, does not answer within a probe's bounds, or exits other
+/// than 0, whatever it printed.
+fn version_text(tool: &Path) -> Result<String, String> {
+    let args: Vec<&std::ffi::OsStr> = version_args(tool).iter().map(std::ffi::OsStr::new).collect();
+    let (status, out, err) =
+        butterfly_ingest::helper::run_any(tool, &args, None, butterfly_ingest::helper::Bounds::probe()).map_err(|e| format!("{} cannot be run ({e})", tool.display()))?;
+    if !status.success() {
+        return Err(format!("{} {} exited {status}", tool.display(), version_args(tool).join(" ")));
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned() + &String::from_utf8_lossy(&err))
 }
 
 /// The tools a collection of this build runs, found as collect finds
-/// them: the compiler the build names, the ctest beside its cmake,
-/// llvm-profdata and llvm-cov from `llvm_bin`, `LLVM_BIN` or beside the
-/// compiler, and on macOS the llvm-dwarfdump and dsymutil there or else
-/// the system's `dwarfdump` and `xcrun dsymutil`. `None` for a tool not
-/// found.
+/// them: the compiler its compile commands use ([`compiler_of`]), the
+/// ctest beside its cmake, and llvm-profdata, llvm-cov and on macOS
+/// llvm-dwarfdump and dsymutil from the governing directory
+/// ([`governing_dir`]) only. `None` for a tool not found there.
 pub(crate) fn run_tools(cache: &str, build: &Path, llvm_bin: Option<&Path>) -> Vec<(&'static str, Option<PathBuf>)> {
-    let cc = cache_value(cache, "CMAKE_C_COMPILER").or_else(|| cache_value(cache, "CMAKE_CXX_COMPILER"));
+    let cc = compiler_of(cache, build);
     let ctest = cache_value(cache, "CMAKE_COMMAND").map(|c| Path::new(&c).with_file_name(if cfg!(windows) { "ctest.exe" } else { "ctest" }));
-    let llvm = llvm_bin
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("LLVM_BIN").map(PathBuf::from))
-        .or_else(|| cc.as_deref().and_then(|c| crate::builder::clang_llvm_bin(c, build)));
+    let llvm = governing_dir(cache, build, llvm_bin);
+    let others: Vec<String> = compiler_drivers(cache, build).into_iter().filter(|d| Some(d) != cc.as_ref()).collect();
     let mut tools = vec![
         ("compiler", cc.map(PathBuf::from)),
         ("ctest", ctest),
         ("llvm-profdata", llvm.as_ref().map(|d| d.join("llvm-profdata"))),
         ("llvm-cov", llvm.as_ref().map(|d| d.join("llvm-cov"))),
     ];
+    for (role, d) in MORE_COMPILERS.iter().zip(&others) {
+        tools.push((role, Some(PathBuf::from(d))));
+    }
     if cfg!(target_os = "macos") {
         let ours = |name: &str| llvm.as_ref().map(|d| d.join(name)).filter(|p| p.is_file());
-        let on_path = |name: &str| std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file()));
-        let xcrun = |name: &str| {
-            Command::new("xcrun")
-                .args(["--find", name])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
-                .filter(|p| p.is_file())
-        };
-        tools.push(("llvm-dwarfdump", ours("llvm-dwarfdump").or_else(|| on_path("dwarfdump"))));
-        tools.push(("dsymutil", ours("dsymutil").or_else(|| xcrun("dsymutil"))));
+        tools.push(("llvm-dwarfdump", ours("llvm-dwarfdump")));
+        tools.push(("dsymutil", ours("dsymutil")));
     }
     tools
 }
@@ -241,6 +424,39 @@ fn git_state(build: &Path) -> (Option<String>, bool) {
     (revision, clean)
 }
 
+/// The configuration files of a run that are untracked or differ from
+/// their commit, each said as such: the `--config` given, and the
+/// `butterfly.toml` of the source root, when there. Untracked and ignored
+/// files are seen, where the sources' own check does not look for them.
+pub(crate) fn config_uncommitted(source: &Path, config: Option<&Path>) -> Vec<String> {
+    let mut files: Vec<PathBuf> = config.map(|c| std::fs::canonicalize(c).unwrap_or_else(|_| c.to_path_buf())).into_iter().collect();
+    let beside = source.join("butterfly.toml");
+    if beside.is_file() {
+        files.push(std::fs::canonicalize(&beside).unwrap_or(beside));
+    }
+    files.sort();
+    files.dedup();
+    files
+        .iter()
+        .filter_map(|f| {
+            let dir = f.parent()?;
+            let name = f.file_name()?.to_string_lossy().into_owned();
+            let shown = f.strip_prefix(std::fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf())).unwrap_or(f).display().to_string();
+            // tracked first: an ignored file is as uncommitted as an
+            // untracked one, and `git status` shows neither by default
+            match git(dir, &["ls-files", "--", &name]) {
+                None => return Some(format!("{shown} is not in a Git checkout")),
+                Some(t) if t.is_empty() => return Some(format!("{shown} is untracked")),
+                Some(_) => {}
+            }
+            match git(dir, &["status", "--porcelain", "--", &name]) {
+                Some(st) if st.is_empty() => None,
+                _ => Some(format!("{shown} differs from its commit")),
+            }
+        })
+        .collect()
+}
+
 fn git(root: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git").arg("-C").arg(root).args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -290,8 +506,13 @@ pub fn shared_profile_names(profdata_tool: &Path, profiles: &[PathBuf]) -> Resul
 /// The LLVM version a tool's `--version` names ("… LLVM version 23.1.7"),
 /// or a compiler's ("… clang version 23.1.7").
 fn llvm_version(text: &str) -> Option<String> {
+    // the release only, `N.N.N`: a distribution's suffix is not part of it
+    // ("Ubuntu clang version 14.0.0-1ubuntu1.1" and "Ubuntu LLVM version
+    // 14.0.0" are one release; self-review of 28ee0f9, P1-A)
     let k = text.find(" version ")?;
-    text[k + " version ".len()..].split_whitespace().next().map(str::to_string)
+    let r: String = text[k + " version ".len()..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let r = r.trim_end_matches('.');
+    (r.split('.').count() == 3 && r.split('.').all(|p| !p.is_empty())).then(|| r.to_string())
 }
 
 /// Whether `tool` is of the LLVM version of `compiler` (its recorded
@@ -299,8 +520,7 @@ fn llvm_version(text: &str) -> Option<String> {
 /// wrote their format. The run records no digest of the tool, so this is
 /// its identity at ingest.
 pub fn llvm_tool_matches(tool: &Path, compiler: Option<&str>) -> Result<(), String> {
-    let out = Command::new(tool).arg("--version").output().map_err(|e| format!("{} cannot be run ({e})", tool.display()))?;
-    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    let said = version_text(tool)?;
     match (llvm_version(&said), compiler.and_then(llvm_version)) {
         (Some(t), Some(c)) if t == c => Ok(()),
         (t, c) => Err(format!(
@@ -325,15 +545,133 @@ fn file_entry(root: &Path, p: &Path) -> Result<Value> {
     Ok(json!({ "path": rel, "sha256": sha256_hex(&bytes), "size": bytes.len() as u64 }))
 }
 
+/// The publication receipt: written into the run folder only after it was
+/// published under its name, naming the run. A run without it was never
+/// published by collect.
+pub const RECEIPT: &str = "published.json";
+const RECEIPT_SCHEMA: &str = "butterfly-publication/1";
+
+/// Write the receipt of this collection's own run into its own folder,
+/// `held` (opened before the rename, so it is that folder wherever it is
+/// now), naming `run_id`, the run this collector closed and checked -- never
+/// one read back by the name `out` (review of d27eee8, P1). Only when `out`
+/// still names that folder: a folder put in its place before the receipt is
+/// left as it is, unreceipted, and the collection fails, saying so. The
+/// receipt is written whole under a temporary name and renamed, through the
+/// held descriptor.
+fn write_receipt(held: &butterfly_ingest::fsauth::HeldDir, out: &Path, run_id: &str) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let ours = held.identity().context("cannot read the run folder's identity")?;
+    let named = std::fs::symlink_metadata(out).ok().filter(|m| m.is_dir()).map(|m| (m.dev(), m.ino()));
+    if named != Some(ours) {
+        bail!(
+            "{} is no longer the folder this collection published: another was put in its place, or it was moved, before the receipt was written. This collection wrote no receipt, so its run is not one ingest accepts, and nothing at {0} was changed. Collect again into another --out",
+            out.display()
+        );
+    }
+    let receipt = json!({ "schema": RECEIPT_SCHEMA, "run_id": run_id });
+    held.publish(std::ffi::OsStr::new(RECEIPT), (serde_json::to_string_pretty(&receipt)? + "\n").as_bytes())?;
+    Ok(())
+}
+
+/// The run's receipt names its record's run: else why the run was never
+/// published (I05.1, R5). The receipt proves publication of that run, not
+/// the record's bytes: those are the closure's to prove, and a record
+/// rewritten consistently stays assumption (d). Runs collected before
+/// receipts were written have none, and are refused alike: collect them
+/// again.
+fn published(dir: &Path, record: &Value) -> Result<(), String> {
+    let unfinished = |why: String| {
+        format!(
+            "{why}: collect never finished publishing this run. It is an unfinished collection (interrupted, under its own name, renamed, moved or copied), or a run collected before Butterfly wrote receipts. It is not a run; collect again"
+        )
+    };
+    let text = match std::fs::read_to_string(dir.join(RECEIPT)) {
+        Ok(t) => t,
+        Err(_) => return Err(unfinished(format!("it has no publication receipt {RECEIPT}"))),
+    };
+    let r: Value = serde_json::from_str(&text).map_err(|_| unfinished(format!("its {RECEIPT} is not a receipt")))?;
+    let holds = r["schema"] == RECEIPT_SCHEMA && r["run_id"].is_string() && r["run_id"] == record["run_id"];
+    if holds {
+        Ok(())
+    } else {
+        Err(unfinished(format!("its {RECEIPT} is not the receipt of this record")))
+    }
+}
+
+/// What marks a collection's staging folder: `.<out>.partial-<random>`,
+/// beside the output it would have been published as.
+const PARTIAL: &str = ".partial-";
+
+/// The staging folders of collections into `out_name` found in `parent`,
+/// by name, sorted.
+fn unfinished_beside(parent: &Path, out_name: &std::ffi::OsStr) -> Vec<String> {
+    let prefix = format!(".{}{PARTIAL}", out_name.to_string_lossy());
+    let mut v: Vec<String> =
+        std::fs::read_dir(parent).into_iter().flatten().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(&prefix)).collect();
+    v.sort();
+    v
+}
+
+/// Why `dir` is a collection that was never published, if it is one: its
+/// name is a staging folder's (F12, I05.1). Such a folder may hold a
+/// complete, closed record -- a collection killed after sealing it -- and
+/// is still no run: it was never published, and it may still be written.
+pub fn unfinished(dir: &Path) -> Option<String> {
+    let real = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let name = real.file_name()?.to_string_lossy().into_owned();
+    let out = name.strip_prefix('.')?.split_once(PARTIAL)?.0;
+    let record = if dir.join(RECORD).is_file() { String::new() } else { format!(" It has no readable {RECORD}.") };
+    Some(format!(
+        "{} is an unfinished collection into {out}: it was stopped before it was published, or is still being written, and is not a run.{record} Collect again; remove it once nothing is writing it",
+        dir.display()
+    ))
+}
+
+/// Write the run's file `name` into the staging folder `root`, naming it
+/// when the write fails: the staging folder is then removed, so nothing is
+/// published and nothing half written is left (Module 05 F5, I12).
+///
+/// A debug build fails the write part-way when `BUTTERFLY_COLLECT_FAIL_WRITE`
+/// names `what` (`results` or `record`), and says so first, in a line of its
+/// own (F0); a release build has no injection.
+fn write_run_file(root: &Path, name: &str, bytes: &[u8], what: &str) -> Result<()> {
+    use std::io::Write;
+    let path = root.join(name);
+    let written = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&path)?;
+        #[cfg(debug_assertions)]
+        if std::env::var("BUTTERFLY_COLLECT_FAIL_WRITE").as_deref() == Ok(what) {
+            let n = bytes.len().div_ceil(2);
+            f.write_all(&bytes[..n])?;
+            eprintln!("injected write failure: {name} after {n} bytes (BUTTERFLY_COLLECT_FAIL_WRITE={what}, a debug build)");
+            return Err(std::io::Error::other(format!("injected write failure after {n} bytes")));
+        }
+        let _ = what;
+        f.write_all(bytes)?;
+        f.sync_all()
+    })();
+    written.map_err(|e| anyhow::anyhow!("cannot write {name} of the run. Nothing was published, and the unfinished run folder was removed; collect again\n  cause: {e}"))
+}
+
 /// A debug build stops at `point` when `BUTTERFLY_COLLECT_PAUSE` names it:
 /// it creates `paused` in `BUTTERFLY_COLLECT_PAUSE_DIR` and waits for
 /// `resume` there, so a test can change something at exactly that point
 /// (Module 04 decision 2). The points: `entry` (inputs taken, no CTest call
 /// yet), `listed` (the final listing done, nothing launched) and `after-e1`
-/// (execution e1 closed). A release build has no barrier.
-#[cfg(debug_assertions)]
+/// (execution e1 closed), `sealed` (the record closed and checked, the
+/// run not yet published) and `renamed` (published under its name, its
+/// receipt not yet written). A release build has no barrier.
 fn pause(point: &str) {
-    let (Ok(want), Some(dir)) = (std::env::var("BUTTERFLY_COLLECT_PAUSE"), std::env::var_os("BUTTERFLY_COLLECT_PAUSE_DIR")) else { return };
+    pause_on("BUTTERFLY_COLLECT_PAUSE", point);
+}
+
+/// [`pause`], for the barrier variable `var`: ingest's points are named by
+/// `BUTTERFLY_INGEST_PAUSE` (`record`, `acquired`, `verified`,
+/// `before-write`), with the same folder protocol.
+#[cfg(debug_assertions)]
+pub(crate) fn pause_on(var: &str, point: &str) {
+    let (Ok(want), Some(dir)) = (std::env::var(var), std::env::var_os("BUTTERFLY_COLLECT_PAUSE_DIR")) else { return };
     if want != point {
         return;
     }
@@ -349,7 +687,7 @@ fn pause(point: &str) {
 }
 
 #[cfg(not(debug_assertions))]
-fn pause(_: &str) {}
+pub(crate) fn pause_on(_: &str, _: &str) {}
 
 /// A file's identity when its execution closed: where it is, which object
 /// it is, its size and its digest.
@@ -504,20 +842,30 @@ pub fn collect(o: &Options) -> Result<usize> {
     if !ctest.is_file() {
         bail!("no ctest beside {cmake}, the cmake that configured this build");
     }
-    let cc = cache_value(&cache, "CMAKE_C_COMPILER").or_else(|| cache_value(&cache, "CMAKE_CXX_COMPILER")).unwrap_or_default();
+    let cc = compiler_of(&cache, &build).unwrap_or_default();
     let (compiler, compiler_withheld) = identify_compiler(&cc);
+    let llvm = governing_dir(&cache, &build, o.llvm_bin.as_deref())
+        .with_context(|| format!("no LLVM tools found for the compiler {cc:?}: pass --llvm-bin naming the directory with its llvm-profdata and llvm-cov"))?;
+    // a reader of the debug information missing from the governing
+    // directory: no other copy is used, and the run is a diagnostic that
+    // names it (Module 08 R5, H3)
+    let missing_readers: Vec<&str> = if cfg!(target_os = "macos") { MAC_READERS.into_iter().filter(|t| !llvm.join(t).is_file()).collect() } else { Vec::new() };
+    let mut toolchain_withheld: Vec<String> = missing_readers
+        .iter()
+        .map(|t| format!("the governing tool directory {} has no {t}: the run's debug information cannot be made and read with the tools matched to the compiler (no xcrun, Xcode or PATH copy is used), so it is a diagnostic", llvm.display()))
+        .collect();
+    // every compiler of the build, not only the one recorded: one that is
+    // not eligible, or two LLVM releases, make the run a diagnostic
+    // (self-review of 7acbd0c, P1-1)
+    let drivers = compiler_drivers(&cache, &build);
+    toolchain_withheld.extend(drivers_withheld(&drivers));
     // a compiler not identified as an LLVM clang other than Apple's is not
     // a toolchain the evidence is qualified with: a run of it shows what
     // happens, and says that it is diagnostic (BF-SETUP-071)
-    let diagnostic = compiler_withheld.is_some();
-    let llvm = match &o.llvm_bin {
-        Some(d) => d.clone(),
-        None => match std::env::var_os("LLVM_BIN").map(PathBuf::from) {
-            Some(d) => d,
-            None => crate::builder::clang_llvm_bin(&cc, &build)
-                .with_context(|| format!("no LLVM tools found for the compiler {cc:?}: pass --llvm-bin naming the directory with its llvm-profdata and llvm-cov"))?,
-        },
-    };
+    let diagnostic = compiler_withheld.is_some() || !toolchain_withheld.is_empty();
+    if !llvm.join("llvm-objdump").is_file() {
+        eprintln!("warning    the governing tool directory {} has no llvm-objdump: ingest reads the run's objects with it, and will refuse the run: restore the approved llvm-objdump there, or prepare and collect again with the tools you mean", llvm.display());
+    }
     let (profdata_tool, cov) = (tool(&llvm, "llvm-profdata")?, tool(&llvm, "llvm-cov")?);
 
     let listed = list_tests(&ctest, &build)?;
@@ -666,7 +1014,17 @@ pub fn collect(o: &Options) -> Result<usize> {
     if out.symlink_metadata().is_ok() {
         bail!("{} exists: collect writes a new run folder and never replaces or deletes one. Choose another --out, or move the old one away yourself", out.display());
     }
-    let staging = tempfile::Builder::new().prefix(&format!(".{}.partial-", out_name.to_string_lossy())).tempdir_in(&parent)?;
+    // a collection into this output that never published (killed, or
+    // stopped by a power loss) left its staging folder: it is no run, it is
+    // left as it is, and it is named so it is not taken for one (F12, I05.1)
+    for left in unfinished_beside(&parent, &out_name) {
+        eprintln!(
+            "note       {} is an unfinished collection into {}: stopped before it was published, or still being written by another collect. It is not a run, and ingest refuses it; it is left as it is. Remove it once nothing is writing it",
+            parent.join(&left).display(),
+            out.display()
+        );
+    }
+    let staging = tempfile::Builder::new().prefix(&format!(".{}{PARTIAL}", out_name.to_string_lossy())).tempdir_in(&parent)?;
     let root = staging.path().to_path_buf();
     let symbols = debug_info(&exe, &llvm, &root, "symbols")?;
     // the analysis build's executable, at the same place in its folder, as
@@ -936,6 +1294,7 @@ pub fn collect(o: &Options) -> Result<usize> {
             }
         };
         let mut withheld = withheld(&exe, &ex, &root, &symbols, compiler_withheld.as_deref(), revision.as_deref(), clean)?;
+        withheld.extend(toolchain_withheld.clone());
         withheld.extend(relisted.clone());
         // registrations read only by running CTest (an include, a variable):
         // the command each test ran cannot be confirmed, so the run is manual
@@ -980,7 +1339,26 @@ pub fn collect(o: &Options) -> Result<usize> {
                 ));
             }
         }
-        let clean = clean && dirty_end.is_none() && revision_end == revision;
+        // the configuration the run is planned and traced with is an input
+        // like the sources: untracked, or changed from its commit, it is
+        // not the reviewed one, and the run is a diagnostic that says so
+        // (Module 05 F4, V01). Checked at the close, so a configuration
+        // committed or changed while the tests ran is judged as it ended.
+        let config_dirty = config_uncommitted(&source, o.config.as_deref());
+        if revision.is_some() {
+            for c in &config_dirty {
+                withheld.push(format!("{c}: the configuration is not the one committed, so the run is a diagnostic. Commit it before collecting (Butterfly never commits)"));
+            }
+        }
+        // decided before the run: the command carries it, so a commit made
+        // between init and collect does not turn it into a creditable run
+        if o.diagnostic {
+            withheld.push(
+                "collected with --diagnostic, a run init offers only as a diagnostic (butterfly.toml uncommitted, or a toolchain whose runs are diagnostic): it is a diagnostic whatever the checkout is now. For a creditable run, remove the cause and run butterfly init again for an ordinary plan"
+                    .into(),
+            );
+        }
+        let clean = clean && dirty_end.is_none() && revision_end == revision && config_dirty.is_empty();
 
         // with no trace selected, neither version key: an absent key is no
         // version, and an empty map would claim an empty set (Module 04 F4)
@@ -1007,7 +1385,7 @@ pub fn collect(o: &Options) -> Result<usize> {
             }
             results += &(serde_json::to_string(&line)? + "\n");
         }
-        std::fs::write(root.join(RESULTS), &results)?;
+        write_run_file(&root, RESULTS, results.as_bytes(), "results")?;
         // a test build stops here as an interrupted collection would: its
         // results written, its record not (COL-06). Debug builds only.
         #[cfg(debug_assertions)]
@@ -1033,9 +1411,19 @@ pub fn collect(o: &Options) -> Result<usize> {
                 "llvm_cov": cov,
                 "llvm_cov_sha256": sha256_file(&cov)?,
                 "compiler": cc,
+                "compilers": drivers,
                 "compiler_version": compiler,
                 "diagnostic": diagnostic
             },
+            // the governing tool directory every LLVM tool came from, and the
+            // compiler's own (Module 08 R5, H1)
+            "tool_dirs": { "governing": llvm, "compiler": Path::new(&cc).parent() },
+            // the Butterfly that collected the run (Module 08 H1)
+            "butterfly": { "version": env!("CARGO_PKG_VERSION"), "sha256": std::env::current_exe().ok().and_then(|p| sha256_file(&p).ok()) },
+            // no verified configuration is defined: no run claims one
+            // (BF-SETUP-016, -032; Module 08 H4)
+            "verified_configuration": null,
+            "images": images(&root, &llvm, &exe, &exe_sha, &symbols, &analysis)?,
             "symbols": symbols,
             "analysis": analysis,
             "equivalence": equivalence,
@@ -1049,7 +1437,7 @@ pub fn collect(o: &Options) -> Result<usize> {
             "executions": executions,
         });
         record["closure_sha256"] = json!(closure_of(&record));
-        std::fs::write(root.join(RECORD), serde_json::to_string_pretty(&record)? + "\n")?;
+        write_run_file(&root, RECORD, (serde_json::to_string_pretty(&record)? + "\n").as_bytes(), "record")?;
         // the last check, after the last external command: the executable, and
         // every execution folder as the record describes it
         if sha256_file(&exe)? != exe_sha {
@@ -1083,9 +1471,21 @@ pub fn collect(o: &Options) -> Result<usize> {
         eprintln!("note       {} changed while the run was being closed: closing it again from the profiles that stayed as they were", unsettled.join(", "));
     };
     std::fs::remove_dir_all(&work).with_context(|| format!("cannot remove {}", work.display()))?;
+    // the record is closed and every check done; only the rename is left
+    pause("sealed");
+    // the staging folder, held: the receipt goes into this folder and no
+    // other, whatever is renamed around it (review of d27eee8, P1)
+    let held = butterfly_ingest::fsauth::HeldDir::open(&root).with_context(|| format!("cannot hold the run folder {}", root.display()))?;
     rename_noreplace(&root, &out).with_context(|| format!("cannot publish the run as {}; nothing there was replaced, and the run was not kept", out.display()))?;
     // published: the folder is the run's now, not the staging's to remove
     let _ = staging.keep();
+    pause("renamed");
+    // the receipt says collect published this run, after the rename: a
+    // folder without one -- interrupted before it, under any name, moved or
+    // copied -- is no run, and ingest refuses it (F12, I05.1, R5)
+    write_receipt(&held, &out, &run_id).with_context(|| {
+        format!("this collection's publication receipt {RECEIPT} was not written for {}, so ingest refuses its run as unfinished. Collect again into another --out", out.display())
+    })?;
 
     eprintln!("run        {run_id}: {} execution(s) of {}", tests.len(), exe.display());
     let count = |o: &str| outcomes.iter().filter(|(_, x, _)| *x == o).count();
@@ -1119,7 +1519,11 @@ pub fn collect(o: &Options) -> Result<usize> {
 /// The UUID and architecture of each image in `p`, as llvm-dwarfdump or
 /// Xcode's dwarfdump print them: `UUID: 1A2B... (arm64) path`.
 fn uuids(dwarfdump: &Path, p: &Path) -> Option<BTreeSet<String>> {
-    let o = if dwarfdump.is_file() { Command::new(dwarfdump).arg("--uuid").arg(p).output() } else { Command::new("dwarfdump").arg("--uuid").arg(p).output() }.ok()?;
+    // the governing directory's reader only: no PATH dwarfdump (R5)
+    if !dwarfdump.is_file() {
+        return None;
+    }
+    let o = Command::new(dwarfdump).arg("--uuid").arg(p).output().ok()?;
     let set: BTreeSet<String> = String::from_utf8_lossy(&o.stdout)
         .lines()
         .filter_map(|l| {
@@ -1182,9 +1586,8 @@ fn debug_info(exe: &Path, llvm: &Path, root: &Path, sub: &str) -> Result<Value> 
     let dwarfdump = llvm.join("llvm-dwarfdump");
     let want = uuids(&dwarfdump, exe);
     let has_lines = |dwarf: &Path| -> bool {
-        let o =
-            if dwarfdump.is_file() { Command::new(&dwarfdump).arg("--debug-line").arg(dwarf).output() } else { Command::new("dwarfdump").arg("--debug-line").arg(dwarf).output() };
-        o.is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("file_names["))
+        dwarfdump.is_file()
+            && Command::new(&dwarfdump).arg("--debug-line").arg(dwarf).output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("file_names["))
     };
     let dir = root.join(sub);
     std::fs::create_dir(&dir)?;
@@ -1210,15 +1613,14 @@ fn debug_info(exe: &Path, llvm: &Path, root: &Path, sub: &str) -> Result<Value> 
         }
     }
     if how.is_empty() {
+        // the governing directory's dsymutil only: no xcrun (R5)
         let ours = llvm.join("dsymutil");
-        let mut cmd = if ours.is_file() {
-            Command::new(&ours)
+        let ran = if ours.is_file() {
+            Command::new(&ours).arg(exe).arg("-o").arg(&bundle).output()
         } else {
-            let mut c = Command::new("xcrun");
-            c.arg("dsymutil");
-            c
+            Err(std::io::Error::other(format!("the governing tool directory {} has no dsymutil", llvm.display())))
         };
-        let why = match cmd.arg(exe).arg("-o").arg(&bundle).output() {
+        let why = match ran {
             Ok(o) if o.status.success() => match (&want, uuids(&dwarfdump, &bundle)) {
                 (Some(w), Some(d)) if *w == d && has_lines(&dwarf) => None,
                 (Some(w), Some(d)) if *w == d => Some("dsymutil wrote debug information with no line table: the build's object files are gone. Keep the .dSYM the build writes beside the executable (clang -g writes one when it links), or the object files".to_string()),
@@ -1251,6 +1653,37 @@ fn debug_info(exe: &Path, llvm: &Path, root: &Path, sub: &str) -> Result<Value> 
     }))
 }
 
+/// The identity of the run's images (Module 08 H1): the executable the
+/// tests ran and the analysis build's, each by path and SHA-256 and, from
+/// the governing llvm-dwarfdump, UUID and architecture, with its debug
+/// information in the run (`companion`: the DWARF file and its UUID and
+/// architecture) when it has one.
+fn images(root: &Path, llvm: &Path, exe: &Path, exe_sha: &str, symbols: &Value, analysis: &Value) -> Result<Value> {
+    let dwarfdump = llvm.join("llvm-dwarfdump");
+    let id = |p: &Path| -> (Value, Value) {
+        match uuids(&dwarfdump, p).filter(|s| s.len() == 1).and_then(|s| s.into_iter().next()) {
+            Some(e) => {
+                let (u, a) = e.split_once(' ').unwrap_or((&e, ""));
+                (json!(u), json!(a.trim_matches(|c| c == '(' || c == ')')))
+            }
+            None => (Value::Null, Value::Null),
+        }
+    };
+    let image = |role: &str, path: &Path, sha: Value, symbols: &Value| -> Value {
+        let (uuid, arch) = id(path);
+        let companion = symbols["dwarf"].as_str().map(|d| {
+            let (u, a) = id(&root.join(d));
+            json!({ "dwarf": d, "uuid": u, "arch": a })
+        });
+        json!({ "role": role, "path": path, "sha256": sha, "uuid": uuid, "arch": arch, "companion": companion })
+    };
+    let mut out = vec![image("executable", exe, json!(exe_sha), symbols)];
+    if let Some(x) = analysis["executable"].as_str() {
+        out.push(image("analysis-executable", Path::new(x), analysis["executable_sha256"].clone(), &analysis["symbols"]));
+    }
+    Ok(Value::from(out))
+}
+
 /// The compiler the build names (`CMAKE_C_COMPILER`, else
 /// `CMAKE_CXX_COMPILER`), as it says it is: its `--version` line, and why
 /// its runs are credited with nothing, if they are. Only an LLVM clang that
@@ -1261,14 +1694,16 @@ pub(crate) fn identify_compiler(cc: &str) -> (Option<String>, Option<String>) {
     if cc.is_empty() {
         return (None, Some("the build names no C or C++ compiler (CMAKE_C_COMPILER), so what built it is not identified".into()));
     }
-    let out = match Command::new(cc).arg("--version").output() {
-        Ok(o) => o,
+    // a bounded probe: a compiler that does not answer at once is not
+    // identified (self-review of 28ee0f9)
+    let (status, stdout) = match butterfly_ingest::helper::run_any(Path::new(cc), &[std::ffi::OsStr::new("--version")], None, butterfly_ingest::helper::Bounds::probe()) {
+        Ok((status, out, _)) => (status, out),
         Err(e) => return (None, Some(format!("the compiler that built it, {cc}, cannot be run to identify it ({e})"))),
     };
-    if !out.status.success() {
-        return (None, Some(format!("the compiler that built it, {cc}, did not identify itself: `--version` exited with {}", out.status)));
+    if !status.success() {
+        return (None, Some(format!("the compiler that built it, {cc}, did not identify itself: `--version` exited with {status}")));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&stdout);
     let Some(version) = text.lines().find(|l| l.contains("clang version")).map(str::to_string) else {
         let first = text.lines().next().unwrap_or("nothing").trim().to_string();
         return (None, Some(format!("the compiler that built it, {cc}, is not identified as an LLVM clang: it says {first:?}")));
@@ -1408,6 +1843,9 @@ pub struct Verified {
     pub export_sha256: String,
     pub executable: PathBuf,
     pub executable_sha256: String,
+    /// The bytes verified as the executable: the private copy acquired with
+    /// the run, which is what is analysed; `executable` only names it.
+    pub executable_copy: PathBuf,
     pub source_root: PathBuf,
     /// The commit the sources were at when the tests ran, and whether the
     /// checkout was clean then.
@@ -1440,13 +1878,16 @@ pub struct Verified {
     pub llvm_profdata: Option<PathBuf>,
     /// The compiler's `--version` line, as collect recorded it.
     pub compiler_version: Option<String>,
+    /// The governing tool directory the run's LLVM tools came from (H1):
+    /// ingest reads the run's objects with its llvm-objdump (H5).
+    pub governing: Option<PathBuf>,
     pub executions: Vec<Execution>,
 }
 
 /// Every file of the run is one its record lists, once: a file added after
 /// the run closed, or one listed twice, is not the run that was closed.
 fn undeclared(dir: &Path, record: &Value) -> Result<(), String> {
-    let mut listed = vec![RECORD.to_string()];
+    let mut listed = vec![RECORD.to_string(), RECEIPT.to_string()];
     for e in [
         &record["results"],
         &record["coverage"]["profdata"],
@@ -1548,6 +1989,22 @@ fn approved_selection(approved: &Value, record: &Value, inventory: &[Value], exe
             return Err(format!("the run's {role} {} is not the approved one, {} (SHA-256 {})", record["tools"][key], a["path"], a["sha256"]));
         }
     }
+    // every compiler the operation bound is the run's (self-review of
+    // 7acbd0c, P3)
+    if approved_tool("compiler")["path"] != record["tools"]["compiler"] {
+        return Err(format!("the run's compiler {} is not the approved one, {}", record["tools"]["compiler"], approved_tool("compiler")["path"]));
+    }
+    let mut bound: Vec<Value> = std::iter::once("compiler").chain(MORE_COMPILERS).map(approved_tool).filter(|t| !t.is_null()).map(|t| t["path"].clone()).collect();
+    bound.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    let ran: Vec<Value> = record["tools"]["compilers"].as_array().cloned().unwrap_or_default();
+    // an operation that bound more than one compiler is the run's only if
+    // the run names them all (self-review of 28ee0f9); a build of more
+    // compilers than are bound is a diagnostic, and its bound ones must be
+    // among the run's
+    let many = bound.len() > 1;
+    if (many || !ran.is_empty()) && !(ran == bound || (ran.len() > bound.len() && bound.len() == MORE_COMPILERS.len() + 1 && bound.iter().all(|b| ran.contains(b)))) {
+        return Err(format!("the run's compilers {} are not the approved ones, {}", record["tools"]["compilers"], Value::from(bound)));
+    }
     if approved_tool("ctest")["path"] != record["tools"]["ctest"] {
         return Err(format!("the run's ctest {} is not the approved one, {}", record["tools"]["ctest"], approved_tool("ctest")["path"]));
     }
@@ -1638,7 +2095,138 @@ fn regenerated(dir: &Path, record: &Value, exe: &Path, executions: &[(String, Ve
 /// digest, every file's digest, that the results and each JUnit report say
 /// what the record says of each execution, and that the executable is
 /// still the one the tests ran. Any broken link is the whole run's.
-pub fn verify(dir: &Path) -> Result<Verified, String> {
+/// A run and the executable its tests ran, copied into a private folder
+/// (mode 0700, outside the project) before anything of them is verified:
+/// what ingest verifies and then reads are these copies, so a file
+/// replaced in the run or the build after acquisition changes nothing that
+/// is analysed (Module 05 F1). Dropped, the copies are removed.
+pub struct Acquired {
+    pub dir: PathBuf,
+    pub executable: PathBuf,
+    _private: Private,
+}
+
+/// A private folder of this process, listed for removal at exit while it
+/// exists: unlisted when it is removed here, so the exit never removes a
+/// path that may by then name another folder (independent review of
+/// 7165f90, P3-9).
+struct Private(Option<tempfile::TempDir>);
+
+impl Private {
+    fn path(&self) -> &Path {
+        self.0.as_ref().expect("held until dropped").path()
+    }
+}
+
+impl Drop for Private {
+    fn drop(&mut self) {
+        if let Some(d) = self.0.take() {
+            let p = d.path().to_path_buf();
+            drop(d);
+            let mut dirs = PRIVATE.lock().unwrap_or_else(|e| e.into_inner());
+            dirs.retain(|x| x != &p);
+        }
+    }
+}
+
+/// Copy the run folder `run` (as it is, entry by entry: a link stays a link
+/// and is refused by verification; a file with more than one name, or an
+/// entry that is neither file, folder nor link, is refused here) and the
+/// executable its record names.
+pub fn acquire(run: &Path) -> Result<Acquired, String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let private = Private(Some(tempfile::Builder::new().prefix(PRIVATE_PREFIX).tempdir().map_err(|e| format!("no private folder to acquire the run into: {e}"))?));
+    register_private(private.path());
+    std::fs::set_permissions(private.path(), std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    let dir = private.path().join("run");
+    let m = std::fs::symlink_metadata(run).map_err(|e| format!("{} cannot be read: {e}", run.display()))?;
+    if !m.file_type().is_dir() {
+        return Err(format!("{} is a link or not a folder: a run is a folder", run.display()));
+    }
+    fn copy_tree(from: &Path, to: &Path, rel: &Path) -> Result<(), String> {
+        std::fs::create_dir(to).map_err(|e| e.to_string())?;
+        let mut entries: Vec<_> = std::fs::read_dir(from).map_err(|e| format!("{} cannot be read: {e}", rel.display()))?.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let (src, dst, r) = (e.path(), to.join(e.file_name()), rel.join(e.file_name()));
+            let m = std::fs::symlink_metadata(&src).map_err(|e| format!("{} cannot be read: {e}", r.display()))?;
+            let t = m.file_type();
+            if t.is_dir() {
+                copy_tree(&src, &dst, &r)?;
+            } else if t.is_symlink() {
+                let target = std::fs::read_link(&src).map_err(|e| e.to_string())?;
+                std::os::unix::fs::symlink(target, &dst).map_err(|e| e.to_string())?;
+            } else if t.is_file() {
+                if m.nlink() > 1 {
+                    return Err(format!("{} has {} names (a hard link, an alias of another file): every file of a run is a regular file named once", r.display(), m.nlink()));
+                }
+                copy_file(&src, &dst).map_err(|e| format!("{} cannot be copied: {e}", r.display()))?;
+            } else {
+                return Err(format!("{} in the run is a link or not a regular file: every file of a run is a regular file named once", r.display()));
+            }
+        }
+        Ok(())
+    }
+    copy_tree(run, &dir, Path::new(""))?;
+    // the executable the record names, read once and copied with its mode
+    let text = std::fs::read_to_string(dir.join(RECORD)).map_err(|e| format!("{} has no readable {RECORD}: {e}", run.display()))?;
+    let record: Value = serde_json::from_str(&text).map_err(|e| format!("{RECORD} is not JSON: {e}"))?;
+    let named = PathBuf::from(record["build"]["executable"].as_str().ok_or("the record names no executable")?);
+    let bin = private.path().join("bin");
+    std::fs::create_dir(&bin).map_err(|e| e.to_string())?;
+    let executable = bin.join(named.file_name().ok_or("the record's executable has no file name")?);
+    copy_file(&named, &executable).map_err(|e| format!("the executable the tests ran, {}, cannot be read: {e}", named.display()))?;
+    Ok(Acquired { dir, executable, _private: private })
+}
+
+const PRIVATE_PREFIX: &str = "butterfly-ingest-";
+
+/// The private folders of this process: removed when it exits, also by
+/// `std::process::exit`, which runs no destructor (a refusal ends so).
+/// Only these: a folder this process did not make is never removed, whatever
+/// its name, so one left by a killed ingest stays in the system's temporary
+/// folder (review of 38edb03, P1).
+static PRIVATE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+extern "C" fn remove_private() {
+    if let Ok(dirs) = PRIVATE.lock() {
+        for d in dirs.iter() {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+fn register_private(dir: &Path) {
+    let mut dirs = PRIVATE.lock().unwrap_or_else(|e| e.into_inner());
+    if dirs.is_empty() {
+        // SAFETY: registers a plain function with no arguments, once
+        unsafe { libc::atexit(remove_private) };
+    }
+    dirs.push(dir.to_path_buf());
+}
+
+/// Copy one regular file by reading it once through a handle that does not
+/// follow a link, keeping its permission bits.
+fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut src = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(from)?;
+    let m = src.metadata()?;
+    if !m.file_type().is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(to)?;
+    std::io::copy(&mut src, &mut dst)?;
+    std::fs::set_permissions(to, std::fs::Permissions::from_mode(m.permissions().mode() & 0o700))?;
+    Ok(())
+}
+
+/// Verify the acquired copies, the run's and the executable's: never the
+/// files in place, which can change after they are checked.
+pub fn verify_acquired(a: &Acquired) -> Result<Verified, String> {
+    verify_at(&a.dir, &a.executable)
+}
+
+fn verify_at(dir: &Path, executable_copy: &Path) -> Result<Verified, String> {
     let text = std::fs::read_to_string(dir.join(RECORD)).map_err(|e| format!("{} has no readable {RECORD}: {e}", dir.display()))?;
     let record: Value = serde_json::from_str(&text).map_err(|e| format!("{RECORD} is not JSON: {e}"))?;
     if record["schema"] != RECORD_SCHEMA {
@@ -1682,7 +2270,8 @@ pub fn verify(dir: &Path) -> Result<Verified, String> {
     let build = PathBuf::from(record["build"]["dir"].as_str().ok_or("the record names no build")?);
     let exe_sha = record["build"]["executable_sha256"].as_str().ok_or("the record names no executable digest")?;
     let executable = PathBuf::from(record["build"]["executable"].as_str().ok_or("the record names no executable")?);
-    match std::fs::read(&executable) {
+    let executable_copy = executable_copy.to_path_buf();
+    match std::fs::read(&executable_copy) {
         Ok(b) if sha256_hex(&b) == exe_sha => {}
         Ok(_) => return Err(format!("{} is no longer the executable the tests ran: it was rebuilt after the run", executable.display())),
         Err(e) => return Err(format!("the executable the tests ran, {}, cannot be read: {e}", executable.display())),
@@ -1875,7 +2464,7 @@ pub fn verify(dir: &Path) -> Result<Verified, String> {
     if let Some(a) = &approved {
         approved_selection(a, &record, inventory, &executions)?;
     }
-    regenerated(dir, &record, &executable, &regenerate)?;
+    regenerated(dir, &record, &executable_copy, &regenerate)?;
     // which functions own the counters: a run that does not say is not
     // known to own them uniquely
     let ownership = match &record["ownership"] {
@@ -1889,6 +2478,10 @@ pub fn verify(dir: &Path) -> Result<Verified, String> {
         o => Err(o["unread"].as_str().map(str::to_string).unwrap_or_else(|| "the run records no reading of which functions own its counters".into())),
     };
     let diagnostic = (record["tools"]["diagnostic"] != false).then(|| record["tools"]["compiler_version"].as_str().unwrap_or("an unidentified compiler").to_string());
+    // last: every specific refusal of the record and its files comes
+    // first, and the receipt decides only whether a run that holds
+    // together was ever published (I05.1, R5)
+    published(dir, &record)?;
     Ok(Verified {
         run_id,
         plan,
@@ -1900,6 +2493,7 @@ pub fn verify(dir: &Path) -> Result<Verified, String> {
         export_sha256,
         executable,
         executable_sha256: exe_sha.to_string(),
+        executable_copy,
         source_root,
         revision: record["source"]["revision"].as_str().map(str::to_string),
         clean: record["source"]["clean"] == true,
@@ -1915,6 +2509,7 @@ pub fn verify(dir: &Path) -> Result<Verified, String> {
         raw_profiles,
         llvm_profdata: record["tools"]["llvm_profdata"].as_str().map(PathBuf::from),
         compiler_version: record["tools"]["compiler_version"].as_str().map(str::to_string),
+        governing: record["tool_dirs"]["governing"].as_str().map(PathBuf::from),
         executions,
     })
 }
@@ -1948,6 +2543,79 @@ mod tests {
         assert_eq!(one_outcome(skipped, "t"), Ok(("skip", Some("SKIP_RETURN_CODE=77".into()))));
         let two = r#"<testsuite name="s"><testcase name="t" classname="t"/><testcase name="u" classname="u"/></testsuite>"#;
         assert!(one_outcome(two, "t").unwrap_err().contains("2 tests, not one: a CTest fixture"));
+    }
+
+    /// Every compiler of a build is identified, not only the one recorded:
+    /// Apple clang or gcc beside an LLVM clang, or two LLVM releases, make
+    /// its runs diagnostic (self-review of 7acbd0c, P1-1); clang and
+    /// clang++ of one release do not.
+    #[cfg(unix)]
+    #[test]
+    fn every_compiler_of_a_build_is_identified() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let fake = |name: &str, body: &str| {
+            let p = d.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let clang = fake("clang", "echo 'Homebrew clang version 23.1.7'");
+        let clangxx = fake("clang++", "echo 'Homebrew clang version 23.1.7'");
+        let apple = fake("apple", "echo 'Apple clang version 17.0.0 (clang-1700.0.13.5)'");
+        let gcc = fake("gcc", "echo 'gcc (Ubuntu 13.2.0) 13.2.0'");
+        let older = fake("clang-22", "echo 'Homebrew clang version 22.1.0'");
+        assert_eq!(drivers_withheld(std::slice::from_ref(&clang)), None, "one compiler: identify_compiler's question");
+        assert_eq!(drivers_withheld(&[clang.clone(), clangxx.clone()]), None, "clang and clang++ of one release");
+        for (other, says) in [(&apple, "Apple clang"), (&gcc, "not identified as an LLVM clang"), (&older, "2 LLVM releases")] {
+            let why = drivers_withheld(&[clangxx.clone(), other.clone()]).unwrap_or_default();
+            assert!(why.contains(other.as_str()) && why.contains(says) && why.contains("diagnostic"), "{other}: {why}");
+        }
+    }
+
+    /// One release however a distribution decorates it: Ubuntu's clang and
+    /// its LLVM tools agree (self-review of 28ee0f9, P1-A).
+    #[test]
+    fn a_distribution_suffix_is_not_part_of_the_release() {
+        assert_eq!(llvm_version("Ubuntu clang version 14.0.0-1ubuntu1.1").as_deref(), Some("14.0.0"));
+        assert_eq!(llvm_version("Ubuntu LLVM version 14.0.0").as_deref(), Some("14.0.0"));
+        assert_eq!(llvm_version("Homebrew clang version 23.1.7").as_deref(), Some("23.1.7"));
+        assert_eq!(llvm_version("Homebrew LLVM version 23.1.7").as_deref(), Some("23.1.7"));
+        assert_eq!(llvm_version("clang version 18.1.3 (1ubuntu1)").as_deref(), Some("18.1.3"));
+        assert_eq!(llvm_version("clang version 23"), None);
+        assert_eq!(llvm_version("no version here"), None);
+    }
+
+    /// A build that exports no compile commands has every compiler it names
+    /// as its compilers, so a C and a C++ compiler of two toolchains are
+    /// both identified (self-review of 28ee0f9, P2-A).
+    #[test]
+    fn without_compile_commands_every_named_compiler_counts() {
+        let d = tempfile::tempdir().unwrap();
+        let cache = "CMAKE_C_COMPILER:FILEPATH=/opt/l/clang\nCMAKE_CXX_COMPILER:FILEPATH=/usr/bin/clang++\n";
+        assert_eq!(compiler_drivers(cache, d.path()), vec!["/opt/l/clang".to_string(), "/usr/bin/clang++".to_string()]);
+        assert_eq!(compiler_of(cache, d.path()).as_deref(), Some("/opt/l/clang"), "the recorded compiler stays CMAKE_C_COMPILER");
+    }
+
+    /// A compile command's driver is its first word as a shell reads it:
+    /// CMake quotes a compiler path with a space (self-review of 7acbd0c,
+    /// P2-2).
+    #[test]
+    fn a_quoted_compiler_path_is_one_word() {
+        assert_eq!(first_word("\"/opt/tool dir/clang\"    -arch arm64 -c a.c").as_deref(), Some("/opt/tool dir/clang"));
+        assert_eq!(first_word("/opt/tool\\ dir/clang -c a.c").as_deref(), Some("/opt/tool dir/clang"));
+        assert_eq!(first_word("'/opt/x y/clang++' -c a.cpp").as_deref(), Some("/opt/x y/clang++"));
+        assert_eq!(first_word("/usr/bin/cc -c a.c").as_deref(), Some("/usr/bin/cc"));
+        assert_eq!(first_word("   ").as_deref(), None);
+        assert_eq!(first_word(r#""/opt/a\b/clang" -c"#).as_deref(), Some(r"/opt/a\b/clang"), "a backslash before an ordinary character stays in double quotes");
+        assert_eq!(first_word(r#""/opt/a\"b/clang" -c"#).as_deref(), Some(r#"/opt/a"b/clang"#));
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("compile_commands.json"),
+            r#"[{"command":"\"/opt/tool dir/clang\" -c a.c"},{"arguments":["/opt/l/clang++","-c","b.cpp"]},{"command":"\"/opt/tool dir/clang\" -c c.c"}]"#,
+        )
+        .unwrap();
+        assert_eq!(compiler_drivers("", d.path()), vec!["/opt/l/clang++".to_string(), "/opt/tool dir/clang".to_string()]);
     }
 
     #[cfg(unix)]

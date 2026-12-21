@@ -2019,7 +2019,14 @@ fn tool_dir(f: &Fx) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let d = f.root().join("llvm-tools");
     std::fs::create_dir_all(&d).unwrap();
-    for t in ["llvm-profdata", "llvm-cov"] {
+    // every tool the governing directory supplies (Module 08 R5, H5):
+    // ingest reads the run's objects with its llvm-objdump, and on macOS
+    // its dsymutil and llvm-dwarfdump make and read the debug information
+    let mut tools = vec!["llvm-profdata", "llvm-cov", "llvm-objdump"];
+    if cfg!(target_os = "macos") {
+        tools.extend(["dsymutil", "llvm-dwarfdump"]);
+    }
+    for t in tools {
         let p = d.join(t);
         std::fs::write(&p, format!("#!/bin/sh\nexec '{}' \"$@\"\n", f.llvm.join(t).display())).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3060,4 +3067,46 @@ fi
     eprintln!("code={code} marks={marks:?}\n{history}\n{said}");
     assert!(history.contains("property changed"), "prelaunch callback not reached");
     assert!(code != 0 && calls(&log).1 == 0 && marks.is_empty() && !f.root().join("planned").exists());
+}
+
+/// Module 08 H5 (review of 02296f4, P1): a run is read with the LLVM tools it
+/// was approved and collected with. The same directory by another path is
+/// the same tools; any other directory named with `--llvm-bin` is refused
+/// before its reader runs, both directories named, earlier evidence intact.
+#[test]
+fn h5_ingest_reads_a_run_only_with_its_governing_tools() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(f) = fx("h5-reader", |_| {}) else { return };
+    let (code, out) = f.run(&["collect", "--build", "build", "--out", "out", "--config", "butterfly.toml", "--llvm-bin", f.llvm.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}");
+    // 1. omitted: the governing directory
+    let (code, out) = f.ingest("out", "ev.json", &[]);
+    assert_eq!(code, 0, "omitted: {out}");
+    let first = std::fs::read(f.p.join("ev.json")).unwrap();
+    // 2. the governing directory through a symlink: the same tools
+    let link = f.root().join("llvm-link");
+    std::os::unix::fs::symlink(&f.llvm, &link).unwrap();
+    let (code, out) = f.ingest("out", "ev-link.json", &["--llvm-bin", link.to_str().unwrap()]);
+    assert_eq!(code, 0, "symlink: {out}");
+    let (a, b) = (json(&f.p.join("ev.json")), json(&f.p.join("ev-link.json")));
+    for line in [ACTIVE_LINE, SAFE_LINE] {
+        assert_eq!(count(&b, "src/controller.c", line), count(&a, "src/controller.c", line), "symlink: the same result, line {line}");
+    }
+    for t in [A, B] {
+        assert_eq!(reach(&b, t).is_some(), reach(&a, t).is_some(), "symlink: {t} bound alike");
+    }
+    // 3. a foreign directory: refused before its reader runs
+    let foreign = f.root().join("foreign-llvm");
+    std::fs::create_dir_all(&foreign).unwrap();
+    let ran = f.root().join("foreign-ran");
+    for t in ["llvm-profdata", "llvm-cov", "llvm-objdump", "dsymutil", "llvm-dwarfdump"] {
+        let p = foreign.join(t);
+        std::fs::write(&p, format!("#!/bin/sh\necho {t} >> '{}'\nexec '{}' \"$@\"\n", ran.display(), f.llvm.join(t).display())).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (code, out) = f.ingest("out", "ev.json", &["--llvm-bin", foreign.to_str().unwrap()]);
+    assert_eq!(code, 3, "foreign: {out}");
+    assert!(out.contains(&foreign.display().to_string()) && out.contains(&f.llvm.display().to_string()), "foreign: both directories named: {out}");
+    assert!(!ran.exists(), "foreign: a tool of it ran: {}", std::fs::read_to_string(&ran).unwrap_or_default());
+    assert_eq!(std::fs::read(f.p.join("ev.json")).unwrap(), first, "foreign: the earlier evidence is untouched");
 }
