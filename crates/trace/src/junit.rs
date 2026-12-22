@@ -388,6 +388,38 @@ pub(crate) struct Report {
     pub contradiction: Option<String>,
 }
 
+/// What a JUnit report says of each test it holds, read as the trace reads
+/// it, in the spelling of `butterfly-results/1`: `pass`, `fail` or `skip`.
+/// For `butterfly collect`, which records one execution of one test per
+/// report: a report that contradicts itself, reports a test more than once,
+/// or gives an outcome the adapter does not read, is refused. Each outcome
+/// comes with what the report says of it, where it says something: a skip's
+/// reason (CTest's `SKIP_RETURN_CODE=77`), a failure's message.
+pub fn outcomes(xml: &str) -> Result<BTreeMap<String, (&'static str, Option<String>)>, String> {
+    let report = parse(xml)?;
+    if let Some(c) = report.contradiction {
+        return Err(c);
+    }
+    report
+        .tests
+        .into_iter()
+        .map(|(id, t)| {
+            if let Some(c) = t.conflict {
+                return Err(format!("test {id}: {c}"));
+            }
+            match (t.repeats, t.attempts.as_slice()) {
+                (r, [a]) if r <= 1 => match a.verdict {
+                    Verdict::Pass => Ok((id, ("pass", a.message.clone()))),
+                    Verdict::Fail => Ok((id, ("fail", a.message.clone()))),
+                    Verdict::Skip => Ok((id, ("skip", a.message.clone()))),
+                    Verdict::Unread => Err(format!("test {id} has an outcome the JUnit adapter does not read")),
+                },
+                _ => Err(format!("test {id} is reported more than once")),
+            }
+        })
+        .collect()
+}
+
 /// The longest a suite's name is repeated in what is said of it.
 const NAMED: usize = 80;
 

@@ -172,6 +172,7 @@ dependencies = [
  "butterfly-trace",
  "butterfly-view",
  "clap",
+ "libc",
  "serde",
  "serde_json",
  "sha2",
@@ -199,6 +200,7 @@ dependencies = [
  "serde_json",
  "sha1-checked",
  "sha2",
+ "tempfile",
  "toml",
  "yaml-rust2",
 ]

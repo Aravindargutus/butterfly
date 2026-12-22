@@ -146,7 +146,7 @@ pub fn render_judged(
         variant.map(|v| format!(" · variant <b>{}</b>", esc(v))).unwrap_or_default()
     );
     for c in &pv.caveats {
-        let bad = c.starts_with("BASELINE CHANGED") || c.starts_with("EXPLORATORY");
+        let bad = c.starts_with("BASELINE CHANGED") || c.starts_with("EXPLORATORY") || c.starts_with("INCOMPLETE COVERAGE");
         let _ = write!(o, "<div class=\"banner{}\">{}</div>", if bad { " bad" } else { "" }, esc(c));
     }
 
@@ -227,7 +227,7 @@ pub fn render_judged(
         for reason in req_stale {
             let _ = write!(o, "<div class=\"banner bad\">Requirement statements below may be STALE: {}.</div>", esc(reason));
         }
-        if m.rows.is_empty() && m.requirements_without_code.is_empty() {
+        if m.rows.is_empty() && m.requirements_without_code.is_empty() && m.requirements_not_measured.is_empty() {
             let _ = write!(o, "<p class=muted>No requirement tags were found in the sources, and no requirements universe was supplied to ingest.</p>");
         } else {
             if m.per_test_data {
@@ -238,8 +238,15 @@ pub fn render_judged(
                     "<p class=warn>No per-test data in this evidence: coverage below is the <b>aggregate</b>, a proxy that cannot show the requirements-based tests did the covering. Re-ingest with <code>--tests</code> for objective 3/4 evidence.</p>"
                 );
             }
-            if !m.requirements_without_code.is_empty() {
-                let _ = write!(o, "<p>{} requirement(s) in the supplied universe; {} implemented.</p>", m.rows.len() + m.requirements_without_code.len(), m.rows.len());
+            if !m.requirements_without_code.is_empty() || !m.requirements_not_measured.is_empty() {
+                let _ = write!(
+                    o,
+                    "<p>{} requirement(s): {} with measured code, {} not measured, {} with no code.</p>",
+                    m.rows.len() + m.requirements_not_measured.len() + m.requirements_without_code.len(),
+                    m.rows.len(),
+                    m.requirements_not_measured.len(),
+                    m.requirements_without_code.len()
+                );
             }
             // Where the statements came from, by digest. Text shown without
             // a baseline is text a reviewer cannot check against the document
@@ -291,8 +298,24 @@ pub fn render_judged(
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
-                let cls = if r.lines_covered == r.lines_total { "ok" } else { "bad" };
-                let _ = write!(o, "<tr><td><code>{}</code></td><td>{fns}</td><td>{tests}</td><td class={cls}>{}/{}</td></tr>", esc(&r.requirement), r.lines_covered, r.lines_total);
+                // part of its code left out of the measurement: the count is
+                // of the part measured, never the whole (review of a147880)
+                let partly = m.requirements_partly_measured.contains(&r.requirement);
+                let cls = if partly {
+                    "muted"
+                } else if r.lines_covered == r.lines_total {
+                    "ok"
+                } else {
+                    "bad"
+                };
+                let part = if partly { " — part not measured (see the provenance caveats)" } else { "" };
+                let _ = write!(
+                    o,
+                    "<tr><td><code>{}</code></td><td>{fns}</td><td>{tests}</td><td class={cls}>{}/{}{part}</td></tr>",
+                    esc(&r.requirement),
+                    r.lines_covered,
+                    r.lines_total
+                );
                 // The statement itself, on its own row. A reviewer checking a
                 // traceability argument should not have to hold an ID in mind
                 // and go looking for what it says.
@@ -309,6 +332,20 @@ pub fn render_judged(
                         notes.push_str(" <span class=warn-tag>no statement recorded</span>");
                     }
                     let _ = write!(o, "<tr class=reqtext><td></td><td colspan=3>{}{notes}{}</td></tr>", esc(&t.text), quoted_from(reqs, t));
+                }
+            }
+            // tagged where the measurement left a function out: not
+            // measured, never a definite miss (review of 9b767ed, P1)
+            for r in &m.requirements_not_measured {
+                let _ = write!(
+                    o,
+                    "<tr><td><code>{}</code></td><td colspan=3><b class=muted>not measured — tagged in a source whose function the measurement left out (see the provenance caveats)</b></td></tr>",
+                    esc(r)
+                );
+                if let Some(t) = reqs.and_then(|q| q.get(r)) {
+                    if !t.text.is_empty() {
+                        let _ = write!(o, "<tr class=reqtext><td></td><td colspan=3>{}{}</td></tr>", esc(&t.text), quoted_from(reqs, t));
+                    }
                 }
             }
             for r in &m.requirements_without_code {
@@ -335,7 +372,13 @@ pub fn render_judged(
             // the two sets differ, in both directions, without diffing them
             // by hand.
             if let Some(q) = reqs {
-                let named: std::collections::BTreeSet<&str> = m.rows.iter().map(|r| r.requirement.as_str()).chain(m.requirements_without_code.iter().map(String::as_str)).collect();
+                let named: std::collections::BTreeSet<&str> = m
+                    .rows
+                    .iter()
+                    .map(|r| r.requirement.as_str())
+                    .chain(m.requirements_without_code.iter().map(String::as_str))
+                    .chain(m.requirements_not_measured.iter().map(String::as_str))
+                    .collect();
                 let orphans: Vec<&str> = q.entries.iter().map(|e| e.id.as_str()).filter(|id| !named.contains(id)).collect();
                 if !orphans.is_empty() {
                     let shown = orphans.iter().take(20).map(|id| format!("<code>{}</code>", esc(id))).collect::<Vec<_>>().join(", ");

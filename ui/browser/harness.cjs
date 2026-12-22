@@ -39,8 +39,34 @@ function scratch(tag) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `butterfly-browser-${tag}-`));
 }
 
+/// The example's tests, collected by `butterfly collect` into `dir/run`:
+/// each test of its built `build/tests-instr` run on its own through a CTest
+/// project, the example's own CMakeLists.txt (as crates/testsupport
+/// `collect_c_per_test`). Only a collected run gives per-test reach; an
+/// export carrying a test's name gives none. Returns the run folder and its run id, or a skip.
+function collect(src, dir) {
+  const info = fs.readFileSync(path.join(src, 'build/build-info.txt'), 'utf8');
+  const field = k => (info.split('\n').find(l => l.startsWith(k)) || '').slice(k.length);
+  if (spawnSync('cmake', ['--version']).status !== 0) return {skip: 'cmake is not installed (butterfly collect runs the tests through CTest)'};
+  // the example's own CMakeLists.txt registers each test of its built
+  // build/tests-instr; configured out of the tree, the run records the
+  // example's root as its source root, the one ingest --source-root names,
+  // and the commit of the checkout the example is in
+  const build = path.join(dir, 'ctest-build');
+  // it compiles nothing: it names the compiler that built the tests, for
+  // collect to identify (a run whose compiler is not identified earns no
+  // credit)
+  let r = spawnSync('cmake', ['-S', src, '-B', build, `-DCMAKE_C_COMPILER=${field('compiler_instr_path=')}`], {encoding: 'utf8'});
+  if (r.status !== 0) throw new Error(`cmake failed: ${r.stderr}`);
+  const run = path.join(dir, 'run');
+  r = spawnSync(BIN, ['collect', '--build', build, '--out', run, '--llvm-bin', field('llvm_bin=')], {encoding: 'utf8'});
+  if (r.status !== 0) throw new Error(`collect failed: ${r.stderr || r.stdout}`);
+  return {run, runId: JSON.parse(fs.readFileSync(path.join(run, 'run-record.json'), 'utf8')).run_id};
+}
+
 /// Ingest one example into a fresh evidence file, with its requirements
-/// sidecar when the example has an `llr.yaml`.
+/// sidecar when the example has an `llr.yaml`. An example with per-test
+/// coverage has its tests collected first, and ingested with `--run`.
 function ingest(example, dir) {
   const src = path.join(ROOT, 'examples', example);
   if (!fs.existsSync(path.join(src, 'build/coverage.json'))) {
@@ -48,8 +74,16 @@ function ingest(example, dir) {
   }
   const evidence = path.join(dir, 'evidence.json');
   const args = ['ingest', path.join(src, 'build'), '--source-root', src, '-o', evidence];
-  const tests = path.join(src, 'build/tests');
-  if (fs.existsSync(tests)) args.push('--tests', tests);
+  let runId = null;
+  if (fs.existsSync(path.join(src, 'build/tests'))) {
+    const c = collect(src, dir);
+    if (c.skip) return c;
+    // the run gives the coverage and the one executable its tests ran: the
+    // build folder, with its other images, is not given as well
+    args.splice(1, 1);
+    args.push('--run', c.run);
+    runId = c.runId;
+  }
   let r = spawnSync(BIN, args, {encoding: 'utf8'});
   if (r.status !== 0) throw new Error(`ingest failed: ${r.stderr || r.stdout}`);
 
@@ -58,7 +92,7 @@ function ingest(example, dir) {
     r = spawnSync(BIN, ['requirements', llr, '-o', path.join(dir, 'requirements.json')], {encoding: 'utf8'});
     if (r.status !== 0) throw new Error(`requirements failed: ${r.stderr || r.stdout}`);
   }
-  return {evidence};
+  return {evidence, runId};
 }
 
 /// Start `butterfly serve` and wait for it to answer a request.

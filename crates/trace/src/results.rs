@@ -364,6 +364,12 @@ struct Build {
     executable_sha256: String,
     #[serde(default)]
     revision: Option<String>,
+    /// Why the run that wrote it can be credited with nothing (`butterfly
+    /// collect`'s `credit.withheld`): a result of it is then bound to no
+    /// build, whatever evidence it is read beside (review of d099efa,
+    /// P1-B).
+    #[serde(default)]
+    withheld: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -427,7 +433,7 @@ fn generic_run(input: &str, text: &str, ev: Option<&Evidence>) -> Result<Run, St
     let case_versions = header.case_versions.checked("case_versions")?;
 
     // every build the file names, each compared with the evidence once
-    let mut builds: BTreeMap<(String, Option<String>), usize> = BTreeMap::new();
+    let mut builds: BTreeMap<(String, Option<String>, Vec<String>), usize> = BTreeMap::new();
     let mut why_unbound: Vec<Option<String>> = Vec::new();
     let mut told: BTreeMap<String, Told> = BTreeMap::new();
     for (n, l) in lines {
@@ -466,11 +472,14 @@ fn generic_run(input: &str, text: &str, ev: Option<&Evidence>) -> Result<Run, St
             ("error", None) => Some("error".to_string()),
             (_, m) => m,
         };
-        let key = (build.executable_sha256, build.revision);
+        let key = (build.executable_sha256, build.revision, build.withheld);
         let build = match builds.get(&key) {
             Some(&i) => i,
             None => {
-                why_unbound.push(unbound(&key.0, key.1.as_deref(), ev));
+                why_unbound.push(match key.2.is_empty() {
+                    true => unbound(&key.0, key.1.as_deref(), ev),
+                    false => Some(format!("the run that wrote it is credited with nothing: {}", key.2.join("; "))),
+                });
                 builds.insert(key, why_unbound.len() - 1);
                 why_unbound.len() - 1
             }
@@ -1651,5 +1660,19 @@ mod tests {
         assert!(e.contains("TC-1 is written twice"), "{e}");
         // a byte-order mark is not content
         assert!(generic_run("f", &format!("\u{feff}{}", header("{}")), None).is_ok());
+    }
+
+    /// COL-02 negative control (Module 04 V1, F4): a run with trace not
+    /// selected omits both version keys, which reads as no versions; an
+    /// explicit null in their place is not that and is refused, as is a
+    /// non-object.
+    #[test]
+    fn explicit_null_versions_are_refused() {
+        let line = |rest: &str| format!("{{\"schema\":\"{RESULTS_SCHEMA}\",\"run_id\":\"r\"{rest}}}");
+        assert!(generic_run("f", &line(""), None).is_ok(), "both keys absent");
+        assert!(generic_run("f", &line(",\"case_versions\":{},\"procedure_versions\":{}"), None).is_ok(), "two empty maps");
+        for bad in [",\"case_versions\":null", ",\"procedure_versions\":null", ",\"case_versions\":[]"] {
+            assert!(generic_run("f", &line(bad), None).is_err(), "{bad}");
+        }
     }
 }

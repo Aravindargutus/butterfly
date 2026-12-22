@@ -26,9 +26,24 @@ fn evidence() -> Option<Evidence> {
     o.source_root = Some(root.clone());
     let mut tests: Vec<PathBuf> = std::fs::read_dir(root.join("build/tests")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
     tests.sort();
+    // each export linked to its execution, as `ingest --run` links a
+    // collected run's: only a linked run gives per-test reach
+    o.test_links = tests.iter().enumerate().map(|(i, p)| linked(i, p)).collect();
     o.tests = tests;
     o.requirements_list = Some(root.join("requirements.txt"));
     Some(butterfly_ingest::ingest(&o).expect("ingest"))
+}
+
+/// The link `ingest --run` gives execution `i` of a collected run.
+fn linked(i: usize, export: &std::path::Path) -> Option<butterfly_model::ExecutionLink> {
+    Some(butterfly_model::ExecutionLink {
+        adapter: "generic".into(),
+        run: "run-1".into(),
+        execution: format!("e{}", i + 1),
+        test: export.file_stem().unwrap().to_string_lossy().into_owned(),
+        results_sha256: "0".repeat(64),
+        export_sha256: "0".repeat(64),
+    })
 }
 
 fn func(ev: &Evidence, name: &str) -> usize {

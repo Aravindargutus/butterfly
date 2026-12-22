@@ -226,6 +226,19 @@ fn from_sidecar(s: &str) -> String {
     format!("{t:?}")
 }
 
+/// Which project snapshot check [`currency_with`] runs (V1 support rule).
+#[derive(Debug, Clone, Copy)]
+pub enum Snapshot<'a> {
+    /// Every recorded source read where it is.
+    Unbounded,
+    /// Only sources inside this approved folder are read; the others are
+    /// not checked, and earn no credit (the viewer, #248).
+    Within(&'a Path),
+    /// Not checked here: the caller has already decided, and asks for the
+    /// previous results to label them historical.
+    Skip,
+}
+
 /// §9.3: the one check every consumer makes before using `side`, against
 /// the evidence it is about to be used with (read from `evidence_path`:
 /// `evidence_text` as read, `ev` as parsed), the variant that evidence
@@ -233,9 +246,37 @@ fn from_sidecar(s: &str) -> String {
 /// `cfg` as it is now, `profile` as chosen. Nothing the sidecar says chooses
 /// any of them: its recorded digests and profile are only compared. `tool`
 /// names this Butterfly.
+/// The project is part of it: see [`currency_with`].
 #[allow(clippy::too_many_arguments)]
 pub fn currency(side: &Sidecar, cfg: &Config, profile: Profile, evidence_path: &Path, evidence_text: &str, ev: &Evidence, variant: Option<&str>, tool: &str) -> Currency {
+    currency_with(side, cfg, profile, evidence_path, evidence_text, ev, variant, tool, Snapshot::Unbounded)
+}
+
+/// Is the sidecar current? Every binding is checked again, and the
+/// evidence must still be a snapshot of the project: one source the
+/// evidence measured that has changed since makes nothing current (V1
+/// support rule, review of 1eee29a: one decision for every consumer).
+#[allow(clippy::too_many_arguments)]
+pub fn currency_with(
+    side: &Sidecar,
+    cfg: &Config,
+    profile: Profile,
+    evidence_path: &Path,
+    evidence_text: &str,
+    ev: &Evidence,
+    variant: Option<&str>,
+    tool: &str,
+    snapshot: Snapshot,
+) -> Currency {
     let mut reasons = Vec::new();
+    let changed = match snapshot {
+        Snapshot::Unbounded => butterfly_model::claimcheck::snapshot_within(ev, None),
+        Snapshot::Within(a) => butterfly_model::claimcheck::snapshot_within(ev, Some(a)),
+        Snapshot::Skip => Vec::new(),
+    };
+    for c in changed {
+        reasons.push(format!("project changes detected: {c}; rebuild and rerun your tests to refresh the evidence"));
+    }
     let then = &side.binding;
     let now = evidence_binding(evidence_path, evidence_text, ev, variant);
 

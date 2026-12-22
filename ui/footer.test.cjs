@@ -38,6 +38,8 @@ const PROJECTED = "Object-code coverage is PROJECTED from source-level coverage 
 const INSTRUMENTED = 'Source coverage comes from an instrumented build; the object code shown is the non-instrumented build of the same sources.';
 const BASELINE = 'BASELINE CHANGED (4.4.2.c): compiler changed from clang 17 to clang 18. Coverage and source-to-object analyses done against the baseline may no longer be valid.';
 const EXPLORATORY = 'EXPLORATORY BUILD: variant `O2` was compiled by `butterfly build`, not by the configuration-controlled build. Use it to understand the optimiser; it is not certification evidence.';
+// crates/cli/src/main.rs: a run with an execution whose reach is not measured
+const INCOMPLETE = 'INCOMPLETE COVERAGE: in run r1, e2 (rejects_invalid_reading) left no whole profile (a process that ended by exec or a signal leaves an empty one), so what each reached is not measured and no test\'s reach is taken from it; counters it did write count toward this coverage. A zero count here is not proof that a line was not executed.';
 const TRACE = { format: 'qemu-exec', source: 'build/trace.log', caveats: [] };
 
 // The pure function under test, called with plain JSON so nothing from one
@@ -151,7 +153,7 @@ test('the sentence ingest writes is the sentence the footer falls back to', () =
 test('a changed baseline or an exploratory build leads the footer in every mode', () => {
   for (const mode of ['plain', 'projected', 'measured']) {
     for (const trace of [null, TRACE]) {
-      for (const [caveat, lead] of [[BASELINE, 'Baseline changed'], [EXPLORATORY, 'Exploratory build']]) {
+      for (const [caveat, lead] of [[BASELINE, 'Baseline changed'], [EXPLORATORY, 'Exploratory build'], [INCOMPLETE, 'Incomplete coverage']]) {
         const ps = parts(mode, trace, [caveat, PROJECTED, INSTRUMENTED]);
         assert.deepEqual(serious(ps), [{ lead, text: caveat, serious: true }], `${mode}: ${lead}`);
         assert.equal(ps[0].serious, true, 'the serious caveat comes first');

@@ -23,7 +23,7 @@ fn evidence() -> Evidence {
     ev.files[0].function_ids = vec![0, 1];
     let mut lines = BTreeMap::new();
     lines.insert(0usize, vec![(1u32, 1u32)]);
-    ev.tests = vec![TestRun { id: 0, name: "t_one".into(), path: "t_one.json".into(), functions: vec![0], lines }];
+    ev.tests = vec![TestRun { id: 0, name: "t_one".into(), path: "t_one.json".into(), functions: vec![0], lines, execution: linked("t_one") }];
     ev
 }
 
@@ -181,12 +181,30 @@ fn matching_is_exact_and_a_near_miss_does_not_pass() {
     assert!(r.agreed.is_empty());
 }
 
-/// The document's path may be longer than the evidence's display path, which
-/// is the ordinary case: `src/limits.c` against `limits.c`.
+/// A claimed path is read from the source root the analysis recorded:
+/// `src/demo.c` names /src/demo.c from the root `/`. With no root
+/// recorded, a file shown by its name alone (`demo.c`) fits `/src` and `/`
+/// alike, and the claim names /src/demo.c under one and nothing under the
+/// other: no root is established, so it is not checked (`root-unavailable`,
+/// draft 4.1 L), neither credited nor a definite miss guessed from one
+/// root (review of a96be5b, P1-3). The working copy's top directory picks
+/// no root either (implementation reviews of e7825d3 and 96035c4).
 #[test]
 fn a_longer_claim_path_still_matches_on_whole_components() {
-    let r = compare_own(&evidence(), &reqs(vec![req("REQ-1", "implemented", &["src/demo.c::reached"], &[])]));
+    let claim = || reqs(vec![req("REQ-1", "implemented", &["src/demo.c::reached"], &[])]);
+    let mut ev = evidence();
+    ev.provenance.source_root = Some("/".into());
+    let r = compare_own(&ev, &claim());
     assert!(r.is_empty(), "{:#?}", r.disagreements);
+    let unplaced = |r: &butterfly_model::claimcheck::Report| {
+        r.agreed.is_empty() && r.disagreements.is_empty() && r.not_checked.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>() == ["root-unavailable"]
+    };
+    let r = compare_own(&evidence(), &claim());
+    assert!(unplaced(&r), "{r:#?}");
+    let mut ev = evidence();
+    ev.provenance.source_revision = Some(butterfly_model::revision::SourceRevision { root: Some("/".into()), ..Default::default() });
+    let r = compare_own(&ev, &claim());
+    assert!(unplaced(&r), "{r:#?}");
 }
 
 /// Without per-test data a test claim cannot be checked, and inventing a
@@ -215,7 +233,7 @@ fn a_test_that_enters_the_function_but_misses_the_tagged_line_is_not_verificatio
     // the test enters the function, but only reaches line 1
     let mut lines = BTreeMap::new();
     lines.insert(0usize, vec![(1u32, 1u32)]);
-    ev.tests = vec![TestRun { id: 0, name: "t".into(), path: "t.json".into(), functions: vec![0], lines }];
+    ev.tests = vec![TestRun { id: 0, name: "t".into(), path: "t.json".into(), functions: vec![0], lines, execution: linked("t") }];
     ev.functions[0].tests = vec![0];
 
     let r = compare_own(&ev, &reqs(vec![req("REQ-LINE", "implemented", &["demo.c::two_liner"], &["tests.c::t"])]));
@@ -233,7 +251,7 @@ fn a_test_that_executes_the_tagged_line_does_verify_it() {
     ev.files[0].function_ids = vec![0];
     let mut lines = BTreeMap::new();
     lines.insert(0usize, vec![(2u32, 2u32)]); // reaches line 2
-    ev.tests = vec![TestRun { id: 0, name: "t".into(), path: "t.json".into(), functions: vec![0], lines }];
+    ev.tests = vec![TestRun { id: 0, name: "t".into(), path: "t.json".into(), functions: vec![0], lines, execution: linked("t") }];
     ev.functions[0].tests = vec![0];
 
     let r = compare_own(&ev, &reqs(vec![req("REQ-LINE", "implemented", &["demo.c::two_liner"], &["tests.c::t"])]));
@@ -308,8 +326,36 @@ fn a_test_claim_that_could_not_be_checked_is_not_agreement() {
     assert_eq!(r.not_checked[0].kind, "no-per-test-data");
     assert_eq!(r.not_checked[0].requirement, "REQ-1");
     assert_eq!(r.not_checked[0].claimed, "tests.c::t_one", "the claim is echoed in the document's own words");
-    assert!(r.not_checked[0].reason.contains("--tests"), "and the reason names what would let it be checked: {}", r.not_checked[0].reason);
+    assert!(
+        r.not_checked[0].reason.contains("butterfly collect") && r.not_checked[0].reason.contains("--run"),
+        "and the reason names what would let it be checked: {}",
+        r.not_checked[0].reason
+    );
     assert_eq!(r.not_checked_requirements(), ["REQ-1"]);
+}
+
+/// A test run that only carries a test's name -- a `--tests` export -- is
+/// not linked to the execution it was measured from: an exchanged or
+/// foreign export would answer for the wrong test. It answers no test
+/// claim, either way: the claim is not checked, never agreed, and never
+/// disagreed with on its strength (BF-SETUP-070).
+#[test]
+fn a_test_run_that_only_carries_a_name_answers_no_test_claim() {
+    for reached in [true, false] {
+        let mut ev = evidence();
+        ev.tests[0].execution = None;
+        if !reached {
+            ev.tests[0].lines.clear();
+        }
+        let r = compare_own(&ev, &reqs(vec![req("REQ-1", "implemented", &["demo.c::reached"], &["tests.c::t_one"])]));
+        assert!(r.is_empty(), "no disagreement from an unlinked run: {:#?}", r.disagreements);
+        assert!(r.agreed.is_empty(), "and no agreement: {:?}", r.agreed);
+        assert_eq!(r.not_checked.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>(), ["no-per-test-data"]);
+    }
+    // linked, the same run answers it
+    let ev = evidence();
+    let r = compare_own(&ev, &reqs(vec![req("REQ-1", "implemented", &["demo.c::reached"], &["tests.c::t_one"])]));
+    assert_eq!(r.agreed, ["REQ-1"]);
 }
 
 /// The code half of the same requirement really was checked and really did
@@ -380,4 +426,75 @@ fn the_json_report_distinguishes_checked_agreement_from_an_unchecked_claim() {
     // and a report written before the field existed still loads
     let old: butterfly_model::claimcheck::Report = serde_json::from_str(r#"{"disagreements":[],"agreed":["X"],"unclaimed":[]}"#).expect("older reports still deserialise");
     assert!(old.not_checked.is_empty());
+}
+
+/// The link `ingest --run` (or a Monarch run's own profile) gives a test
+/// run: only a linked run says what its test reached.
+fn linked(test: &str) -> Option<butterfly_model::ExecutionLink> {
+    Some(butterfly_model::ExecutionLink {
+        adapter: "generic".into(),
+        run: "run-1".into(),
+        execution: "e1".into(),
+        test: test.into(),
+        results_sha256: "0".repeat(64),
+        export_sha256: "0".repeat(64),
+    })
+}
+
+/// Ownership contract draft 4.1, CFG-29: the source root the evidence
+/// records decides the longer claim. /src/demo.c is shown shortened as
+/// `demo.c`; from the recorded root `/`, `src/demo.c` is that file.
+#[test]
+fn o16_cfg29_a_recorded_root_decides_a_longer_claim() {
+    let mut ev = evidence();
+    ev.provenance.source_root = Some("/".into());
+    let r = compare_own(&ev, &reqs(vec![req("REQ-1", "implemented", &["src/demo.c::reached"], &[])]));
+    assert!(r.is_empty() && r.not_checked.is_empty(), "{:#?} {:#?}", r.disagreements, r.not_checked);
+    assert_eq!(r.agreed, ["REQ-1"]);
+}
+
+/// CFG-30: no recorded root, but every analysed file's label is its whole
+/// path from one root (`src/demo.c` at /src/demo.c): that identity decides,
+/// and a working copy recorded elsewhere is never a fallback for it.
+#[test]
+fn o16_cfg30_a_recorded_relative_identity_decides_without_a_root() {
+    let mut ev = evidence();
+    ev.files[0].display = "src/demo.c".into();
+    ev.provenance.source_revision = Some(butterfly_model::revision::SourceRevision { root: Some("/src".into()), ..Default::default() });
+    let r = compare_own(&ev, &reqs(vec![req("REQ-1", "implemented", &["src/demo.c::reached"], &[])]));
+    assert!(r.is_empty() && r.not_checked.is_empty(), "{:#?} {:#?}", r.disagreements, r.not_checked);
+    assert_eq!(r.agreed, ["REQ-1"]);
+}
+
+/// Review of 310aa793: a relative source says where it is only from a saved
+/// root. Older evidence that saved none earns no credit, even when an
+/// absolute file beside it would let a root be inferred; with the root
+/// saved, the same unchanged project is current.
+#[test]
+fn a_relative_source_without_a_saved_root_earns_no_credit_beside_an_absolute_one() {
+    use sha2::{Digest, Sha256};
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("c")).unwrap();
+    let mut ev = evidence();
+    let mut files = Vec::new();
+    for (i, (name, text)) in [("c/main.c", "int main(void) { return 0; }"), ("c/sensor.c", "int limit(int x) { return x; }")].into_iter().enumerate() {
+        std::fs::write(root.join(name), format!("{text}\n")).unwrap();
+        let mut f = ev.files[0].clone();
+        f.id = i;
+        f.display = name.into();
+        f.text = vec![text.into()];
+        f.sha256 = format!("{:x}", Sha256::digest(format!("{text}\n").as_bytes()));
+        files.push(f);
+    }
+    for (abs, rel) in [(0, 1), (1, 0)] {
+        files[abs].path = root.join(&files[abs].display).display().to_string();
+        files[rel].path = files[rel].display.clone();
+        ev.files = files.clone();
+        ev.provenance.source_root = None;
+        let changed = butterfly_model::claimcheck::snapshot_within(&ev, None);
+        assert!(changed.len() == 1 && changed[0].how.contains("relative") && changed[0].how.contains("ingest again"), "{changed:?}");
+        ev.provenance.source_root = Some(root.display().to_string());
+        assert_eq!(butterfly_model::claimcheck::snapshot_within(&ev, None), vec![], "root saved and project unchanged");
+    }
 }

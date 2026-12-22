@@ -132,7 +132,7 @@ fn m07_paths_match_exactly_and_coverage_does_not_bypass_the_file_check() {
     e.functions[0].tests = vec![0];
     let mut lines = std::collections::BTreeMap::new();
     lines.insert(0usize, vec![(1u32, 3u32)]);
-    e.tests = vec![butterfly_model::TestRun { id: 0, name: "lim::clamp".into(), path: "clamp.json".into(), functions: vec![0], lines }];
+    e.tests = vec![butterfly_model::TestRun { id: 0, name: "lim::clamp".into(), path: "clamp.json".into(), functions: vec![0], lines, execution: linked("lim::clamp") }];
     let r = compare(&e, &claiming(&["tests/wrong.rs::lim::clamp"]));
     assert!(r.agreed.is_empty(), "{r:?}");
     assert_eq!(r.not_checked.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>(), ["monarch-file-unverified"], "{r:?}");
@@ -148,7 +148,14 @@ fn m08_an_unverified_claim_is_not_judged_by_coverage_either() {
     let run: &[(&str, &[&str], TestStatus)] = &[("lim::clamp", &["LLR-0"], TestStatus::Pass)];
     let mut e = evidence(run, true);
     // the coverage run of that name reached nothing of f0
-    e.tests = vec![butterfly_model::TestRun { id: 0, name: "lim::clamp".into(), path: "clamp.json".into(), functions: vec![], lines: Default::default() }];
+    e.tests = vec![butterfly_model::TestRun {
+        id: 0,
+        name: "lim::clamp".into(),
+        path: "clamp.json".into(),
+        functions: vec![],
+        lines: Default::default(),
+        execution: linked("lim::clamp"),
+    }];
     let r = compare(&e, &claiming(&["tests/wrong.rs::lim::clamp"]));
     assert!(r.disagreements.is_empty() && r.agreed.is_empty(), "{r:?}");
     assert_eq!(r.not_checked.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>(), ["monarch-file-unverified"], "{r:?}");
@@ -165,7 +172,14 @@ fn m08_an_unverified_claim_is_not_judged_by_coverage_either() {
 fn m09_a_namespaced_identity_is_judged_by_its_own_coverage() {
     let run: &[(&str, &[&str], TestStatus)] = &[("suite::t_clamp", &["LLR-0"], TestStatus::Pass)];
     let mut e = evidence(run, true);
-    e.tests = vec![butterfly_model::TestRun { id: 0, name: "suite::t_clamp".into(), path: "t.json".into(), functions: vec![], lines: Default::default() }];
+    e.tests = vec![butterfly_model::TestRun {
+        id: 0,
+        name: "suite::t_clamp".into(),
+        path: "t.json".into(),
+        functions: vec![],
+        lines: Default::default(),
+        execution: linked("suite::t_clamp"),
+    }];
     for claim in ["suite::t_clamp", "tests/t.rs::suite::t_clamp"] {
         let r = compare(&e, &claiming(&[claim]));
         assert!(r.agreed.is_empty(), "{claim}: {r:?}");
@@ -184,7 +198,7 @@ fn m10_a_test_monarch_did_not_execute_is_never_credited_as_another() {
     let mut lines = std::collections::BTreeMap::new();
     lines.insert(0usize, vec![(1u32, 3u32)]);
     e.functions[0].tests = vec![0];
-    e.tests = vec![butterfly_model::TestRun { id: 0, name: "t_clamp".into(), path: "t.json".into(), functions: vec![0], lines }];
+    e.tests = vec![butterfly_model::TestRun { id: 0, name: "t_clamp".into(), path: "t.json".into(), functions: vec![0], lines, execution: linked("t_clamp") }];
     let r = compare(&e, &claiming(&["t_clamp", "suite::t_clamp"]));
     assert!(r.agreed.is_empty(), "{r:?}");
     assert!(kinds(&r).contains(&"test-not-in-run"), "{r:?}");
@@ -199,7 +213,7 @@ fn m10_a_test_monarch_did_not_execute_is_never_credited_as_another() {
 fn m11_a_test_monarch_did_not_run_is_reported_whatever_coverage_shares_its_name() {
     let mut e = evidence(&[("t::ran", &["LLR-0"], TestStatus::Pass)], true);
     let lines: std::collections::BTreeMap<usize, Vec<(u32, u32)>> = [(0usize, vec![(1u32, 3u32)])].into_iter().collect();
-    e.tests = vec![butterfly_model::TestRun { id: 0, name: "skipped".into(), path: "skipped.json".into(), functions: vec![0], lines }];
+    e.tests = vec![butterfly_model::TestRun { id: 0, name: "skipped".into(), path: "skipped.json".into(), functions: vec![0], lines, execution: linked("skipped") }];
     let r = compare(&e, &claiming(&["t::skipped"]));
     assert!(kinds(&r).contains(&"test-not-in-run"), "{r:?}");
     assert!(r.agreed.is_empty(), "not agreed: {r:?}");
@@ -237,7 +251,7 @@ fn m13_a_passing_test_without_attributed_coverage_is_not_agreement() {
         tr.tests[1].status = status;
         let lines: std::collections::BTreeMap<usize, Vec<(u32, u32)>> = [(0usize, vec![(1u32, 3u32)])].into_iter().collect();
         e.functions[0].tests = vec![0];
-        e.tests = vec![butterfly_model::TestRun { id: 0, name: "t::covered".into(), path: "covered.json".into(), functions: vec![0], lines }];
+        e.tests = vec![butterfly_model::TestRun { id: 0, name: "t::covered".into(), path: "covered.json".into(), functions: vec![0], lines, execution: linked("t::covered") }];
         e
     };
     let absent = Some(TestCoverage { in_aggregate: false, eligible: false, reason: Some("absent".into()), test_run: None });
@@ -303,4 +317,17 @@ fn m14_no_attributed_test_at_all_is_not_agreement_either() {
     let r = compare(&evidence(run, true), &claiming(&["t::forks"]));
     assert!(r.disagreements.is_empty() && r.not_checked.is_empty(), "{r:?}");
     assert_eq!(r.agreed, vec!["LLR-0"]);
+}
+
+/// The link `ingest --run` (or a Monarch run's own profile) gives a test
+/// run: only a linked run says what its test reached.
+fn linked(test: &str) -> Option<butterfly_model::ExecutionLink> {
+    Some(butterfly_model::ExecutionLink {
+        adapter: "generic".into(),
+        run: "run-1".into(),
+        execution: "e1".into(),
+        test: test.into(),
+        results_sha256: "0".repeat(64),
+        export_sha256: "0".repeat(64),
+    })
 }

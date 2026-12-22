@@ -139,6 +139,30 @@ jobs:
       - name: Subversion
         run: sudo apt-get install -y -q subversion
 
+      # bubblewrap keeps a prepared build from writing into the checkout or
+      # the analysis build, and `butterfly prepare` refuses without it;
+      # Ninja for the generator rows (Module 03 matrix U4). The bwrap line
+      # shows the sandbox runs on this runner, so a prepare test cannot
+      # skip or fail for want of it unseen.
+      # Ubuntu 24.04's AppArmor lets only programs it names create an
+      # unprivileged user namespace, and bwrap is not one of them, so the
+      # sandbox stops at "setting up uid map: Permission denied" until the
+      # profile the README's Prerequisites give is loaded. The probe
+      # must fail the step if the sandbox does not run: as `a && b` it was
+      # exempt from `set -e`, and every prepare test failed instead.
+      - name: Bubblewrap and Ninja
+        run: |
+          sudo apt-get install -y -q bubblewrap ninja-build
+          # the README's own Prerequisites step, so CI proves what a
+          # customer is told to do
+          if [ -d /etc/apparmor.d ]; then
+            printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '  include if exists <local/bwrap>' '}' | sudo tee /etc/apparmor.d/bwrap >/dev/null
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          fi
+          bwrap --ro-bind / / --dev /dev --proc /proc true
+          echo "bwrap runs"
+          ninja --version
+
       # Report the tools the builds will actually use. The profdata must be
       # the one paired with this clang: printing a different one is how a
       # version skew stayed invisible in the log until the merge failed.

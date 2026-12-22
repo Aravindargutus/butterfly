@@ -30,8 +30,11 @@ fn the_fixtures_wrong_test_claim_is_caught_and_exits_three() {
 
     let (c, _, e) = bf(&["requirements", r.join("llr.yaml").to_str().unwrap(), "-o", req.to_str().unwrap()]);
     assert_eq!(c, Some(0), "{e}");
-    let (c, _, e) =
-        bf(&["ingest", r.join("build").to_str().unwrap(), "--source-root", r.to_str().unwrap(), "--tests", r.join("build/tests").to_str().unwrap(), "-o", ev.to_str().unwrap()]);
+    // per-test reach comes only from a collected run (BF-SETUP-070)
+    let Some(run) = butterfly_testsupport::collect_c_per_test(env!("CARGO_BIN_EXE_butterfly").as_ref(), &r, &d) else { return };
+    // the run gives the coverage and the one executable its tests ran: the
+    // build directory, with its other images, is not given as well
+    let (c, _, e) = bf(&["ingest", "--source-root", r.to_str().unwrap(), "--run", run.to_str().unwrap(), "-o", ev.to_str().unwrap()]);
     assert_eq!(c, Some(0), "{e}");
 
     let (code, _, err) = bf(&["claims", ev.to_str().unwrap(), "--requirements", req.to_str().unwrap()]);

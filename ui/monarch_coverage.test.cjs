@@ -83,3 +83,24 @@ test('a hit on a line another function shares is the requirement\'s only where i
   // g claims the line for R1 too: a hit by either is the requirement's
   assert.match(said([0, 1], true), /reached 1 of 1 line\(s\) this requirement claims$/);
 });
+
+// Ownership contract draft 3, O-15: the panel reads the same not-measured
+// state as the report. Part of the requirement's code left out of the
+// measurement: never shown complete. All of it left out: said not measured,
+// never "no code here claims this requirement".
+const withheld = (e, reqs) => ({ ...e, provenance: { unmeasuredFunctions: [{ name: 'sensor.c:limit', files: ['a/sensor.c'], ownersKnown: true, requirements: reqs, reason: 'two functions share one profile name' }] } });
+
+test('a requirement part of whose code was left out of the measurement is never shown complete', () => {
+  const run = setup(withheld(ev([{ id: 0, name: 't', functions: [0], lines: { 0: [[1, 5]] } }]), ['R1']));
+  const t = tag(run, 'R1', { eligible: true, inAggregate: true, testRun: 0 });
+  assert.match(t.textContent, /reached 5 of 5 line/);
+  assert.match(t.textContent, /part.*not measured/);
+  assert.ok(!String(t.attrs.class).split(' ').includes('ok'), t.attrs.class);
+});
+
+test('a requirement whose code was all left out of the measurement is said not measured', () => {
+  const run = setup(withheld(ev([{ id: 0, name: 't', functions: [0], lines: { 0: [[1, 5]] } }]), ['R3']));
+  const t = tag(run, 'R3', { eligible: true, inAggregate: true, testRun: 0 });
+  assert.match(t.textContent, /not measured/);
+  assert.doesNotMatch(t.textContent, /no code here claims/);
+});

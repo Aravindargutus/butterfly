@@ -139,6 +139,43 @@ fn truthy(v: &str) -> bool {
     !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "no" | "off")
 }
 
+/// examples/c-per-test's tests, collected by `butterfly collect` (`bin`)
+/// into a new run folder under `dir`, which this returns: each test of the
+/// already-built `build/tests-instr` run on its own, through the example's
+/// own CMakeLists.txt. Only such a run gives per-test reach; exports named by
+/// a test (`--tests`) give none (BF-SETUP-070). `None`, after
+/// [`fixture_missing`], where the example is not built or cmake is absent.
+pub fn collect_c_per_test(bin: &std::path::Path, example: &std::path::Path, dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::process::Command;
+    let Ok(info) = std::fs::read_to_string(example.join("build/build-info.txt")) else {
+        fixture_missing("run examples/c-per-test/build.sh first");
+        return None;
+    };
+    if Command::new("cmake").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+        fixture_missing("cmake 3.21 or later, which `butterfly collect` runs the tests through");
+        return None;
+    }
+    let field = |k: &str| info.lines().find_map(|l| l.strip_prefix(k)).map(str::to_string);
+    let llvm_bin = field("llvm_bin=").expect("build-info.txt names llvm_bin");
+    // The example's own CMakeLists.txt registers each test of its built
+    // `build/tests-instr`; configured out of the tree, the run records the
+    // example's root as its source root, the one `ingest --source-root`
+    // names. It sits in the checkout, so the run records the commit of the
+    // checkout the example's sources are in: a run of no source revision
+    // earns no credit.
+    let build = dir.join("ctest-build");
+    // it compiles nothing: it names the compiler that built the tests, as
+    // the build recorded it, for collect to identify (a run whose compiler
+    // is not identified earns no credit)
+    let cc = field("compiler_instr_path=").expect("build-info.txt names the compiler of the instrumented build");
+    let out = Command::new("cmake").arg("-S").arg(example).arg("-B").arg(&build).arg(format!("-DCMAKE_C_COMPILER={cc}")).output().expect("run cmake");
+    assert!(out.status.success(), "cmake: {}", String::from_utf8_lossy(&out.stderr));
+    let run = dir.join("run");
+    let out = Command::new(bin).arg("collect").arg("--build").arg(&build).arg("--out").arg(&run).arg("--llvm-bin").arg(&llvm_bin).output().expect("run butterfly collect");
+    assert!(out.status.success(), "butterfly collect: {}", String::from_utf8_lossy(&out.stderr));
+    Some(run)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

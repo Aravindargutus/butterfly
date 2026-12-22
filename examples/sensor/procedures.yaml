@@ -1,0 +1,12 @@
+test_procedures:
+  - id: TP-SENSOR-01
+    status: approved
+    implements: [TC-SENSOR-N, TC-SENSOR-R]
+    environment: Native sensor build with Clang and line coverage at -O0
+    steps: Run nominal and fault separately against the same executable
+    evaluation: A zero exit passes each individual invocation
+    executes:
+      - test: { adapter: generic, id: accepts_valid_reading }
+        cases: [TC-SENSOR-N]
+      - test: { adapter: generic, id: rejects_invalid_reading }
+        cases: [TC-SENSOR-R]

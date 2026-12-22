@@ -25,6 +25,46 @@ Install Git and rustup. For the C demo below, install Clang 18 or later with its
 | **Rust via [rustup](https://rustup.rs/)** | to build butterfly | `rustc --version` |
 | **`llvm-tools`** | `llvm-objdump` reads the object code; `llvm-cov`/`llvm-profdata` produce the coverage | `rustup component add llvm-tools` |
 | **your project's compiler** | clang/clang++ for C/C++, rustc for Rust | `clang --version` |
+| **bubblewrap (Linux only)** | `butterfly prepare` builds your project inside it, so the build cannot write into your sources or your own build folder | `bwrap --ro-bind / / true && echo ok` |
+
+> **Linux: install bubblewrap, and on Ubuntu 24.04 allow it once.**
+>
+> **Why it is needed:** `butterfly prepare` builds your project a second time
+> to measure coverage. While that build runs, bubblewrap keeps it from
+> writing anything into your checkout or your own build folder, so Butterfly
+> can promise it never changed your files. Without bubblewrap, `prepare`
+> refuses to run. (macOS uses its built-in `sandbox-exec`: nothing to
+> install.)
+>
+> ```sh
+> sudo apt-get install bubblewrap
+> ```
+>
+> **Ubuntu 24.04 and later need one more step.** Ubuntu 24.04 lets only the
+> programs it lists create the private space bubblewrap uses, and bubblewrap
+> is not on that list. Without this step every `butterfly prepare` stops
+> with `bwrap: setting up uid map: Permission denied`. Add bubblewrap to the
+> list once (it needs administrator rights and lasts across reboots):
+>
+> ```sh
+> sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
+> abi <abi/4.0>,
+> include <tunables/global>
+> profile bwrap /usr/bin/bwrap flags=(unconfined) {
+>   userns,
+>   include if exists <local/bwrap>
+> }
+> EOF
+> sudo apparmor_parser -r /etc/apparmor.d/bwrap
+> bwrap --ro-bind / / true && echo "bubblewrap works"
+> ```
+>
+> This allows bubblewrap, and nothing else, to do what Ubuntu 24.04
+> restricts. Ubuntu ships the same kind of exception for its own tools (for
+> example `lxc-usernsexec`). It does mean any user on the machine can use
+> bubblewrap that way, so check with whoever looks after the machine's
+> security before you add it. Ubuntu 22.04 does not have this restriction:
+> installing bubblewrap is enough there.
 
 butterfly does not need a system LLVM install: `llvm-tools` ships the matching
 `llvm-objdump`, `llvm-cov` and `llvm-profdata` with the Rust toolchain.
@@ -107,7 +147,9 @@ project `BUTTERFLY_LLVM_BIN` or `LLVM_BIN` comes first, then what
   objects does not**, and without the `.dSYM` the binary has no line table and
   every instruction lands in "no source line". Run `dsymutil <binary>` after
   linking. See [`examples/c-lib`](examples/c-lib#the-two-builds-and-one-macos-trap).
-* **Linux** — DWARF is in the binary; no extra step.
+* **Linux** — DWARF is in the binary; no extra step. `butterfly prepare`
+  needs bubblewrap, and on Ubuntu 24.04 the one-time AppArmor step in
+  [Prerequisites](#1-prerequisites).
 * **Cross / bare-metal targets** — nothing needs to run on your machine.
   butterfly reads the coverage export, the binary and an optional execution
   trace, so a target image analysed from a QEMU or hardware trace works the
@@ -125,6 +167,9 @@ cargo uninstall butterfly
 
 | command | what it does |
 |---|---|
+| `init [dir]` | set Butterfly up on a project **as it is laid out**: finds the CMake build configured for it and the tests it registers (read from `CTestTestfile.cmake`; no project build or test is run, and Git is only asked, read-only, about ignore rules and what is committed), maps the project's own record files into a new `[trace]` section (`--trace use`, checked first with the record reader), creates commented, inactive `.yaml.in` templates for the missing record families (`--trace templates`), or leaves trace alone (`--trace skip`). It shows the plan -- every folder and file it would create and the `butterfly.toml` diff, with a configuration and a plan digest -- and writes only after approval: `yes` in the terminal, or `--approve-config sha256:…` in CI. Supported run folders (`--out`) are a new folder outside every Git checkout, or one in the project's own checkout that a single, plain rule ignores as a whole (`out/`, `out*/`, `out`, `/out/`, or a rule for a folder above it). Init refuses what it cannot establish as one of these: rules that ignore only what is in the folder, or that a later rule gives way to (profile names are process ids, which cannot be predicted), a folder in another or nested repository, and any folder in a checkout Git cannot be asked about. The printed next steps run what the plan shows, and `trace check` is suggested only when `[trace.results]` names this run's results (resolved as paths, so `out` and `../out` are two runs). It only ever adds: an existing `[trace]` section, sources, tests, build scripts, ignore files and Git are never changed. Exit 2 with every unresolved choice named, and nothing written. **Approval** (Module 02): the plan shows and binds, in its digest, the project's commit and every path `git status` lists (with its digest), the compiler, ctest, llvm-profdata and llvm-cov collect will run (each by its file's digest; a shared library they load is not bound), and the collect command with its folder and the `LLVM_BIN` it reads; the run folder is a fresh path with no digest until it exists. At the prompt, `yes` re-reads everything and applies only an unchanged plan; a change names each changed input and runs nothing, and only a new `init` reads a new plan to approve. Anything else writes nothing and says so (end of input exits 2). `--non-interactive` without `--approve-config` prints the plan and exits 2. The printed collect carries `--operation` with the digest of the collection as planned (tests registered, executable, tools, run folder, settings), which collect checks, with each test's arguments and working directory as CTest reports them, before it runs anything (a build whose CTest files `include` others gets a manual command and no checked operation, and says why), and, once a plan is applied, `--plan` naming it as a reference collect records but cannot check; both are recorded in the run and its evidence. A run folder Git would see is refused with an eligible one offered; an existing empty one gets a new `run-1` inside it. The same setup again, a template still as init wrote it included, asks nothing and writes nothing. |
+| `init DIR --starter c\|c++` | create a **new** C or C++ project (CMake, CTest) in DIR, a new or empty folder, and nothing else: `CMakeLists.txt`, `include/`, `src/`, `tests/` and a `butterfly.toml` with no `[trace]` section. Each extra is chosen on its own: `--sample-tests` (SAMPLE code and CTest tests of it), `--sample-tags` (SAMPLE code with an illustrative `@satisfies SAMPLE-LLR-1`), `--ignore-file` (a new `.gitignore` for `build/`, `out/` and the generated `evidence.json`), `--template FAMILY` (inactive record templates). Every sample is labelled SAMPLE in its file and test name. The same plan, digests and approval as `init`; a folder with anything in it is refused (run `init` on it instead), and so is anything that appears in it while the files are written. Nothing is configured, built, run or committed: the commands to do so are printed, from the project folder, ending with a coverage-only `butterfly init --trace skip`; build and run folders go beside the project, or inside it under the new ignore file. Generated targets and headers are the folder's name plus `_lib` or `_sample_tests`, so no name collides with a CMake target or a standard header. Only CMake and CTest: another generator or runner is refused, never switched to. |
+| `prepare --analysis-build B` | make Butterfly's own builds of an analysis build B (configured with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`): B's cache, INTERNAL and STATIC entries left out, seeds a **reference build** `ref-<12 hex>` with B's settings and a **coverage build** `cov-<12 hex>` with only the coverage options added, configured with B's own `cmake` and generator in `<checkout>-builds` (`--builds` to choose; never inside the checkout or B) and built in full under Butterfly's compiler and linker launcher, which records every compile and link with the SHA-256 of every input and output, and compiles each coverage unit again without the coverage options to compare its object code with the reference build's. A cache entry naming a folder in B names the same folder in each of Butterfly's builds; before building, CMake's File API must show every output inside the build being made; configure and build run where they cannot write into the checkout, B or a folder a link in the checkout leads to (`sandbox-exec` on macOS, bubblewrap on Linux, else refused); a unit the coverage build did not instrument in effect (a later `-fno-` form, a source's own options, code with no coverage records) or a function left out of measurement (`no_profile_instrument_function`, `-fprofile-list`: not supported in this version) is refused; C++ entry points with no counter other than constructor and destructor variants of a measured base variant (thunks, constructors of templates), or a precompiled header make the proof unavailable. B is never written to. A folder of that name is used again only when its cache holds every seeded value; otherwise it is left as it is and the conflict named (exit 2). `init` on B plans this step, bound to B's settings by `--seed`. `ingest --run` of a run collected there transfers the coverage to B's object code only when B's executable is the reference build's program as the loader reads it (load commands or program headers, sections, imported and exported symbols) and the run's copies of both records show the reference and coverage builds compiled and linked the same program apart from `-fprofile-instr-generate -fcoverage-mapping` (the same preprocessed text with and without them, each token at the same line of the same file, no reference to the profile runtime, every file the linker reports it loaded), and B's line table describes the sources the run measured; otherwise the transfer is withheld, with each difference named in `provenance.buildEquivalence` and a caveat. Unix Makefiles, CMake 3.21 or later: anything else is proof unavailable in this version. V1 boundary (Module 03 matrix r3): records of another proof format prove nothing ("prepare both builds again"); a function owns a profile counter by its own name, and two linked functions of one profile name (statics in two sources of one base name) are measured as neither, the run diagnostic: collect reads each written raw profile with llvm-profdata and records any name listed twice, so this holds whether or not the builds' records are there or current, and a run that does not say (collected by an earlier version) has it read at ingest from its own verified raw profiles with the llvm-profdata it names; when that cannot be done, no function's counts are shown as measured (none as missed), the verdicts stand and the run is diagnostic, with advice to collect again; response files are read in full, eight deep; each step's compiler is compared by its SHA-256; cross-compiling builds, wrapper compilers (scripts, compiler caches) and multi-configuration generators are refused; Ninja is unavailable; an executable without a line table (plain `Release`) is unavailable; C++ on macOS is unavailable (a documented limit), proven on Linux. |
 | `ingest <dir>` | read a build directory (or explicit `--coverage`/`--object`) and write `evidence.json`. **`-o` defaults to `./evidence.json`, not into the build directory.** |
 | `serve <evidence…>` | the browser UI on `127.0.0.1:8787`. Several files = variants of the same sources, comparable in the UI. |
 | `ozone <report.txt>` | read a SEGGER Ozone Code Profile Report and print the covered and total counts by module and function as JSON. |
@@ -369,7 +414,7 @@ by any hosted run.
 <!-- butterfly:matrix -->
 <!-- Generated from support/matrix.toml by scripts/showcase/matrix-docs.cjs. Do not edit by hand. -->
 
-93 rows from [`support/matrix.toml`](support/matrix.toml), which a test checks textually against the examples, evidence lines and proof tests they name: **22 supported**, **62 handled with caveats**, **9 not supported**. The caveat column is the point of the table: a row says what was shown, on which example, and what was not. The [showcase](docs/showcase/index.html) renders the same rows beside what each feature looks like.
+94 rows from [`support/matrix.toml`](support/matrix.toml), which a test checks textually against the examples, evidence lines and proof tests they name: **22 supported**, **63 handled with caveats**, **9 not supported**. The caveat column is the point of the table: a row says what was shown, on which example, and what was not. The [showcase](docs/showcase/index.html) renders the same rows beside what each feature looks like.
 
 <details><summary><b>language</b> — 50 rows: 9 supported, 36 with caveats, 5 not supported</summary>
 
@@ -452,7 +497,7 @@ by any hosted run.
 
 </details>
 
-<details><summary><b>feature</b> — 33 rows: 12 supported, 19 with caveats, 2 not supported</summary>
+<details><summary><b>feature</b> — 34 rows: 12 supported, 20 with caveats, 2 not supported</summary>
 
 | what | state | caveat, or why it is not supported | example | proof |
 |---|---|---|---|---|
@@ -469,6 +514,7 @@ by any hosted run.
 | Requirement text beside the code<br><code>feature.requirement-text</code> | Supported |  Tracked in #183. | `c-per-test` | `crates/cli/tests/serve_requirements.rs::the_statement_comes_back_and_the_analysis_only_on_request` |
 | Requirements x tests, and the claims gate that checks a project's own traceability<br><code>feature.requirements-tests</code> | Supported |  Tracked in #184. | `c-per-test` | `crates/cli/tests/claims_gate.rs::the_fixtures_wrong_test_claim_is_caught_and_exits_three` |
 | Per-test attribution: which test entered which function and line<br><code>feature.per-test</code> | Supported |  Tracked in #184. | `c-per-test` | `crates/ingest/tests/per_test.rs::a_function_lists_the_tests_that_entered_it` |
+| Per-test reach bound to its execution: butterfly collect, ingest --run, and no reach from a name<br><code>feature.per-test-reach-bound</code> | Handled, with caveats | The example is not built in CI: its tests configure and build it themselves with cmake and an LLVM clang (LLVM_BIN), and skip without them. collect runs CMake/CTest (3.21 or later) tests of one Clang-instrumented executable per run, into a new folder only. A run built by Apple clang or by a compiler collect cannot identify as an LLVM clang (it cannot be run, fails, or says it is something else), collected from a checkout that was not clean, of sources changed or committed since, or on macOS without the executable's debug information, or of sources its DWARF 5 line tables do not prove it was compiled from (a unit missing, DWARF 4, another checksum), is diagnostic: shown, and credited with nothing, its results bound to no build. The run record's digests detect files exchanged, edited, added or deleted after the run closed, and a rebuilt executable; they do not authenticate who wrote the record. The checksums prove only the source files the coverage names, not every build input, and the clean checkout is of the CMake source root (CMAKE_HOME_DIRECTORY), not the whole repository. Exports given with --tests give no test any reach. | `sensor` | `crates/cli/tests/collect_sensor.rs::a_run_whose_links_were_broken_after_it_closed_is_refused_whole` |
 | File view: the whole file, folded to findings<br><code>feature.file-view</code> | Handled, with caveats | How a line is painted is proven on hand-written evidence; the File view is opened on an example only by the showcase screenshot capture, and no test asserts how it paints a line there. Tracked in #185. | `c` | `ui/lines.test.cjs::a reached line whose statement never ran is not painted covered` |
 | Comparing optimisation levels as switchable variants<br><code>feature.compare</code> | Handled, with caveats | The browser check covers switching between variants, not what the Compare page says about them, and the one Rust test that reads the built variants, crates/ingest/tests/macho_entry.rs, is allowed to skip when they are absent. Tracked in #186. | `c` | `ui/browser/checks/variants.cjs::a-superseded-load-never-commits-over-a-newer-one` |
 | The static HTML report<br><code>feature.report</code> | Supported |  Tracked in #187, #156. | `c-per-test` | `crates/cli/tests/report_requirements.rs::the_report_quotes_each_requirement_and_names_its_baseline` |
@@ -630,17 +676,69 @@ flags rather than of the build.
 ## Requirements coverage (A-7 objectives 3 and 4)
 
 ```sh
-butterfly ingest build --source-root . --tests build/tests --requirements requirements.txt
+butterfly collect --build build --out run   # CMake + CTest: each test on its own
+butterfly ingest --run run --requirements requirements.txt
 butterfly summary build/evidence.json     # the matrix, compactly
 butterfly report  build/evidence.json -o report.html   # §2 of the report
 ```
 
 For every requirement: the functions implementing it (from the `@satisfies`
-tags), the tests exercising those functions (from `--tests`), and how much of
+tags), the tests exercising those functions (from the collected run), and how much of
 the implementation **those named tests** reached — never aggregate coverage
 of the same lines, because §6.4.4 asks what the requirements-based tests
 exercised and an aggregate cannot say. Without per-test data the matrix still
 renders, labelled as the aggregate proxy it then is.
+
+**Only a measurement linked to its execution counts.** `butterfly collect`
+runs each CTest test alone, in its own folder with its own profile and JUnit
+report, and closes the run with the SHA-256 of every file in a run record
+(`butterfly-collection/1`) and the results in `butterfly-results/1`.
+`ingest --run` verifies all of it first; a run whose files were exchanged,
+edited, added or deleted after it closed, or whose executable was rebuilt, is
+refused whole with exit 3, and so is an analysed executable that is not the
+one the tests ran. A verified run gives reach only when it measured the code
+analysed now: collected from a clean, committed checkout whose commit and
+files the build used are still those, built by a compiler `collect`
+identifies as an LLVM clang other than Apple's, and on macOS
+with its debug information; and every source it measured is the one the
+executable was compiled from, by the MD5 its DWARF 5 line tables record
+(clang's default; `-gdwarf-4` records none). Otherwise it is shown as
+diagnostic, says why on every page, and credits nothing: its results carry
+no source revision, so the trace binds none of them either. What this
+proves is limited: the checksums cover the source files the coverage names,
+not every input of the build, and the clean checkout is the CMake source
+root's (`CMAKE_HOME_DIRECTORY`), not the whole repository's; nor does any of
+it say who wrote the run record. `--out` must name a new folder: `collect`
+never replaces or deletes one. Exports given with `--tests` carry only a
+test's name: they are recorded, but they give no test any reach or MC/DC
+witness, since nothing says which execution produced them.
+`examples/sensor` shows the whole flow.
+
+**Which test, and what it came to.** Before anything runs, `collect` refuses
+two tests registered under one name (in two CMake folders), and asks CTest
+what each test's anchored selection (`-R ^name$`) selects: anything but that
+one test, as registered, runs nothing. Each execution records the exact
+CTest arguments and CTest's exit status beside its JUnit report, and the
+record lists every test collected with its command and folder. An outcome
+needs the report and the exit to agree: `pass` (exit 0), `fail` (a failed
+test, exit 8: kept, with its profile, and not a failed collection), `skip`
+(CTest's `notrun`, exit 0, with its reason, such as `SKIP_RETURN_CODE=77`,
+kept in the results), and otherwise `error`, never a pass. A test that
+wrote no profile, or only the empty file LLVM's runtime makes at start, keeps
+its verdict and has its reach shown as **not measured**
+(`provenance.unmeasuredExecutions`; `claims` reports `test-reach-not-measured`),
+never as reaching nothing. An execution that left an empty profile beside
+written ones (a child process that wrote its own, a parent that ended by
+`exec`) keeps its verdict and is marked incomplete: its written counters
+count toward the run's coverage, but no reach, credit or miss, is taken from
+it. Whenever an execution's reach is not measured, the evidence carries an
+**INCOMPLETE COVERAGE** caveat, which the report and the viewer show as
+serious: a zero count is then not proof that a line was not executed. A
+persisted verdict needs at least one usable profile in the run: a run in
+which no execution left one is not published (exit 1), and the previous run
+stays as it was. A collection stopped before its record closes
+publishes nothing, and leaves the half-made folder `.<out>.partial-*`, which
+`ingest --run` refuses.
 
 A tag's **scope** is respected: `@satisfies` on one line claims that line, not
 the whole function it sits in, so a test that entered the function elsewhere
@@ -1044,6 +1142,7 @@ checkable. The kinds:
 | `test-does-not-reach` | the document says a test verifies it; the test ran and never entered the implementing code |
 | `test-not-found` | the document says a test verifies it; the evidence has per-test data, and no test of that name ran — renamed, deleted, never run |
 | `code-not-found` | the claim names code that was not analysed — renamed, deleted, never built |
+| `code-ambiguous` | the claim's path matches more than one analysed function of that name; every match is listed in `candidates`, and the claim credits none of them until its path names one |
 | `claimed-not-tagged` | the named code exists but carries no tag for this requirement |
 | `tagged-not-claimed` | the source is tagged with it; the document's traceability does not say so |
 | `tag-not-in-document` | the source is tagged with an ID the requirements document does not hold — misspelt, retired, or never written down |
@@ -1052,6 +1151,46 @@ checkable. The kinds:
 | `test-does-not-cite` | the claimed test ran in Monarch but does not cite this requirement |
 | `test-did-not-pass` | the claimed test cites it, and Monarch's verdict is not `pass` (a disposition is shown, but does not make it a pass) |
 | `cited-not-claimed` | a Monarch test cites it that the document's test claims omit (only when the document claims tests for it) |
+
+A claim's path names the file whose path, relative to the source root, is
+that path; only when no file is, the files whose path is longer and ends
+with it, as `trace` resolves it. The source root is the one the analysis
+read the sources from, not the working copy's top directory, which may
+lie above the project. `ingest` records it, resolved, as
+`provenance.sourceRoot`: the root a collected run records, `--source-root`,
+or the working directory. With `--run`, a `--source-root` must be that
+same folder. Another folder, such as a parent or a copy, and a path that
+is no folder are refused with exit 2 before anything is written. A run
+record changed after the run closed is refused first, with exit 3.
+`trace` refuses, with exit 2, a `source_root` that is empty, absolute, not
+a folder, or not the folder the evidence identifies: the one recorded, as
+it was saved (a link later put in its place does not move it), or for older
+evidence the one its labels establish. Every ingest is a snapshot of the
+project: when a source it recorded under that root has since been edited,
+renamed, moved, deleted or replaced by a link to other bytes, or the
+project folder has moved, `claims`, `trace` and `check --trace` refuse
+with exit 3 ("project changes detected") and credit nothing from it. Each
+changed file is listed with how it changed: the lines edited, where a moved
+or renamed file's bytes are now, deleted, or which link stands in its place.
+Relative source paths are checked under the saved root they were read from;
+evidence with relative paths and no saved root earns no credit. `butterfly
+serve` shows the same banner and offers the previous claims and trace only
+as historical results, with no current credit. Rebuild and rerun the tests
+to refresh the evidence. The old evidence is left as it is, for historical
+review. Evidence written before
+the root was recorded gives the root its displayed paths establish. Where
+they fit several roots, a claim that names different code under them is
+not checked (`root-unavailable`, and in `trace` an unresolved link with no
+finding): ingest again with `--source-root`. A path that is absolute, or
+whose `..` climbs above the root, names no file (`code-not-found`). A claim that may name a function the
+measurement left out (two functions under one profile name,
+`provenance.unmeasuredFunctions`) is not checked (`measurement-ambiguous`),
+never `code-not-found`, and is never credited to a measured function beside
+it; so is an `implemented` requirement tagged only in such a function. Where
+the run does not record which sources own such a function, a claim of a
+source that was not analysed stays `code-not-found`, and says to prepare and
+collect again. A test claim answered only by a diagnostic run is not checked
+with the run's reason (`run-diagnostic`, `provenance.diagnosticRuns`).
 
 The last four come from Monarch results ingested with `--monarch-results`,
 and only when they are bound to this build: another build's verdicts say
@@ -1205,7 +1344,8 @@ Two things link a requirement to code:
   `source_root`, or, if no file has exactly that path, the one file whose
   path ends with it. A claim that matches two functions is *ambiguous*
   (`TR-K-02`) and credits neither. One that matches none is *unresolved*
-  (`TR-K-01`). `butterfly claims` keeps its own, looser matching.
+  (`TR-K-01`). `butterfly claims` reads the path the same way, from the
+  source root the analysis read; set `source_root` to that folder too.
 - **Tags.** Comments in the source text the evidence embeds: never the
   working tree, and never a string or code, so `return "@satisfies LLR-1";`
   names nothing. A tag above a function covers the whole function; a tag
@@ -1390,6 +1530,10 @@ followed by one record per attempt:
 ```json
 {"build": {"executable_sha256": "…", "revision": "…"}, "attempt": 1, "test": "limits::set_normal", "outcome": "pass"}
 ```
+
+A run that can be credited with nothing (`butterfly collect` decides this
+when the run closes) records no `revision` and says why in `build.withheld`,
+a list of reasons: its results are bound to no build, beside any evidence.
 
 `outcome` is `pass`, `fail`, `error` or `skip`. In JUnit a test is
 `classname::name`, or `name` alone. A `failure` or `error` child fails it,

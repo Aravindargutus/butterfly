@@ -1,0 +1,15 @@
+requirements:
+  - id: LLR-SENSOR-01
+    type: low-level
+    status: implemented
+    text: A negative sensor reading shall put the controller in the safe state.
+    traceability:
+      code: ["src/controller.c::process_reading"]
+      tests: ["rejects_invalid_reading"]
+  - id: LLR-SENSOR-02
+    type: low-level
+    status: implemented
+    text: A nonnegative reading shall keep the controller active.
+    traceability:
+      code: ["src/controller.c::process_reading"]
+      tests: ["accepts_valid_reading"]

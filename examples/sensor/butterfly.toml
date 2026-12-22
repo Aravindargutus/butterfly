@@ -1,0 +1,11 @@
+[trace]
+level = "C"
+
+[trace.files]
+requirements = ["requirements.yaml"]
+cases = ["cases.yaml"]
+procedures = ["procedures.yaml"]
+
+# what `butterfly collect --out out` writes
+[trace.results]
+generic = ["out/results.jsonl"]

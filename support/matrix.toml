@@ -905,6 +905,18 @@ proof = "crates/ingest/tests/per_test.rs::a_function_lists_the_tests_that_entere
 tracking = [184]
 
 [[row]]
+id = "feature.per-test-reach-bound"
+area = "feature"
+group = "Viewer"
+name = "Per-test reach bound to its execution: butterfly collect, ingest --run, and no reach from a name"
+state = "caveats"
+example = "sensor"
+evidence = "examples/sensor/src/controller.c:11"
+pattern = '@satisfies LLR-SENSOR-01'
+proof = "crates/cli/tests/collect_sensor.rs::a_run_whose_links_were_broken_after_it_closed_is_refused_whole"
+caveat = "The example is not built in CI: its tests configure and build it themselves with cmake and an LLVM clang (LLVM_BIN), and skip without them. collect runs CMake/CTest (3.21 or later) tests of one Clang-instrumented executable per run, into a new folder only. A run built by Apple clang or by a compiler collect cannot identify as an LLVM clang (it cannot be run, fails, or says it is something else), collected from a checkout that was not clean, of sources changed or committed since, or on macOS without the executable's debug information, or of sources its DWARF 5 line tables do not prove it was compiled from (a unit missing, DWARF 4, another checksum), is diagnostic: shown, and credited with nothing, its results bound to no build. The run record's digests detect files exchanged, edited, added or deleted after the run closed, and a rebuilt executable; they do not authenticate who wrote the record. The checksums prove only the source files the coverage names, not every build input, and the clean checkout is of the CMake source root (CMAKE_HOME_DIRECTORY), not the whole repository. Exports given with --tests give no test any reach."
+
+[[row]]
 id = "feature.file-view"
 area = "feature"
 group = "Viewer"

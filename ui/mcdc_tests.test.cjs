@@ -34,7 +34,10 @@ const decision = (t1, t2) => JSON.stringify({
     { values: [true, true], result: true, executed: true, tests: t2 },
   ],
 });
-const withTests = names => `S.ev = { tests: ${JSON.stringify(names.map((n, i) => ({ id: i, name: n })))}, functions: [], files: [] };`;
+// Each run bound to its execution unless `unbound` names it: only a bound
+// run is ever named as a witness (BF-SETUP-070).
+const link = (n, i) => ({ adapter: 'generic', run: 'collect-0123456789abcdef', execution: `e${i + 1}`, test: n, resultsSha256: 'r', exportSha256: 'x' });
+const withTests = (names, unbound = []) => `S.ev = { tests: ${JSON.stringify(names.map((n, i) => ({ id: i, name: n, ...(unbound.includes(n) ? {} : { execution: link(n, i) }) })))}, functions: [], files: [] };`;
 
 test('both vectors attributed: the sentence names the tests a reviewer would re-run', () => {
   const run = setup();
@@ -78,4 +81,23 @@ test('a test id the evidence does not carry is not invented', () => {
   const out = JSON.parse(run(`JSON.stringify(mcdcStory(${decision([0], [99])}, 0, 'C1'))`));
   assert.match(out.text, /^Proven by condition vectors 1 and 2:/, 'an out-of-range id must fall back, not print undefined: ' + out.text);
   assert.ok(!out.text.includes('undefined'), out.text);
+});
+
+test('exports that only carry a name are never named as witnesses, saved memberships included', () => {
+  // review of 8d0f205, P1-03: two name-only exports exchanged made the panel
+  // say a pair was proven by a test that never reached the condition
+  const run = setup();
+  run(withTests(['rejects_exception', 'accepts_valid_reading'], ['rejects_exception', 'accepts_valid_reading']));
+  const out = JSON.parse(run(`JSON.stringify(mcdcStory(${decision([0], [1])}, 0, 'value != -2'))`));
+  assert.ok(out.ok, 'the pair is still proven by the aggregate vectors');
+  assert.match(out.text, /^Proven by condition vectors 1 and 2:/, out.text);
+  assert.ok(!out.text.includes('rejects_exception') && !out.text.includes('accepts_valid_reading'), out.text);
+});
+
+test('a bound and an unbound producer of one vector: only the bound one is named', () => {
+  const run = setup();
+  run(withTests(['t_bound', 't_named', 't_other'], ['t_named']));
+  const out = JSON.parse(run(`JSON.stringify(mcdcStory(${decision([0, 1], [2])}, 0, 'C1'))`));
+  assert.match(out.text, /Proven by t_bound and t_other/, out.text);
+  assert.ok(!out.text.includes('t_named'), out.text);
 });

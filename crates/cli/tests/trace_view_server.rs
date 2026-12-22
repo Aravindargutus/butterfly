@@ -66,8 +66,11 @@ fn project(variant: Option<&str>) -> Option<PathBuf> {
     Some(d)
 }
 
+/// `serve`, with the example the evidence measures as its source root: the
+/// viewer reads sources only inside it, and a source it may not read makes
+/// the project changed.
 fn serve(dir: &Path, args: &[&str]) -> Server {
-    common::serve(Command::new(env!("CARGO_BIN_EXE_butterfly")).current_dir(dir).arg("serve").args(args))
+    common::serve(Command::new(env!("CARGO_BIN_EXE_butterfly")).current_dir(dir).arg("serve").args(args).arg("--source-root").arg(repo().join("examples/c-per-test")))
 }
 
 fn json(srv: &mut Server, path: &str) -> serde_json::Value {
@@ -270,18 +273,19 @@ fn a_configuration_broken_while_served_is_named_as_it_was_given() {
 
 /// The configuration's own directory is never served, not even where the
 /// check names it by itself in a sentence: with no `source_root` the source
-/// root is that directory, and evidence of other sources makes the check
-/// say so (TR-K-06, "outside the source root DIR and ..."). The project is
-/// reached through a link as well, so that the directory as it resolves is
-/// not the one given.
+/// root is that directory, and evidence of other sources is refused, naming
+/// both. `trace build` refuses it before anything is written, so the setting
+/// goes after the build. The project is reached through a link as well, so
+/// that the directory as it resolves is not the one given.
 #[cfg(unix)]
 #[test]
 fn the_configurations_own_directory_is_never_served_even_where_a_finding_names_it_alone() {
     let Some(d) = project(None) else { return };
     let toml: String = std::fs::read_to_string(d.join("butterfly.toml")).unwrap().lines().filter(|l| !l.starts_with("source_root")).map(|l| format!("{l}\n")).collect();
     std::fs::write(d.join("butterfly.toml"), toml).unwrap();
-    let (c, _, e) = bf(&d, &["trace", "build", "--evidence", "evidence.json"]);
-    assert!(matches!(c, Some(0 | 3)), "{e}");
+    let (c, _, e) = bf(&d, &["trace", "build", "--evidence", "evidence.json", "-o", "again.json"]);
+    assert_eq!(c, Some(2), "{e}");
+    assert!(e.contains("identifies the source root") && !d.join("again.json").exists(), "{e}");
     // named so that its path does not hold the project's: where the
     // temporary directory resolves as it is given (Linux's /tmp), a link
     // named `<project>-link` begins with the project's path, and the given
@@ -290,15 +294,15 @@ fn the_configurations_own_directory_is_never_served_even_where_a_finding_names_i
     std::os::unix::fs::symlink(&d, &link).unwrap();
     let home = d.canonicalize().unwrap().display().to_string();
     let shown = link.display().to_string();
-    for (cwd, given, root) in [(d.clone(), "".to_string(), "."), (repo(), format!("{shown}/"), shown.as_str())] {
+    let sources = repo().join("examples/c-per-test").canonicalize().unwrap().display().to_string();
+    for (cwd, given) in [(d.clone(), "".to_string()), (repo(), format!("{shown}/"))] {
         let (ev, side, cfg) = (format!("{given}evidence.json"), format!("{given}trace.json"), format!("{given}butterfly.toml"));
         let mut srv = serve(&cwd, &[&ev, "--trace", &side, "--trace-config", &cfg]);
         let (_, body) = common::get(&mut srv, "/api/trace");
         let t: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(t["state"], "current", "{t}");
-        let k06 = t["report"]["findings"].as_array().unwrap().iter().find(|f| f["code"] == "TR-K-06").expect("TR-K-06").to_string();
-        assert!(k06.contains(&format!("outside the source root {root} and")), "the root as it was given ({root}): {k06}");
+        assert!(t["state"] != "current" && t.get("report").is_none(), "{t}");
         assert!(!body.contains(&home), "no absolute path of the project ({home}): {body}");
+        assert!(!body.contains(&sources), "no absolute path of the sources ({sources}): {body}");
     }
 }
 

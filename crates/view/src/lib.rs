@@ -1116,7 +1116,29 @@ async fn trace_handler(State(s): State<Arc<AppState>>, Query(q): Query<VQuery>) 
         let v = &st.variants[i];
         let t = &st.trace.as_ref().expect("a trace is served").trace;
         let text = std::str::from_utf8(&v.evidence_json).map_err(|e| e.to_string())?;
-        serde_json::to_vec(&trace::answer(t, &v.path, text, &v.evidence, &|p| for_display(p))).map(Bytes::from).map_err(|e| e.to_string())
+        // V1 support rule: a project changed since the evidence was taken
+        // gets no current trace; the answer is kept as the previous
+        // results, historical, beside what changed and how. Sources are
+        // read only inside the approved source root (#248).
+        let snapshot = butterfly_model::claimcheck::snapshot_within(&v.evidence, Some(&st.authority.source_root));
+        let answer = if snapshot.is_empty() {
+            trace::answer(t, &v.path, text, &v.evidence, &|p| for_display(p), butterfly_trace::sidecar::Snapshot::Within(&st.authority.source_root))
+        } else {
+            let answer = trace::answer(t, &v.path, text, &v.evidence, &|p| for_display(p), butterfly_trace::sidecar::Snapshot::Skip);
+            let mut changed = serde_json::json!({
+                "state": "project-changed",
+                "projectChanges": snapshot,
+                "rebuild": "Rebuild and rerun your tests (prepare, collect, ingest), then build the trace again",
+                "historical": if answer["state"] == "current" { answer.clone() } else { serde_json::Value::Null },
+            });
+            for k in ["sidecar", "config", "profile", "level"] {
+                if let Some(x) = answer.get(k) {
+                    changed[k] = x.clone();
+                }
+            }
+            changed
+        };
+        serde_json::to_vec(&answer).map(Bytes::from).map_err(|e| e.to_string())
     })
     .await
     {
@@ -1343,14 +1365,14 @@ async fn gates_handler(State(s): State<Arc<AppState>>, Query(q): Query<GateQuery
     };
     let st = s.clone();
     let serve_min = s.min_mcdc;
-    match run_blocking(&s, move || gates_body(&st.variants[i], &th, serve_min)).await {
+    match run_blocking(&s, move || gates_body(&st.variants[i], &th, serve_min, &st.authority)).await {
         Ok(body) => json_response(body),
         Err(r) => r,
     }
 }
 
 /// The gates' answer for one variant, as JSON: the work behind /api/gates.
-fn gates_body(v: &Variant, th: &butterfly_ingest::gate::Thresholds, serve_min_mcdc: Option<f64>) -> String {
+fn gates_body(v: &Variant, th: &butterfly_ingest::gate::Thresholds, serve_min_mcdc: Option<f64>, auth: &freshness::Authority) -> String {
     let ev = &*v.evidence;
     let res = v.lock_resolutions().clone();
     // The MC/DC floor in effect, resolved as `check` resolves it (review of
@@ -1373,6 +1395,11 @@ fn gates_body(v: &Variant, th: &butterfly_ingest::gate::Thresholds, serve_min_mc
     let work = butterfly_ingest::worklist::compute(ev, &res);
     let impact = butterfly_ingest::impact::compute(ev, &res).ok();
     let claims = v.requirements.as_ref().map(|q| butterfly_model::claimcheck::compare(ev, q));
+    // V1 support rule: the evidence is a snapshot of the project. When the
+    // project has changed since, the claims are kept only as the previous
+    // results -- historical, no current credit -- with what changed and how.
+    let snapshot = if claims.is_some() { butterfly_model::claimcheck::snapshot_within(ev, Some(&auth.source_root)) } else { Vec::new() };
+    let (claims, historical_claims) = if snapshot.is_empty() { (claims, None) } else { (None, claims) };
 
     // The command that does the same thing, so a reader can hand it to an
     // engineer or put it in CI. The GUI teaching the CLI beats the GUI
@@ -1414,6 +1441,8 @@ fn gates_body(v: &Variant, th: &butterfly_ingest::gate::Thresholds, serve_min_mc
         "worklistTotal": work.len(),
         "impact": impact,
         "claims": claims,
+        "projectChanges": snapshot,
+        "historicalClaims": historical_claims,
         // `check` exits 3 on a breach; say the same thing here so the two
         // cannot disagree about whether a build passes.
         "wouldExit": if breaches.is_empty() { 0 } else { 3 },
