@@ -151,3 +151,102 @@ fn files_must_name_globs_this_reader_accepts() {
     }
     assert!(parse("[trace]\nlevel = \"C\"\n[trace.files]\nr = [\"../shared/**/*.yaml\"]\n").is_ok());
 }
+
+/// `[trace] derived_parents`: refuse (the default) or allow, any other value
+/// refused naming the key; the effective configuration carries it only when
+/// allowed, so a configuration written without it keeps its digest.
+#[test]
+fn derived_parents_is_refuse_or_allow_and_counts_only_when_allowed() {
+    let with = |v: &str| parse(&format!("[trace]\nlevel = \"C\"\nderived_parents = \"{v}\"\n[trace.files]\nr = [\"*.yaml\"]\n"));
+    let plain = parse(BASE).unwrap().unwrap();
+    assert!(!plain.derived_parents);
+    let refuse = with("refuse").unwrap().unwrap();
+    assert!(!refuse.derived_parents);
+    assert_eq!(refuse.digest(), plain.digest(), "the default, written, changes nothing");
+    let allow = with("allow").unwrap().unwrap();
+    assert!(allow.derived_parents);
+    assert_eq!(allow.effective()["derivedParents"], "allow");
+    assert!(plain.effective().get("derivedParents").is_none());
+    assert_ne!(allow.digest(), plain.digest());
+    refused("derived_parents = \"yes\"\n", "[trace] derived_parents \"yes\" is not one of refuse, allow");
+}
+
+/// `[trace.status.<kind>]`: one status word may mean another class for
+/// another kind (a high-level requirement `specified` is in force; a
+/// low-level one `specified` has no code yet). A word listed there takes
+/// that class for that kind only; the rest fall back to `[trace.status]`.
+/// No defaults are filled in for a kind's table, `derived` is no kind, and a
+/// configuration without such a table keeps its digest.
+#[test]
+fn a_kind_may_give_a_status_its_own_class() {
+    use butterfly_trace::model::Kind;
+    let global = "[trace.status]\nactive = [\"implemented\", \"baselined\"]\nplanned = [\"specified\"]\ndraft = [\"planned\"]\n";
+    let c = parse(&format!("{BASE}{global}[trace.status.high-level]\nactive = [\"specified\"]\n")).unwrap().unwrap();
+    assert_eq!(c.class_for(Some(Kind::HighLevel), "specified"), Class::Active);
+    assert_eq!(c.class_for(Some(Kind::LowLevel), "specified"), Class::Planned);
+    assert_eq!(c.class_for(None, "specified"), Class::Planned);
+    assert_eq!(c.class_for(Some(Kind::HighLevel), "implemented"), Class::Active, "falls back");
+    assert_eq!(c.class_for(Some(Kind::HighLevel), "approved"), Class::Unknown, "no defaults for a kind");
+    assert_eq!(c.class_of("specified"), Class::Planned);
+    assert_eq!(c.statuses_for(Some(Kind::HighLevel)), ["baselined", "deleted", "implemented", "obsolete", "planned", "rejected", "specified"], "retired keeps its defaults");
+    // a word only one kind knows
+    let c2 = parse(&format!("{BASE}{global}[trace.status.test-case]\nactive = [\"reviewed\"]\n")).unwrap().unwrap();
+    assert_eq!(c2.class_for(Some(Kind::TestCase), "reviewed"), Class::Active);
+    assert_eq!(c2.class_for(Some(Kind::LowLevel), "reviewed"), Class::Unknown);
+    // the digest moves only with a table
+    let plain = parse(&format!("{BASE}{global}")).unwrap().unwrap();
+    assert_ne!(c.digest(), plain.digest());
+    assert!(plain.effective().get("statusByKind").is_none());
+    // refused
+    refused("[trace.status.low-level]\nactive = [\"x\"]\nplanned = [\"x\"]\n", "[trace.status.low-level] \"x\" is listed as both active and planned");
+    refused("[trace.status.derived]\nactive = [\"x\"]\n", "a derived requirement is high-level or low-level");
+    refused("[trace.status.high-levl]\nactive = [\"x\"]\n", "high-levl");
+    refused("[trace.status.high-level]\nactiv = [\"x\"]\n", "activ");
+}
+
+/// What a status table must not be (review of aa24a4b): an array where a
+/// table is read, which serde would take by position and so make a status
+/// active with no class named; a name blank or with spaces around it, which
+/// a record's trimmed status never matches, leaving it in another class;
+/// and, where an implicit procedure is declared, `implicit`, its status,
+/// which is always active.
+#[test]
+fn a_status_table_is_a_table_of_trimmed_names_and_leaves_implicit_alone() {
+    let arrays = [
+        ("[trace.status]\nhigh-level = [[\"proposed\"], [], [], []]\n", "[trace.status.high-level] must be a table"),
+        ("status = [[\"proposed\"], [], [], []]\n", "[trace.status] must be a table"),
+        ("ids = [\"S-\"]\n", "[trace.ids] must be a table"),
+        ("[trace.profile]\nrelease = [[]]\n", "[trace.profile.release] must be a table"),
+    ];
+    for (extra, says) in arrays {
+        refused(extra, says);
+    }
+    refused("[trace.status.high-level]\ndraft = [\"approved\", \"approved\"]\n", "[trace.status.high-level] \"approved\" is listed twice as draft");
+    refused("[trace.status.high-level]\ndraft = [\"approved \"]\n", "[trace.status.high-level] status \"approved \" is blank or has spaces around it");
+    refused("[trace.status]\nactive = [\" \"]\n", "[trace.status] status \" \" is blank");
+    let implicit = "[trace.procedures.implicit]\nid = \"TP-I\"\nscript = \"v.sh\"\nimplements = []\nexecutes = []\n";
+    for t in ["[trace.status]\nretired = [\"implicit\"]\n", "[trace.status.test-procedure]\nretired = [\"implicit\"]\n"] {
+        refused(&format!("{t}{implicit}"), "lists \"implicit\": that is the status of the implicit procedure");
+        // with no implicit procedure, `implicit` is a status like any
+        assert!(parse(&format!("{BASE}{t}")).is_ok(), "{t}");
+    }
+}
+
+/// Both project settings are in the effective configuration, each changing
+/// its digest on its own, so a sidecar saved under one is stale under the
+/// other.
+#[test]
+fn derived_parents_and_kind_status_tables_each_change_the_digest() {
+    let text = |dp: &str, kinds: &str| format!("[trace]\nlevel = \"C\"\n{dp}[trace.files]\nr = [\"*.yaml\"]\n{kinds}");
+    let tables = "[trace.status.high-level]\nactive = [\"specified\"]\n";
+    let d = |dp: &str, kinds: &str| parse(&text(dp, kinds)).unwrap().unwrap().digest();
+    let allow = "derived_parents = \"allow\"\n";
+    let all = [d("", ""), d(allow, ""), d("", tables), d(allow, tables)];
+    for i in 0..all.len() {
+        for j in i + 1..all.len() {
+            assert_ne!(all[i], all[j], "{i} and {j}");
+        }
+    }
+    let both = parse(&text(allow, tables)).unwrap().unwrap().effective();
+    assert_eq!((both["derivedParents"].as_str(), both["statusByKind"]["high-level"]["specified"].as_str()), (Some("allow"), Some("active")));
+}

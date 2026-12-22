@@ -502,7 +502,7 @@ async function showReq(chip, id) {
       'No text for this requirement. Either the sidecar does not carry it, or none was produced — `butterfly requirements` writes it.'));
   } else {
     el.append(h('div', { class: 'rp-id' }, r.id,
-      r.kind ? h('span', { class: 'rp-tag', title: r.kind === 'derived' ? 'derived: no parent requirement gave rise to it, so the safety assessment must see it (DO-178C 5.1.2.h)' : 'a low-level requirement' }, r.kind) : null,
+      r.kind ? h('span', { class: 'rp-tag', title: r.kind === 'derived' ? 'derived: it states behaviour no higher-level requirement gives, so the safety assessment must see it (DO-178C 5.1.2.h)' : 'a low-level requirement' }, r.kind) : null,
       r.status ? h('span', { class: 'rp-tag ' + (r.status === 'implemented' ? 'ok' : '') }, r.status) : null));
     el.append(h('div', { class: 'rp-text' }, r.text || '(this requirement carries no statement)'));
     if (reqStale.length) {
@@ -5597,7 +5597,9 @@ function tReqCells(idx, row) {
   // traces up
   let up;
   if (rec.kind === 'system') up = tNone('system level');
-  else if (rec.derived) up = tPill('derived', tWorst(idx, ownUp), tWhy(idx, ownUp));
+  // a derived requirement with parents ([trace] derived_parents = "allow")
+  // shows them as any requirement does; the row's tag says it is derived
+  else if (rec.derived && !row.up.length) up = tPill('derived', tWorst(idx, ownUp), tWhy(idx, ownUp));
   else if (!row.up.length) up = tPill('no parent', tWorst(idx, ownUp), tWhy(idx, ownUp));
   else up = h('span', { class: 't-cell up' }, h('span', { class: 't-arrow' }, '↑'), row.up.map(u => {
     // `record` is null for a parent that does not count: retired, of another
@@ -5740,7 +5742,9 @@ function renderTraceReq(body, idx, sel) {
       // a link to it must lead somewhere
       const hidden = !tHas(row.counts, filter) || !tReqMatches(idx, row, q);
       if (hidden && row.id !== sel) continue;
-      if (row.group !== lastGroup) { lastGroup = row.group; row.group === 'derived' ? sect('Derived: no parent, each with the reason it exists', T_DERIVED) : sect('Unparented: no parent in force, and not derived'); }
+      if (row.group !== lastGroup) { lastGroup = row.group; // a group is named by the requirement each of its trees starts from: a
+      // row below one has its own parent, shown in its row (review of d8b568a)
+      row.group === 'derived' ? sect('Derived, with no parent: each starts a tree, with the reason it exists', T_DERIVED) : sect('Unparented: each tree starts from a requirement with no parent in force, not derived'); }
       const rec = R.records[row.record];
       const open = sel === row.id;
       const cells = tReqCells(idx, row);
@@ -6353,7 +6357,7 @@ function tTracePanel(idx, f) {
     const row = idx.row.has(id) ? idx.v.rows[idx.row.get(id)] : null;
     const i = idx.rec.get(id);
     const rec = i == null ? null : R.records[i];
-    if (rec && rec.derived) chain.append(lvl(depth, tLink('derived', rec.rationale ? `: ${rec.rationale}` : ': no parent, and no reason given for it (TR-I-05)')));
+    if (rec && rec.derived) chain.append(lvl(depth, tLink('derived', rec.rationale ? `: ${rec.rationale}` : ': no reason given for it (TR-I-05)')));
     for (const u of row ? row.up : []) {
       if (drawn >= LIMIT) { cut++; continue; }
       drawn++;

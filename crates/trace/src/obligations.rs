@@ -244,8 +244,15 @@ fn discharge(profile: Profile, cands: &[&Record], none: &str, plural: &str) -> (
 }
 
 /// `O-HLR-UP` / `O-LLR-UP`.
-fn up(set: &Set, rec: &Record, parent_kind: Kind) -> (Outcome, String) {
-    if rec.derived {
+///
+/// With `[trace] derived_parents = "allow"`, a derived requirement that names
+/// parents still needs its rationale, and is then judged against its parents
+/// like any other.
+fn up(cfg: &Config, set: &Set, rec: &Record, parent_kind: Kind) -> (Outcome, String) {
+    if rec.derived && cfg.derived_parents && !rec.parents.is_empty() && rec.rationale.is_none() {
+        return (Outcome::Gap, "derived without a rationale".into());
+    }
+    if rec.derived && !(cfg.derived_parents && !rec.parents.is_empty()) {
         return if !rec.parents.is_empty() {
             (Outcome::Gap, "derived, yet it declares parents".into())
         } else if rec.rationale.is_some() {
@@ -321,10 +328,10 @@ pub fn evaluate(cfg: &Config, profile: Profile, set: &Set, evidence: &dyn Eviden
             }
             Kind::HighLevel | Kind::LowLevel => {
                 if kind == Kind::HighLevel {
-                    push(Obligation::HlrUp, r, id, &|| up(set, rec, Kind::System));
+                    push(Obligation::HlrUp, r, id, &|| up(cfg, set, rec, Kind::System));
                     push(Obligation::HlrDown, r, id, &|| discharge(profile, rev.children.get(id).unwrap_or(&empty), "no active LLR", "children"));
                 } else {
-                    push(Obligation::LlrUp, r, id, &|| up(set, rec, Kind::HighLevel));
+                    push(Obligation::LlrUp, r, id, &|| up(cfg, set, rec, Kind::HighLevel));
                     push(Obligation::LlrCode, r, id, &|| from_evidence(Obligation::LlrCode, id, "no evidence given"));
                 }
                 // Only the methods there are: an unknown one is TR-I-13, and

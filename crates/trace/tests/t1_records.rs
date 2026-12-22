@@ -814,3 +814,114 @@ fn verified_by_with_an_escaped_line_break_is_refused() {
     let r = run(&project(&toml("C"), &[("r.yaml", &reqs(&[sys("SYS-1"), a]))]), Profile::Development);
     assert!(errors(&r).is_empty(), "{:?}", errors(&r));
 }
+
+/// `[trace] derived_parents = "allow"` (DO-178C counts a requirement as
+/// derived when it adds behaviour its parent does not state, not only when
+/// it has none): a derived requirement may name a parent. Without the
+/// setting it is TR-I-05 and an O-LLR-UP gap, as before; with it, it traces
+/// up to that parent like any requirement, still shown as derived, its
+/// rationale still required. A configuration that does not set the key
+/// keeps its digest, so its sidecars stay current.
+#[test]
+fn a_derived_requirement_may_name_a_parent_where_the_project_allows_it() {
+    let body = |rationale: &str| {
+        format!(
+            "requirements:
+  - id: HLR-P
+    type: high-level
+    status: approved
+    verification_method: [test]
+    text: The software shall p.
+  - id: LLR-P
+    type: low-level
+    derived: true
+    status: approved
+    verification_method: [test]
+    text: The function shall p.
+{rationale}    parents: [HLR-P]
+"
+        )
+    };
+    let reason = "    rationale: Adds a limit the parent does not state.\n";
+    let up = |r: &check::Report| r.obligations.iter().find(|o| o.obligation.id() == "O-LLR-UP" && o.item == "LLR-P").map(|o| (o.outcome, o.reason.clone())).unwrap();
+    let i05 = |r: &check::Report| r.findings.iter().filter(|f| f.code == "TR-I-05").map(|f| f.message.clone()).collect::<Vec<_>>();
+    use butterfly_trace::model::Outcome;
+
+    // refused by default, as before
+    let d = project(&toml("C"), &[("r.yaml", &body(reason))]);
+    let r = run(&d, Profile::Development);
+    assert_eq!(i05(&r), ["LLR-P: a derived requirement has no parents; drop them, or drop `derived`, or set [trace] derived_parents = \"allow\""]);
+    assert_eq!(up(&r), (Outcome::Gap, "derived, yet it declares parents".to_string()));
+    let refused = load(&d).digest();
+    let d2 = project(&toml("C").replace("\n\n[trace.files]", "\nderived_parents = \"refuse\"\n\n[trace.files]"), &[("r.yaml", &body(reason))]);
+    assert_eq!(load(&d2).digest(), refused, "writing the default changes nothing");
+
+    // allowed: traced up to its parent, still derived
+    let allow = toml("C").replace("\n\n[trace.files]", "\nderived_parents = \"allow\"\n\n[trace.files]");
+    let d = project(&allow, &[("r.yaml", &body(reason))]);
+    let r = run(&d, Profile::Development);
+    assert!(i05(&r).is_empty(), "{}", check::render(&r));
+    assert_eq!(up(&r), (Outcome::Satisfied, "traces to HLR-P".to_string()));
+    assert!(r.records.iter().any(|x| x.id == "LLR-P" && x.derived));
+    assert_ne!(load(&d).digest(), refused, "the setting is part of the configuration");
+
+    // allowed, but no rationale: TR-I-05 and a gap, as for any derived one
+    let d = project(&allow, &[("r.yaml", &body(""))]);
+    let r = run(&d, Profile::Development);
+    assert_eq!(i05(&r), ["LLR-P: a derived requirement needs a `rationale`, the reason it exists (DO-178C 5.2.2.b)"]);
+    assert_eq!(up(&r), (Outcome::Gap, "derived without a rationale".to_string()));
+
+    // a value that is neither is refused, naming the key
+    let bad = toml("C").replace("\n\n[trace.files]", "\nderived_parents = \"yes\"\n\n[trace.files]");
+    let e = config::parse(&bad, &d.join("butterfly.toml")).unwrap_err();
+    assert!(e.contains("[trace] derived_parents \"yes\" is not one of refuse, allow"), "{e}");
+}
+
+/// U6: a high-level requirement `specified` is in force where
+/// `[trace.status.high-level]` says so, so its implemented low-level
+/// requirements trace up to it; a low-level one `specified` stays planned.
+/// An unknown status names the kind's statuses and its table.
+#[test]
+fn a_status_takes_the_class_its_kind_gives_it() {
+    let cfg = format!("{}[trace.status]\nactive = [\"implemented\"]\nplanned = [\"specified\"]\n\n[trace.status.high-level]\nactive = [\"specified\"]\n", toml("C"));
+    let body = "requirements:
+  - id: HLR-S
+    type: high-level
+    status: specified
+    verification_method: [test]
+    text: The software shall s.
+  - id: LLR-S
+    type: low-level
+    status: implemented
+    verification_method: [test]
+    text: The function shall s.
+    parents: [HLR-S]
+  - id: LLR-T
+    type: low-level
+    status: specified
+    verification_method: [test]
+    text: The function shall t.
+    parents: [HLR-S]
+  - id: LLR-U
+    type: low-level
+    status: reviewed
+    verification_method: [test]
+    text: The function shall u.
+    parents: [HLR-S]
+";
+    let d = project(&cfg, &[("r.yaml", body)]);
+    let r = run(&d, Profile::Development);
+    let class = |id: &str| r.records.iter().find(|x| x.id == id).unwrap().class;
+    assert_eq!((class("HLR-S"), class("LLR-S"), class("LLR-T")), (Class::Active, Class::Active, Class::Planned));
+    let up = r.obligations.iter().find(|o| o.obligation.id() == "O-LLR-UP" && o.item == "LLR-S").unwrap();
+    assert_eq!((up.outcome, up.reason.as_str()), (butterfly_trace::model::Outcome::Satisfied, "traces to HLR-S"));
+    let i04: Vec<&str> = r.findings.iter().filter(|f| f.code == "TR-I-04").map(|f| f.message.as_str()).collect();
+    assert_eq!(i04, ["LLR-U: unknown status \"reviewed\"; the statuses are deleted, implemented, in-work, obsolete, proposed, rejected, specified ([trace.status])"]);
+    let d = project(&cfg.replace("[trace.status.high-level]", "[trace.status.low-level]"), &[("r.yaml", body)]);
+    let r = run(&d, Profile::Development);
+    let i04: Vec<&str> = r.findings.iter().filter(|f| f.code == "TR-I-04").map(|f| f.message.as_str()).collect();
+    assert_eq!(
+        i04,
+        ["LLR-U: unknown status \"reviewed\"; the statuses are deleted, implemented, in-work, obsolete, proposed, rejected, specified ([trace.status], [trace.status.low-level])"]
+    );
+}
