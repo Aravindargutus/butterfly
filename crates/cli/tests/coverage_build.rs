@@ -1514,7 +1514,11 @@ fn functions_are_told_by_symbol_type_and_entry_points_by_their_base_variant() {
         if target.is_none() {
             let step = object("c++", "#include <vector>\nint total(int n) { std::vector<int> v(n, 1); int s = 0; for (int x : v) s += x; return s; }\n");
             assert!(step.unmeasured_functions.is_empty(), "{step:?}");
-            assert_eq!(step.unaccounted_functions, ["__clang_call_terminate (a helper the compiler makes, which Clang does not instrument)"], "{step:?}");
+            let (helper, others): (Vec<&String>, Vec<&String>) = step.unaccounted_functions.iter().partition(|u| u.starts_with("__clang_call_terminate"));
+            assert_eq!(helper, ["__clang_call_terminate (a helper the compiler makes, which Clang does not instrument)"], "{step:?}");
+            // libstdc++'s implicit members (`_Vector_impl`'s destructor) are
+            // named too: whose they are is not established by a name
+            assert!(others.iter().all(|u| u.starts_with("_ZNSt") && u.contains("(a C++ constructor or destructor with no counter")), "{step:?}");
         }
         // I13
         let step = object("c++", global);
@@ -2024,11 +2028,15 @@ fn cxx(t: &Path, global: bool, vector: bool, extra: &[String]) -> Option<PathBuf
     if vector {
         sensor.push_str("#include <vector>\nint total(int n) { std::vector<int> v(n, 1); int s = 0; for (int x : v) s += x; return s; }\n");
     }
+    // the unit's checksums are what the rows turn on: where this header was
+    // seen to leave the unit without any (macOS), the rows need that; the
+    // proven row on Linux needs them recorded
+    let header = if cfg!(target_os = "macos") { "<cstring>" } else { "<string.h>" };
     let files = [
         ("CMakeLists.txt", "cmake_minimum_required(VERSION 3.21)\nproject(cxx CXX)\nenable_testing()\nadd_executable(cxx_tests main.cpp sensor.cpp)\nadd_test(NAME nominal COMMAND cxx_tests nominal)\nadd_test(NAME fault COMMAND cxx_tests fault)\n".to_string()),
         ("sensor.hpp", "class Reading {\npublic:\n    explicit Reading(int v);\n    ~Reading();\n    bool ok() const;\nprivate:\n    int v_;\n};\n".to_string()),
         ("sensor.cpp", sensor),
-        ("main.cpp", "#include \"sensor.hpp\"\n#include <cstring>\nint main(int argc, char **argv) {\n    bool fault = argc > 1 && std::strcmp(argv[1], \"fault\") == 0;\n    Reading r(fault ? -1 : 42);\n    return r.ok() != fault ? 0 : 1;\n}\n".to_string()),
+        ("main.cpp", format!("#include \"sensor.hpp\"\n#include {header}\nint main(int argc, char **argv) {{\n    bool fault = argc > 1 && strcmp(argv[1], \"fault\") == 0;\n    Reading r(fault ? -1 : 42);\n    return r.ok() != fault ? 0 : 1;\n}}\n")),
     ];
     small_project(t, "cxx project", &files, extra)
 }
@@ -2072,6 +2080,14 @@ fn cxx_is_proven_on_linux_and_a_documented_limit_on_macos() {
     let (_, ev, said) = prepared_run(&p);
     assert_eq!(status(&ev), "proven", "{} {said}", ev["provenance"]["buildEquivalence"]);
     assert_eq!(said.matches("the coverage is transferred to").count(), 1, "{said}");
+    // a documented limit: a unit whose debug information records no checksum
+    // of its source, here with a C++ standard library header, is not proven
+    // to be compiled from it, and nothing is transferred
+    let t = tempfile::tempdir().unwrap();
+    let std_header = ["-DCMAKE_CXX_FLAGS=-include cstring".to_string()];
+    let Some(p) = cxx(t.path(), false, false, &std_header) else { return };
+    let (_, ev, said) = prepared_run(&p);
+    assert_withheld(&ev, &said, "unavailable", "the debug information records no checksum of it");
     // the standard library's functions are no exclusion: prepared; the
     // helper Clang makes for exceptions is named
     let t = tempfile::tempdir().unwrap();
@@ -2082,6 +2098,30 @@ fn cxx_is_proven_on_linux_and_a_documented_limit_on_macos() {
     let Some(p) = cxx(t.path(), true, false, &[]) else { return };
     let (_, ev, said) = prepared_run(&p);
     assert_withheld(&ev, &said, "unavailable", "__cxx_global_var_init (a helper the compiler makes, which Clang does not instrument)");
+}
+
+/// The ownership rule (review of 41ef1d9): a name of namespace `std` does not
+/// say whose a function is. A project's own `std::hash<Sensor>` has a
+/// constructor and destructor named like the standard library's implicit
+/// ones; left out of measurement, they withhold the transfer, named, and are
+/// never passed over. No standard library header is included.
+#[test]
+fn a_projects_own_function_in_namespace_std_without_a_counter_withholds_the_transfer() {
+    let t = tempfile::tempdir().unwrap();
+    let files = [
+        ("CMakeLists.txt", "cmake_minimum_required(VERSION 3.21)\nproject(own CXX)\nenable_testing()\nadd_executable(own_tests main.cpp)\nadd_test(NAME nominal COMMAND own_tests)\nadd_test(NAME again COMMAND own_tests)\n".to_string()),
+        (
+            "main.cpp",
+            "struct Sensor { int v; };\nnamespace std {\ntemplate <class T> struct hash;\ntemplate <> struct hash<Sensor> {\n    int seed;\n    __attribute__((noinline, no_profile_instrument_function)) hash() : seed(1) {}\n    __attribute__((noinline, no_profile_instrument_function)) ~hash() { seed = 0; }\n    int operator()(const Sensor &s) const { return s.v + seed; }\n};\n}\nint main() {\n    std::hash<Sensor> h;\n    return h(Sensor{41}) == 42 ? 0 : 1;\n}\n".to_string(),
+        ),
+    ];
+    let Some(p) = small_project(t.path(), "own project", &files, &[]) else { return };
+    let (_, ev, said) = prepared_run(&p);
+    for (name, what) in [("_ZNSt4hashI6SensorEC2Ev", "constructor"), ("_ZNSt4hashI6SensorED2Ev", "destructor")] {
+        let e = &ev["provenance"]["buildEquivalence"];
+        assert!(e["findings"].as_array().unwrap().iter().any(|f| f.as_str().unwrap().contains(name)), "the {what} is named: {e}");
+    }
+    assert_withheld(&ev, &said, "unavailable", "(a C++ constructor or destructor with no counter");
 }
 
 /// I6: a function with an explicit assembler name, alone owning no counter,

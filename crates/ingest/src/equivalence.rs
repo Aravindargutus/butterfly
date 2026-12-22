@@ -424,7 +424,9 @@ pub fn measurement(object: &[u8], named: &[u8], system: &[u8], shadow: &[String]
         // defines implicitly (a polymorphic class's), which Clang does not
         // instrument, cannot be told by its name from one left out of
         // measurement; either withholds (review of the matrix r2: helpers
-        // without counters are unavailable, named)
+        // without counters are unavailable, named). A name in namespace
+        // `std` is no exception: a project's own `std::hash<Sensor>` is
+        // named like the library's (review of 41ef1d9)
         let special = name.starts_with("_Z") && ["C2", "D2"].iter().any(|c| name.match_indices(c).any(|(k, _)| matches!(name.as_bytes().get(k + 2), Some(b'E' | b'I'))));
         if name.starts_with("_ZTh") || name.starts_with("_ZTv") || name.starts_with("_ZTc") || variant_like {
             m.unaccounted.push(format!("{name} (a C++ entry point with no counter of its own that this version cannot account for)"));
@@ -1213,13 +1215,26 @@ fn compare_links(i: &Inputs, r: &Side, c: &Side, e: &mut Equivalence, f: &mut Fi
             s.map(|s| {
                 s.inputs
                     .iter()
-                    .filter(|d| is_library(&d.path) && !d.path.ends_with(".tbd") && !d.path.contains("/SDKs/") && !d.path.contains("libclang_rt."))
+                    .filter(|d| is_library(&d.path) && !system_library(&d.path))
                     .map(|d| side.path(&d.path))
                     .collect()
             })
             .unwrap_or_default()
         };
     e.libraries = (libs(r, rs.get(&exe)), libs(c, cs.get(&exe)));
+}
+
+/// A library of the system or the compiler, left out of the summary of
+/// what an executable links (it is still compared, file by file): an SDK
+/// stub on macOS, a file of the system's library folders on Linux (libc,
+/// libgcc, the loader; `/usr/local` is the engineer's), a GCC runtime
+/// folder, or the profile runtime.
+fn system_library(p: &str) -> bool {
+    p.ends_with(".tbd")
+        || p.contains("/SDKs/")
+        || p.contains("libclang_rt.")
+        || p.contains("/lib/gcc/")
+        || ["/lib/", "/lib32/", "/lib64/", "/usr/lib/", "/usr/lib32/", "/usr/lib64/", "/usr/libx32/"].iter().any(|d| p.starts_with(d))
 }
 
 fn kind(l: &Linked) -> &'static str {
@@ -2064,7 +2079,8 @@ mod tests {
         let p = program(&me).unwrap();
         assert!(p.iter().any(|(w, _)| w.contains("text")), "{:?}", p.iter().map(|x| &x.0).collect::<Vec<_>>());
         assert!(!cfg!(target_os = "macos") || p.iter().any(|(w, _)| w == "the imported symbols"));
-        assert!(!p.iter().any(|(w, _)| w.contains("__DWARF") || w.contains(".debug")));
+        // `.debug_gdb_scripts` is loaded: rustc marks it so in an ELF image
+        assert!(!p.iter().any(|(w, _)| w.contains("__DWARF") || (w.contains(".debug") && !w.contains(".debug_gdb_scripts"))));
         assert_eq!(first_difference(&p, &program(&me).unwrap()), None);
         assert!(program(b"not an executable").is_err());
     }
@@ -2086,5 +2102,22 @@ mod tests {
     fn dependency_files_are_read_from_depend_info_in_fours() {
         let info = "set(CMAKE_DEPENDS_DEPENDENCY_FILES\n  \"/p/a.c\" \"sub/CMakeFiles/t.dir/a.c.o\" \"gcc\" \"sub/CMakeFiles/t.dir/a.c.o.d\"\n  )\n";
         assert_eq!(dependency_files(info), ["/p/a.c", "sub/CMakeFiles/t.dir/a.c.o", "gcc", "sub/CMakeFiles/t.dir/a.c.o.d"]);
+    }
+
+    #[test]
+    fn the_summary_leaves_out_the_system_and_compiler_libraries_on_linux_and_macos() {
+        for p in [
+            "/usr/lib/gcc/x86_64-linux-gnu/14/libgcc.a",
+            "/usr/lib/x86_64-linux-gnu/libc.so.6",
+            "/lib64/ld-linux-x86-64.so.2",
+            "/opt/gcc-14/lib/gcc/x86_64-linux-gnu/14/libgcc.a",
+            "/usr/lib/llvm-18/lib/clang/18/lib/linux/libclang_rt.profile-x86_64.a",
+            "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/lib/libSystem.tbd",
+        ] {
+            assert!(system_library(p), "{p}");
+        }
+        for p in ["/home/me/sensor/build/lib/libsensor_lib.a", "/usr/local/lib/libvendor.a", "/opt/vendor/lib/libdriver.so"] {
+            assert!(!system_library(p), "{p}");
+        }
     }
 }

@@ -50,7 +50,7 @@ pub fn unproven(sources: &[(&str, &[u8])], tables: &BTreeMap<String, NameMd5>) -
             continue;
         };
         if r.md5.is_empty() {
-            why.push(format!("{name}: the debug information records no checksum of it (DWARF 5 records one: build with -gdwarf-5)"));
+            why.push(format!("{name}: the debug information records no checksum of it, so the source is not shown to be the one compiled (DWARF 5 records one: build with -gdwarf-5; Clang can leave it out of a whole unit when one file it reads has none, as was seen with C++ standard library headers)"));
         } else if r.md5.len() > 1 {
             why.push(format!("{name}: the debug information records more than one checksum for it"));
         } else if r.without {
