@@ -912,12 +912,47 @@ pub struct SourceFile {
     /// Shortened path for display.
     pub display: String,
     pub sha256: String,
+    /// The source, one entry per line as its compiler numbers them (index =
+    /// line - 1): the numbering coverage, the line table and `lines` use. A
+    /// C or C++ compiler ends a line at a lone carriage return as well as at
+    /// `\n` and `\r\n`, and rustc ends one at `\n` only.
     pub text: Vec<String>,
+    /// Where each line counted at `\n` alone starts in `text`: entry `n - 1`
+    /// is the 1-based line of `text` that line `n` begins on. Tools that
+    /// count lines at `\n` alone (git, ctags, `grep -n`) number this file
+    /// differently from its compiler. Empty when the two numberings agree,
+    /// which is every file without a lone carriage return its compiler ends a
+    /// line at, and in evidence made before this was recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub newline_lines: Vec<u32>,
     /// One entry per source line (index = line - 1).
     pub lines: Vec<LineCov>,
     pub function_ids: Vec<usize>,
     pub lines_total: usize,
     pub lines_covered: usize,
+}
+
+impl SourceFile {
+    /// The lines of `text`, first and last, that line `n` of this file spans
+    /// when lines are counted at `\n` alone, as git and ctags count them.
+    /// One line where the numberings agree; `None` past the end.
+    pub fn newline_line_span(&self, n: u32) -> Option<(u32, u32)> {
+        if n == 0 {
+            return None;
+        }
+        let last = u32::try_from(self.text.len()).unwrap_or(u32::MAX);
+        if self.newline_lines.is_empty() {
+            return (n <= last).then_some((n, n));
+        }
+        // a map that names no line of `text` (evidence not yet validated)
+        // places nothing
+        let first = *self.newline_lines.get(n as usize - 1)?;
+        if first == 0 || first > last {
+            return None;
+        }
+        let end = self.newline_lines.get(n as usize).map_or(last, |next| next.saturating_sub(1)).min(last);
+        Some((first, end.max(first)))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -2574,6 +2609,16 @@ impl Evidence {
             if f.lines.len() > f.text.len() {
                 return Err(format!("files `{}`: {} coverage lines for {} source lines", f.display, f.lines.len(), f.text.len()));
             }
+            // each `\n` line starts on a line of `text`, the first on the
+            // first, and each after the one before it
+            let n = u32::try_from(f.text.len()).unwrap_or(u32::MAX);
+            let mut prev = 0u32;
+            for (i, &s) in f.newline_lines.iter().enumerate() {
+                if (i == 0 && s != 1) || s <= prev || s > n {
+                    return Err(format!("files `{}`: newlineLines[{i}] = {s} does not start a line of {n} after line {prev}", f.display));
+                }
+                prev = s;
+            }
         }
 
         // `files[].functionIds` is the reverse of `functions[].fileId`, so it
@@ -3151,6 +3196,7 @@ mod tests {
                 // two lines, so a fixture may add a second function on
                 // line 2 without claiming a range past the file's end
                 text: vec!["int f(){}".into(), "int g(){}".into()],
+                newline_lines: Vec::new(),
                 lines: vec![LineCov { count: Some(1) }, LineCov { count: Some(1) }],
                 function_ids: vec![0],
                 lines_total: 2,
@@ -3174,6 +3220,38 @@ mod tests {
             object_mcdc: None,
             mcdc_policy: None,
         }
+    }
+
+    /// A file whose compiler ended lines at a lone `\r`: its `\n` lines map
+    /// onto runs of `text`, and the map is held to that shape.
+    #[test]
+    fn newline_lines_map_each_newline_line_onto_its_run_of_text() {
+        let mut ev = tiny();
+        // as if the file were `a\rb\nc\rd\re\n`: two `\n` lines, five lines
+        ev.files[0].text = ["a", "b", "c", "d", "e"].map(String::from).to_vec();
+        ev.files[0].newline_lines = vec![1, 3];
+        let f = &ev.files[0];
+        assert_eq!(f.newline_line_span(1), Some((1, 2)));
+        assert_eq!(f.newline_line_span(2), Some((3, 5)));
+        assert_eq!((f.newline_line_span(0), f.newline_line_span(3)), (None, None));
+        assert!(ev.validate().is_ok());
+        // without a map each line is its own, up to the file's end
+        let plain = &tiny().files[0];
+        assert_eq!((plain.newline_line_span(2), plain.newline_line_span(3)), (Some((2, 2)), None));
+        // a map that does not start on line 1, goes backwards, or names a
+        // line the file does not have is refused
+        for bad in [vec![2, 3], vec![1, 3, 3], vec![1, 6]] {
+            ev.files[0].newline_lines = bad.clone();
+            assert!(ev.validate().unwrap_err().contains("newlineLines"), "{bad:?}");
+        }
+        // a map not yet validated places nothing outside the file
+        let mut bad = tiny().files[0].clone();
+        bad.newline_lines = vec![0, 2];
+        assert_eq!(bad.newline_line_span(1), None);
+        bad.newline_lines = vec![1, 9];
+        assert_eq!((bad.newline_line_span(1), bad.newline_line_span(2)), (Some((1, 2)), None));
+        // and the map is left out of evidence that has none
+        assert!(!serde_json::to_string(&tiny()).unwrap().contains("newlineLines"));
     }
 
     #[test]

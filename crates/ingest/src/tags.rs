@@ -54,6 +54,85 @@ fn is_universal(bin: &Path) -> bool {
     version_line(bin).map(|v| v.contains("Universal Ctags")).unwrap_or(false)
 }
 
+/// The line of `file.text` that ctags' line `line`, counted at `\n` alone,
+/// stands for. Where the file's compiler ends a line at a lone `\r` too, one
+/// ctags line is several of the evidence's, and ctags' definition is on one
+/// of them:
+///
+/// * an analysed function's, whose coverage starts at `body` (on this `\n`
+///   line, or after it where the brace is on a later one): the last of them
+///   up to `body` that holds its name, the declarator rather than a
+///   prototype before it; else `body` if it is on this `\n` line, else the
+///   first;
+/// * any other: the first of them that holds its name, else the first.
+///
+/// A name is looked for only where ctags gives a plain one, identifiers
+/// joined by `::`, and then as its last identifier, a whole word: the line
+/// that defines it holds it, so the first line that holds it is never past
+/// the definition. ctags normalises the spelling of the rest -- `operator +`,
+/// `~S`, `operator const char*` -- and the source need not spell them so;
+/// they take the first line, or `body`. Past the file's end the line is left
+/// as ctags gave it.
+fn text_line(file: &butterfly_model::SourceFile, line: u32, name: &str, body: Option<u32>) -> u32 {
+    let Some((first, last)) = file.newline_line_span(line) else { return line };
+    let body = body.filter(|&b| b >= first);
+    let on_it = body.filter(|&b| b <= last);
+    let Some(word) = plain_name(name).filter(|_| first != last) else { return on_it.unwrap_or(first) };
+    let named = |l: &u32| l.checked_sub(1).and_then(|i| file.text.get(i as usize)).is_some_and(|t| holds_word(t, word));
+    match body {
+        Some(b) => (first..=b.min(last)).rev().find(named).or(on_it).unwrap_or(first),
+        None => (first..=last).find(named).unwrap_or(first),
+    }
+}
+
+/// The line of `file.text` that ctags' end line `end`, counted at `\n`
+/// alone, stands for: the analysed function's own last line `body_end` where
+/// it falls within that `\n` line, so a function sharing it with the next
+/// one ends where it ends; else the `\n` line's last. Past the file's end the
+/// line is left as ctags gave it.
+fn text_end(file: &butterfly_model::SourceFile, end: u32, body_end: Option<u32>) -> u32 {
+    match file.newline_line_span(end) {
+        Some((first, last)) => body_end.filter(|b| (first..=last).contains(b)).unwrap_or(last),
+        None => end,
+    }
+}
+
+/// A tag's first and last lines in `file.text`, from ctags' `line` and
+/// `end`, counted at `\n` alone. `func` is the analysed function the tag is
+/// linked to by name. Its coverage lines speak for the tag only where they
+/// lie within the tag's own: from the first line of its `\n` line to the
+/// last of the `\n` line ctags ends it on (or of its own `\n` line, where
+/// ctags gives no end). Then the tag is its definition -- its body may start
+/// on a later `\n` line than its name -- and they place the tag within `\n`
+/// lines it shares with others. A tag linked to a function defined
+/// elsewhere -- the other arm of an `#if`, a member of the same name -- is
+/// placed as an unlinked one is. The last line is never before the first.
+fn tag_lines(file: &butterfly_model::SourceFile, line: u32, end: Option<u32>, name: &str, func: Option<&butterfly_model::Function>) -> (u32, Option<u32>) {
+    let own = file.newline_line_span(line).and_then(|(first, last)| {
+        let upto = end.and_then(|e| file.newline_line_span(e)).map_or(last, |(_, el)| el).max(last);
+        func.filter(|g| first <= g.line_start && g.line_start <= g.line_end && g.line_end <= upto)
+    });
+    let start = text_line(file, line, name, own.map(|g| g.line_start));
+    (start, end.map(|e| text_end(file, e, own.map(|g| g.line_end)).max(start)))
+}
+
+fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The last identifier of a ctags name made only of identifiers joined by
+/// `::` (`f`, `n::S::f`); `None` for any other (`operator +`, `~S`,
+/// `S::operator N::Bar`).
+fn plain_name(name: &str) -> Option<&str> {
+    let ident = |s: &str| s.chars().next().is_some_and(|c| !c.is_ascii_digit()) && s.chars().all(is_ident);
+    name.split("::").all(ident).then(|| name.rsplit("::").next()).flatten()
+}
+
+/// Does source line `t` hold the identifier `word` as a whole word?
+fn holds_word(t: &str, word: &str) -> bool {
+    t.match_indices(word).any(|(at, _)| !t[..at].chars().next_back().is_some_and(is_ident) && !t[at + word.len()..].chars().next().is_some_and(is_ident))
+}
+
 /// One raw ctags JSON record, only the fields we use.
 #[derive(serde::Deserialize)]
 struct Raw {
@@ -210,7 +289,13 @@ pub fn produce(ev: &Evidence, evidence_path: &Path, source_root: &Path, ctags: &
             _ => None,
         };
         let file = fid.and_then(|i| ev.files.get(i)).map(|f| f.display.clone()).or_else(|| display_of.get(&abs).cloned()).unwrap_or_else(|| display_name(&abs, Some(&root)));
-        entries.push(Tag { name: r.name, kind, language: r.language.unwrap_or_default(), file, line: r.line, end: r.end, file_id: fid, function_id, scope: r.scope });
+        // ctags counts lines at `\n` alone; the evidence, as the compiler
+        // does, also at a lone `\r`
+        let (line, end) = match fid.and_then(|i| ev.files.get(i)) {
+            Some(f) => tag_lines(f, r.line, r.end, &r.name, function_id.and_then(|i| ev.functions.get(i))),
+            None => (r.line, r.end),
+        };
+        entries.push(Tag { name: r.name, kind, language: r.language.unwrap_or_default(), file, line, end, file_id: fid, function_id, scope: r.scope });
     }
     entries.sort_by(|a, b| (a.file.as_str(), a.line, a.name.as_str()).cmp(&(b.file.as_str(), b.line, b.name.as_str())));
 
@@ -274,6 +359,134 @@ fn sha_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A ctags line in a file whose compiler ended lines at a lone `\r` is
+    /// the first of its compiler lines that names the definition as a word:
+    /// not one where the name is part of a longer one, and the last part of
+    /// a qualified name is the one looked for.
+    #[test]
+    fn a_ctags_line_lands_on_the_compiler_line_that_names_the_definition() {
+        let s = crate::source_lines::split("int fg, gf; /* f_ */\rint f(void) { return 0; }\rnamespace n { int h; }\n", crate::constructs::Lang::C);
+        let file = butterfly_model::SourceFile { text: s.text, newline_lines: s.newline_lines, ..Default::default() };
+        assert_eq!(text_line(&file, 1, "f", None), 2, "`fg`, `gf` and `f_` are not `f`");
+        assert_eq!(text_line(&file, 1, "n::h", None), 3);
+        // a name on none of them falls back to the first; past the end, as is
+        assert_eq!(text_line(&file, 1, "zz", None), 1);
+        assert_eq!(text_line(&file, 7, "f", None), 7);
+        // where the numberings agree, ctags' line is the line
+        let plain = butterfly_model::SourceFile { text: vec!["a".into(), "int f;".into()], ..Default::default() };
+        assert_eq!(text_line(&plain, 1, "f", None), 1);
+        // an analysed function's definition: the declarator up to its body,
+        // past a prototype or a comment naming it on the same `\n` line,
+        // and the line before the body where the brace is on its own
+        let s = crate::source_lines::split("int f(void); /* f */\rint f(void)\r{ return 0; }\n", crate::constructs::Lang::C);
+        let file = butterfly_model::SourceFile { text: s.text, newline_lines: s.newline_lines, ..Default::default() };
+        assert_eq!(text_line(&file, 1, "f", None), 1, "unlinked, the first naming line");
+        assert_eq!(text_line(&file, 1, "f", Some(3)), 2, "the declarator above the body at line 3");
+        assert_eq!(text_line(&file, 1, "f", Some(2)), 2);
+        assert_eq!(text_line(&file, 1, "zz", Some(2)), 2, "no line names it: the body");
+        // a body on a later `\n` line (its brace there): the last line of
+        // this one that names it; one before the `\n` line says nothing
+        assert_eq!(text_line(&file, 1, "f", Some(9)), 2);
+        assert_eq!(text_line(&file, 1, "zz", Some(9)), 1);
+        // a name ctags normalises is not looked for: the first line, or the
+        // function's own -- never a line that merely shares a word with it
+        let s = crate::source_lines::split(
+            "namespace N {\rstruct Bar {};\rstruct S {\r  operator N::Bar() const { return {}; }\r  virtual~S() {}\r};\r}\n",
+            crate::constructs::Lang::Cpp,
+        );
+        let file = butterfly_model::SourceFile { text: s.text, newline_lines: s.newline_lines, ..Default::default() };
+        assert_eq!(text_line(&file, 1, "N::S::operator N::Bar", None), 1, "not `struct Bar` on line 2");
+        assert_eq!(text_line(&file, 1, "operator N::Bar", Some(4)), 4);
+        assert_eq!(text_line(&file, 1, "~S", None), 1);
+        assert_eq!(text_line(&file, 1, "N::S", None), 3, "a qualified plain name is its last identifier");
+    }
+
+    /// Two functions on one `\n` line: ctags ends both on it, and each ends
+    /// on its own last line, not on the `\n` line's.
+    #[test]
+    fn a_ctags_end_line_is_the_functions_own_last_line_within_its_newline_line() {
+        let s = crate::source_lines::split("int f(void) {\r  return 1;\r}\rint g(void) {\r  return 2;\r}\nint h;\n", crate::constructs::Lang::C);
+        let file = butterfly_model::SourceFile { text: s.text, newline_lines: s.newline_lines, ..Default::default() };
+        assert_eq!(text_end(&file, 1, Some(3)), 3, "f ends on its brace");
+        assert_eq!(text_end(&file, 1, Some(6)), 6, "g on its own");
+        // not a linked function, or one whose end is elsewhere: the `\n` line's last
+        assert_eq!(text_end(&file, 1, None), 6);
+        assert_eq!(text_end(&file, 1, Some(7)), 6);
+        assert_eq!(text_end(&file, 2, None), 7);
+        // past the end, as ctags gave it
+        assert_eq!(text_end(&file, 9, Some(3)), 9);
+    }
+
+    /// A tag linked by name to a function defined elsewhere is not placed by
+    /// that function's lines: the `#else` arm's `f` here, with coverage for
+    /// the `#ifdef` arm's on lines 2-4, starts and ends within its own `\n`
+    /// line, the last line never before the first.
+    #[test]
+    fn a_tag_linked_to_a_function_defined_elsewhere_is_placed_on_its_own_lines() {
+        let s = crate::source_lines::split("#ifdef A\nvoid f(void) {\n  return;\r}\r#else\rvoid f(void) { return; }\r#endif\n", crate::constructs::Lang::C);
+        let file = butterfly_model::SourceFile { text: s.text, newline_lines: s.newline_lines, ..Default::default() };
+        assert_eq!(file.newline_lines, vec![1, 2, 3]);
+        let f = butterfly_model::Function { line_start: 2, line_end: 4, ..Default::default() };
+        // ctags: the `#ifdef` arm's at line 2, ending on 3; the `#else` arm's at 3
+        assert_eq!(tag_lines(&file, 2, Some(3), "f", Some(&f)), (2, Some(4)), "the definition coverage saw");
+        assert_eq!(tag_lines(&file, 3, Some(3), "f", Some(&f)), (6, Some(7)), "the other arm's, on its own lines");
+        // and an end ctags gives before its line is moved up to it
+        assert_eq!(tag_lines(&file, 3, Some(2), "f", None), (6, Some(6)));
+    }
+
+    /// A function whose brace is on a later `\n` line than its name: its
+    /// coverage starts at the brace, and still places the tag -- on the
+    /// declarator, not the prototype before it, and ending on its own brace,
+    /// not on the function after it. Coverage (clang) has `f` on 3-5.
+    #[test]
+    fn a_function_whose_brace_is_on_a_later_newline_line_is_still_its_tags() {
+        let s = crate::source_lines::split(
+            "int f(void);\rint f(void)\n{\r  return 1;\r}\rint g(void) { return 2; }\nint main(void) { return f() + g() - 3; }\n",
+            crate::constructs::Lang::C,
+        );
+        let file = butterfly_model::SourceFile { text: s.text, newline_lines: s.newline_lines, ..Default::default() };
+        assert_eq!(file.newline_lines, vec![1, 3, 7]);
+        let f = butterfly_model::Function { line_start: 3, line_end: 5, ..Default::default() };
+        // ctags: f at line 1, ending on 2
+        assert_eq!(tag_lines(&file, 1, Some(2), "f", Some(&f)), (2, Some(5)));
+        // a function that does not lie wholly within the tag's lines is not
+        // its definition: it runs past them, or is not a range at all
+        let past = butterfly_model::Function { line_start: 3, line_end: 9, ..Default::default() };
+        assert_eq!(tag_lines(&file, 1, Some(2), "f", Some(&past)), (1, Some(6)));
+        let reversed = butterfly_model::Function { line_start: 7, line_end: 3, ..Default::default() };
+        assert_eq!(tag_lines(&file, 1, Some(2), "f", Some(&reversed)), (1, Some(6)));
+        // a body before the tag's `\n` line says nothing about it
+        assert_eq!(text_line(&file, 2, "g", Some(1)), 6);
+        // only the tag's own `\n` line is searched, not the brace's
+        let s = crate::source_lines::split("int f(void);\rint f(void)\n{ /* f */\r  return 1;\r}\n", crate::constructs::Lang::C);
+        let file = butterfly_model::SourceFile { text: s.text, newline_lines: s.newline_lines, ..Default::default() };
+        assert_eq!(text_line(&file, 1, "f", Some(3)), 2);
+        // an end ctags gives before the tag's line does not shut out the
+        // function on it, which still picks its declarator over a prototype
+        let s = crate::source_lines::split("int f(void)\n{\r  return 1;\r}\rint g(void);\rint g(void) { return 2; }\n", crate::constructs::Lang::C);
+        let file = butterfly_model::SourceFile { text: s.text, newline_lines: s.newline_lines, ..Default::default() };
+        let g = butterfly_model::Function { line_start: 6, line_end: 6, ..Default::default() };
+        assert_eq!(tag_lines(&file, 2, Some(1), "g", Some(&g)), (6, Some(6)));
+        // without a prototype, and the whole name line its own
+        let s = crate::source_lines::split("int f(void)\n{\r  return 1;\r}\rint g(void) { return 2; }\n", crate::constructs::Lang::C);
+        let file = butterfly_model::SourceFile { text: s.text, newline_lines: s.newline_lines, ..Default::default() };
+        let f = butterfly_model::Function { line_start: 2, line_end: 4, ..Default::default() };
+        assert_eq!(tag_lines(&file, 1, Some(2), "f", Some(&f)), (1, Some(4)));
+    }
+
+    /// Which ctags names are looked for, and how.
+    #[test]
+    fn only_a_plain_name_is_looked_for_and_as_a_whole_word() {
+        assert_eq!(plain_name("f"), Some("f"));
+        assert_eq!(plain_name("n::S::f_2"), Some("f_2"));
+        for odd in ["operator +", "S::operator ==", "operator N::Bar", "N::S::operator N::Bar", "~S", "S::~S", "operator new[]", "", "a::", "::a", "2x"] {
+            assert_eq!(plain_name(odd), None, "{odd:?}");
+        }
+        assert!(holds_word("int f(void) {", "f"));
+        assert!(!holds_word("int fg, gf, f_;", "f"));
+        assert!(holds_word("é f", "f"), "a multi-byte neighbour is sliced on its boundary");
+    }
 
     /// A stand-in that answers `--version` the way Universal Ctags does.
     fn fake_ctags(tag: &str) -> PathBuf {

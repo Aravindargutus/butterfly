@@ -200,6 +200,7 @@ pub fn evidence(object: ObjectMcdc) -> Evidence {
         display: "src/main.rs".into(),
         sha256: String::new(),
         text: text.iter().map(|s| s.to_string()).collect(),
+        newline_lines: Vec::new(),
         lines: [3, 3, 2, 3].iter().map(|c| LineCov { count: Some(*c) }).collect(),
         function_ids: vec![0],
         lines_total: 4,
