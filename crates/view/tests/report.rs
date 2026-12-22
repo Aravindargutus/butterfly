@@ -81,6 +81,7 @@ fn minimal() -> Evidence {
             display: "a.c".into(),
             sha256: String::new(),
             text: vec!["int f(){".into(), "}".into()],
+            newline_lines: Vec::new(),
             lines: vec![LineCov { count: Some(3) }, LineCov { count: Some(3) }],
             function_ids: vec![0],
             lines_total: 2,

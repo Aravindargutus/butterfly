@@ -66,6 +66,21 @@ this one.
 
 ### Fixed
 
+- **A C or C++ file with a lone carriage return is numbered as its compiler
+  numbers it.** clang and GCC end a line at a `\r` not followed by `\n`, as
+  at `\n` and `\r\n`, and number the coverage export and the line table that
+  way; ingest split the source at `\n` alone. So in such a file every count
+  after the first lone `\r` sat on the wrong line in the evidence, the viewer
+  and the trace, and a function past the file's `\n` count stopped the
+  ingest. The source is now split where the compiler ends a line (rustc ends
+  one at `\n` alone, so a Rust file is split as before). Such a file is named
+  in a caveat, and records where each `\n` line starts (`newlineLines`), so
+  the definition index moves ctags' lines onto the evidence's. A baseline
+  taken before reads the functions of such a file as changed, and a
+  source-to-object review recorded before is filed under the function's old
+  text and no longer matches it; reviews of a line keep their keys. Where a
+  file's only lone `\r` ends its last line, git counts the same lines, and
+  nothing is recorded or said.
 - **The image's code without source-coverage evidence is counted once per
   address.** An address with several names, such as an ELF C1 that is its
   C2, or functions the compiler or the linker folded into one body (an

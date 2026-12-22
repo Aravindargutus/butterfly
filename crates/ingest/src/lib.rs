@@ -35,6 +35,7 @@ pub mod reqcsv;
 pub mod reqmd;
 pub mod reqtext;
 pub mod revision;
+pub mod source_lines;
 pub mod stack;
 pub mod tags;
 pub mod trace;
@@ -1152,7 +1153,9 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
             bail!("reading source {}: {why}", cf.filename);
         };
         inputs.push(artifact("source", path, bytes));
-        let text: Vec<String> = String::from_utf8_lossy(bytes).lines().map(str::to_string).collect();
+        // split where the compiler ends a line, so each coverage count lands
+        // on the line it was counted for
+        let source_lines::SourceLines { text, newline_lines } = source_lines::split(&String::from_utf8_lossy(bytes), constructs::Lang::from_path(&cf.filename));
         let counts = coverage::line_counts(cf, text.len());
         let lines: Vec<LineCov> = counts.iter().map(|c| LineCov { count: *c }).collect();
         let lines_total = counts.iter().filter(|c| c.is_some()).count();
@@ -1169,11 +1172,20 @@ pub fn ingest(opts: &IngestOptions) -> Result<Evidence> {
             display: display_path(&cf.filename, root.as_deref()),
             sha256: sha_hex(bytes),
             text,
+            newline_lines,
             lines,
             function_ids: Vec::new(),
             lines_total,
             lines_covered,
         });
+    }
+    let renumbered: Vec<&str> = files.iter().filter(|f| !f.newline_lines.is_empty()).map(|f| f.display.as_str()).collect();
+    if !renumbered.is_empty() {
+        caveats.push(format!(
+            "{} C/C++ source file(s) end a line at a lone carriage return (a `\\r` not followed by `\\n`), as their compiler does. Their lines are numbered here as the compiler numbers them, for coverage and the line table alike; git, ctags and editors that end a line only at `\\n` count fewer lines in them, so their line numbers differ: {}",
+            renumbered.len(),
+            renumbered.join(", ")
+        ));
     }
     let resolve_file = |p: &str| -> Option<usize> {
         let norm = objectcode::normalize(Path::new(p));

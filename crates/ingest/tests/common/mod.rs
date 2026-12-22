@@ -18,6 +18,7 @@ pub fn file(lines: &[&str], counts: &[Option<u64>]) -> SourceFile {
         display: "demo.c".into(),
         sha256: String::new(),
         text: lines.iter().map(|s| s.to_string()).collect(),
+        newline_lines: Vec::new(),
         lines: counts.iter().map(|c| LineCov { count: *c }).collect(),
         function_ids: vec![],
         lines_total: counts.iter().filter(|c| c.is_some()).count(),
