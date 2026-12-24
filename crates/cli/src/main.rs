@@ -2,7 +2,11 @@
 // Copyright (c) 2026 Dhakshnamoorthy Durgaraj
 
 mod builder;
+mod collect;
+mod init;
 mod omcdc;
+mod prepare;
+mod record;
 mod run;
 
 use anyhow::{Context, Result};
@@ -33,6 +37,157 @@ enum Cmd {
     Omcdc {
         #[command(subcommand)]
         cmd: omcdc::OmcdcCmd,
+    },
+    /// Set Butterfly up on a project as it is laid out: find its CMake
+    /// build and registered tests, and map its own record files, or create
+    /// commented templates for the missing record families. Shows the plan
+    /// -- every folder and file it would create, and the butterfly.toml
+    /// change -- with its configuration and plan digests, and writes only
+    /// once it is approved. It runs no CMake, CTest, build or test, and
+    /// never edits sources, tests, build scripts, ignore files or an
+    /// existing [trace] section. Exit 2 when a choice is unresolved or
+    /// refused, or the project changed before applying; nothing is
+    /// written then.
+    Init {
+        /// The project root: the CMake source root. Default: here.
+        dir: Option<PathBuf>,
+        /// The configured CMake build to use, when there is more than one.
+        #[arg(long)]
+        build: Option<PathBuf>,
+        /// The executable the tests run, when they run more than one.
+        #[arg(long)]
+        target: Option<PathBuf>,
+        /// The new run folder `butterfly collect` is to write: one the
+        /// checkout ignores, or outside it.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// use: name the project's record files in a new [trace] section;
+        /// templates: create commented templates for missing families;
+        /// skip: leave traceability alone.
+        #[arg(long)]
+        trace: Option<init::TraceMode>,
+        /// The software level, A to D, for a new [trace] section.
+        #[arg(long)]
+        level: Option<String>,
+        /// A requirement record file to use (repeat for more).
+        #[arg(long)]
+        requirements: Vec<PathBuf>,
+        /// A test case record file to use (repeat for more).
+        #[arg(long)]
+        cases: Vec<PathBuf>,
+        /// A test procedure record file to use (repeat for more).
+        #[arg(long)]
+        procedures: Vec<PathBuf>,
+        /// A record family to create a template for: system, high-level,
+        /// low-level, cases or procedures, optionally =PATH (a .yaml.in
+        /// path relative to the root). Repeat for more.
+        #[arg(long = "template")]
+        templates: Vec<String>,
+        /// Show the plan and write nothing.
+        #[arg(long)]
+        preview: bool,
+        /// Never prompt: an unresolved choice or a missing approval exits 2.
+        #[arg(long = "non-interactive")]
+        non_interactive: bool,
+        /// Create a new C or C++ project (CMake, CTest) in DIR, a new or
+        /// empty folder: c or c++. Nothing is configured, built or run.
+        #[arg(long, value_name = "LANGUAGE")]
+        starter: Option<String>,
+        /// Starter: add SAMPLE code and SAMPLE CTest tests of it.
+        #[arg(long = "sample-tests")]
+        sample_tests: bool,
+        /// Starter: add SAMPLE code with an illustrative @satisfies tag.
+        #[arg(long = "sample-tags")]
+        sample_tags: bool,
+        /// Starter: add a new .gitignore for the build and run folders.
+        #[arg(long = "ignore-file")]
+        ignore_file: bool,
+        /// Starter: the build system; only cmake is supported.
+        #[arg(long)]
+        generator: Option<String>,
+        /// Starter: the test runner; only ctest is supported.
+        #[arg(long)]
+        runner: Option<String>,
+        /// Apply without a prompt when the configuration digest is this one,
+        /// given in full (sha256:...).
+        #[arg(long = "approve-config")]
+        approve_config: Option<String>,
+        /// Offer the collection although butterfly.toml is untracked or
+        /// differs from its commit: a diagnostic run, credited with
+        /// nothing, approved on its own. Without it no collection is offered
+        /// until the configuration is committed. Butterfly never commits.
+        #[arg(long)]
+        diagnostic: bool,
+    },
+    /// Make Butterfly's own builds of an analysis build, from its cache: a
+    /// reference build with its settings as they are, and a coverage build
+    /// with only the coverage options added, each in a folder of its own
+    /// named after the seed's SHA-256, built in full with every compile and
+    /// link recorded. The analysis build is never written to.
+    Prepare {
+        /// The configured and built analysis build (CMake, Unix Makefiles or
+        /// Ninja, configured with -DCMAKE_EXPORT_COMPILE_COMMANDS=ON).
+        #[arg(long = "analysis-build")]
+        analysis_build: PathBuf,
+        /// Where coverage builds are kept; `<checkout>-builds` beside the
+        /// checkout by default. Never inside the checkout or the build.
+        #[arg(long)]
+        builds: Option<PathBuf>,
+        /// The seed SHA-256 the approved plan names (`init` writes it): the
+        /// analysis build's settings must still make that seed.
+        #[arg(long)]
+        seed: Option<String>,
+    },
+    /// The compiler and linker launcher of the builds `prepare` makes: runs
+    /// the step given after `--` and records it in DIR. Not for use by hand.
+    #[command(hide = true)]
+    RecordStep {
+        /// `compile` or `link`.
+        kind: String,
+        /// The folder the build's steps are recorded in.
+        dir: PathBuf,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Run each test of a CMake build on its own, in a fresh folder with its
+    /// own profile and JUnit report, and publish the closed run: the
+    /// results (butterfly-results/1) and a run record holding the SHA-256
+    /// of every file. `ingest --run` takes the folder.
+    Collect {
+        /// The configured and built CMake build directory, its executable
+        /// instrumented with -fprofile-instr-generate -fcoverage-mapping.
+        #[arg(long)]
+        build: PathBuf,
+        /// The run folder to create: it must not exist. Nothing there is
+        /// ever replaced or deleted, a previous run included.
+        #[arg(long)]
+        out: PathBuf,
+        /// The project configuration whose trace records the results'
+        /// case and procedure versions come from.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// The directory with the compiler's llvm-profdata and llvm-cov.
+        #[arg(long = "llvm-bin")]
+        llvm_bin: Option<PathBuf>,
+        /// Only this CTest test (repeat for more).
+        #[arg(long = "test")]
+        tests: Vec<String>,
+        /// The setup plan this command was printed by, as `butterfly init`
+        /// printed it once the plan was applied: a reference recorded in the
+        /// run and its evidence, not checked; given only with --operation.
+        #[arg(long, value_name = "DIGEST")]
+        plan: Option<String>,
+        /// The digest of the collection `butterfly init` planned: checked
+        /// against the tests registered, the executable, the tools, the run
+        /// folder and the settings before anything runs.
+        #[arg(long, value_name = "DIGEST")]
+        operation: Option<String>,
+        /// Collect a diagnostic run: credited with nothing, whatever the
+        /// checkout is when it runs. `butterfly init --diagnostic` prints it
+        /// on the collection it offers while butterfly.toml is uncommitted,
+        /// so the decision travels with the command (Module 05 V01/V03).
+        #[arg(long, conflicts_with = "operation")]
+        diagnostic: bool,
     },
     /// Parse compiler/coverage artifacts into an evidence database (JSON).
     Ingest {
@@ -80,8 +235,32 @@ enum Cmd {
         /// *.json inside is taken as one test, named by its file stem. The
         /// merged --coverage export stays the source of every count; these
         /// only add attribution.
+        ///
+        /// Such an export carries a test's name and nothing that ties it to
+        /// an execution, so it gives no per-test reach: claims, the
+        /// requirements matrix and the trace use only --run's.
         #[arg(long = "tests")]
         tests: Vec<PathBuf>,
+        /// A run folder written by `butterfly collect`. Every link in it is
+        /// verified first: the record's digest, every file's, each test's
+        /// outcome in its JUnit report and the results, and the executable.
+        /// Its merged export is the coverage, its executable is the object
+        /// analysed (an --object that is not it is refused), and each
+        /// test's own export is attributed to that execution. A broken link
+        /// refuses the whole run (exit 3), and nothing is written. A run of
+        /// other sources than those analysed now, of a checkout that was not
+        /// clean, built by Apple clang, or of sources its DWARF 5 line tables
+        /// do not prove it was compiled from is shown as diagnostic and
+        /// credits no test.
+        #[arg(long = "run", conflicts_with_all = ["tests", "coverage", "monarch_profiles"])]
+        run: Option<PathBuf>,
+        /// The digest of the collection `butterfly init` planned, as init
+        /// printed it on this command: a planned run is ingested only with
+        /// it, and only when its record is that operation. A run collected
+        /// without one is ingested without it, labelled as a selection not
+        /// independently approved.
+        #[arg(long = "operation", value_name = "DIGEST", requires = "run")]
+        operation: Option<String>,
         /// A Monarch results file (monarch-result/1): requirements-based test
         /// verdicts to record beside the coverage. Read whole or refused.
         #[arg(long = "monarch-results")]
@@ -839,12 +1018,79 @@ fn expand_test_exports(given: &[PathBuf]) -> Result<Vec<PathBuf>> {
 /// to one recomputed through another -- and the profile to use: `profile`
 /// when given, else the configuration's `default_profile`.
 fn trace_config_at(path: &std::path::Path, profile: Option<&str>) -> Result<(butterfly_trace::config::Config, butterfly_trace::model::Profile)> {
-    let cfg = butterfly_trace::config::load_canonical(path).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let cfg = match butterfly_trace::config::load_canonical(path) {
+        Ok(c) => c,
+        // a source root the configuration cannot give is a configuration
+        // error: exit 2 (draft 4.1, Q)
+        Err(e) if e.contains("[trace] source_root") => {
+            eprintln!("Error: {e}");
+            std::process::exit(2);
+        }
+        Err(e) => return Err(anyhow::anyhow!("{e}")),
+    };
+    // the source root as this path names it, before links are resolved
+    let mut cfg = cfg;
+    let named = path.parent().map(|d| match cfg.source_root_written.as_deref() {
+        Some(w) => d.join(w),
+        None => d.to_path_buf(),
+    });
+    cfg.source_root_named = named.map(|n| butterfly_trace::code::lexical(&n));
     let profile = match profile {
         None => cfg.profile,
         Some(p) => butterfly_trace::model::Profile::parse(p).ok_or_else(|| anyhow::anyhow!("--profile {p:?} is not a profile; the profiles are development and release"))?,
     };
     Ok((cfg, profile))
+}
+
+/// The configuration's source root against the evidence's (draft 4.1, Q):
+/// it must be a folder, and the root the evidence records it read, compared
+/// resolved. Refused with exit 2, naming both, before anything is written.
+fn trace_root_matches(config: &std::path::Path, cfg: &butterfly_trace::config::Config, evidence: &std::path::Path, ev: &butterfly_model::Evidence) {
+    let written = cfg.source_root_written.as_deref().map(|w| format!(" {w:?}")).unwrap_or_default();
+    if cfg.source_root.canonicalize().is_err() {
+        // the folder the evidence was taken from, no longer there: the
+        // project moved, and the evidence is stale, not the configuration
+        let named = cfg.source_root_named.clone().unwrap_or_else(|| butterfly_trace::code::lexical(&cfg.source_root));
+        if butterfly_trace::code::evidence_root(ev).is_some_and(|r| r == named || r == butterfly_trace::code::lexical(&cfg.source_root)) {
+            evidence_is_current(evidence, ev);
+        }
+        eprintln!("Error: {}: [trace] source_root{written} is {}, which is not a folder", config.display(), cfg.source_root.display());
+        eprintln!("       write it relative to this file's directory, naming the folder the analysis read, or leave it out to use this file's directory");
+        std::process::exit(2);
+    };
+    // the evidence's root as saved, never resolved again (review of 51e3c49)
+    if let Some((ours, theirs)) = butterfly_trace::code::source_root_conflict(cfg, ev) {
+        eprintln!(
+            "Error: {}: [trace] source_root is {}, but the evidence {} identifies the source root {}: claims would be read against other files than the ones measured",
+            config.display(),
+            ours.display(),
+            evidence.display(),
+            theirs.display()
+        );
+        eprintln!("       set source_root to that folder, relative to this file's directory, or trace evidence ingested from {}", ours.display());
+        std::process::exit(2);
+    }
+    evidence_is_current(evidence, ev);
+}
+
+/// The evidence as a snapshot of the project (V1 support rule): when the
+/// project no longer matches it, nothing is credited from it now. Refused
+/// with exit 3 and nothing written; the evidence itself is left as it is,
+/// for historical review.
+fn evidence_is_current(evidence: &std::path::Path, ev: &butterfly_model::Evidence) {
+    let changed = butterfly_model::claimcheck::snapshot_changes(ev);
+    if changed.is_empty() {
+        return;
+    }
+    eprintln!("stale    : project changes detected. The current project no longer matches the collected coverage evidence {}", evidence.display());
+    for c in changed.iter().take(10) {
+        eprintln!("           {c}");
+    }
+    if changed.len() > 10 {
+        eprintln!("           and {} more", changed.len() - 10);
+    }
+    eprintln!("           Rebuild and rerun your tests to refresh the evidence (prepare, collect, ingest). The evidence is kept as it is, for historical review, and earns no current credit");
+    std::process::exit(3);
 }
 
 /// An evidence file for trace, read and refused when inconsistent exactly as
@@ -1046,6 +1292,82 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Omcdc { cmd } => omcdc::run(cmd),
+        Cmd::Init {
+            dir,
+            build,
+            target,
+            out,
+            trace,
+            level,
+            requirements,
+            cases,
+            procedures,
+            templates,
+            preview,
+            non_interactive,
+            approve_config,
+            diagnostic,
+            starter,
+            sample_tests,
+            sample_tags,
+            ignore_file,
+            generator,
+            runner,
+        } => {
+            let o = init::Options {
+                root: dir.unwrap_or_else(|| PathBuf::from(".")),
+                build,
+                target,
+                out,
+                trace,
+                level,
+                requirements,
+                cases,
+                procedures,
+                templates,
+                preview,
+                non_interactive,
+                approve_config,
+                diagnostic,
+                starter,
+                sample_tests,
+                sample_tags,
+                ignore_file,
+                generator,
+                runner,
+            };
+            let code = init::run(&o)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Cmd::RecordStep { kind, dir, command } => {
+            let code = record::run(&kind, &dir, &command)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Cmd::Prepare { analysis_build, builds, seed } => {
+            let code = prepare::run(&prepare::Options { analysis: analysis_build, builds, seed })?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Cmd::Collect { build, out, config, llvm_bin, tests, plan, operation, diagnostic } => {
+            // the versions are read by collect once its entry snapshot is
+            // taken, so a record changed before it is seen (Module 04 F1)
+            let versions: Option<Box<dyn Fn() -> Result<butterfly_trace::results::Digests>>> = config.clone().map(|c| {
+                Box::new(move || {
+                    let (cfg, profile) = trace_config_at(&c, None)?;
+                    Ok(butterfly_trace::results::digests(&butterfly_trace::records::load(&cfg, profile)))
+                }) as Box<dyn Fn() -> Result<butterfly_trace::results::Digests>>
+            });
+            collect::collect(&collect::Options { build, out, llvm_bin, tests, versions, plan, config, operation, diagnostic })?;
+            Ok(())
+        }
         Cmd::Ingest {
             dir,
             coverage,
@@ -1059,6 +1381,8 @@ fn main() -> Result<()> {
             stack_usage,
             requirements,
             tests,
+            run,
+            operation,
             monarch_results,
             monarch_profiles,
             object_mcdc,
@@ -1103,6 +1427,7 @@ fn main() -> Result<()> {
             if build_info.is_some() {
                 opts.build_info = build_info;
             }
+            let root_given = source_root.clone();
             if source_root.is_some() {
                 opts.source_root = source_root;
             }
@@ -1117,6 +1442,353 @@ fn main() -> Result<()> {
             }
             if !tests.is_empty() {
                 opts.tests = expand_test_exports(&tests)?;
+            }
+            let mut run_export: Option<String> = None;
+            let mut verified: Option<collect::Verified> = None;
+            let mut unmeasured: Vec<butterfly_model::UnmeasuredExecution> = Vec::new();
+            let mut equivalence: Option<butterfly_model::BuildEquivalence> = None;
+            // the coverage build's own object code and debug information,
+            // to fall back to when a transfer does not hold
+            let mut coverage_view = None;
+            // a transfer's announcement, made once the line table is checked
+            // too: the outcome and the object code are printed once, as
+            // decided (review of f687ced, P2)
+            let mut transfer_note: Option<String> = None;
+            // the run and its executable, copied privately: what is
+            // verified and analysed (Module 05 F1); and the copies' paths
+            // with the names they stand for, for what is shown and written
+            let mut acquired: Option<collect::Acquired> = None;
+            let mut relocations: Vec<(String, String)> = Vec::new();
+            if let (None, Some(given)) = (&run, &root_given) {
+                source_root_folder(given);
+            }
+            if let Some(dir) = &run {
+                // verified whole before anything of it is used: one broken
+                // link and no test of the run is credited, and the output is
+                // left as it was
+                if let Some(why) = collect::unfinished(dir) {
+                    eprintln!("refused  : run {}: {why}", dir.display());
+                    eprintln!("           no test of it is credited, and nothing was written");
+                    std::process::exit(3);
+                }
+                collect::pause_on("BUTTERFLY_INGEST_PAUSE", "record");
+                let acq = match collect::acquire(dir) {
+                    Ok(a) => a,
+                    Err(why) => {
+                        eprintln!("refused  : run {}: {why}", dir.display());
+                        eprintln!("           no test of this run is credited; collect the tests again with `butterfly collect`");
+                        std::process::exit(3);
+                    }
+                };
+                collect::pause_on("BUTTERFLY_INGEST_PAUSE", "acquired");
+                let verified_copies = collect::verify_acquired(&acq);
+                collect::pause_on("BUTTERFLY_INGEST_PAUSE", "verified");
+                let acq = acquired.insert(acq);
+                let mut v = match verified_copies {
+                    Ok(v) => v,
+                    Err(why) => {
+                        eprintln!("refused  : run {}: {why}", dir.display());
+                        eprintln!("           no test of this run is credited; collect the tests again with `butterfly collect`");
+                        std::process::exit(3);
+                    }
+                };
+                // the run's integrity is decided first; then a root given
+                // must be a folder, and the one the run read (draft 4.1, I)
+                if let Some(given) = &root_given {
+                    let given = source_root_folder(given);
+                    let ran = v.source_root.canonicalize().unwrap_or_else(|_| v.source_root.clone());
+                    if !v.source_root.as_os_str().is_empty() && given != ran {
+                        eprintln!(
+                            "refused  : --source-root {} is not the source root the run read, {}: claims would be read against other files than the ones measured",
+                            given.display(),
+                            ran.display()
+                        );
+                        eprintln!("           nothing was written; leave --source-root out to use the run's own root, or collect again from {}", given.display());
+                        std::process::exit(2);
+                    }
+                }
+                // the run is ingested as the operation approved, or, collected
+                // without one, labelled so (Module 04 F2)
+                let refuse_operation = |why: String| -> ! {
+                    eprintln!("refused  : run {}: {why}", dir.display());
+                    eprintln!("           nothing was written");
+                    std::process::exit(3);
+                };
+                match (&v.operation, &operation) {
+                    // the digest expected is the one init printed, never one
+                    // read from the run itself (A2)
+                    (Some(_), None) => {
+                        refuse_operation("it was collected under an operation init planned: give --operation with the digest init printed on its ingest command".to_string())
+                    }
+                    (Some(d), Some(g)) if g != d => {
+                        refuse_operation(format!("--operation {g} is not the operation the run was collected under: give the digest init printed for this collection"))
+                    }
+                    (None, Some(g)) => refuse_operation(format!("--operation {g} was given, and the run was collected without an operation init planned")),
+                    (Some(_), Some(_)) => {}
+                    (None, None) => eprintln!("selection: selection not independently approved (run {} was collected without an operation init planned)", v.run_id),
+                }
+                for (copy, named) in [(acq.dir.clone(), dir.clone()), (acq.executable.clone(), v.executable.clone())] {
+                    let named = named.display().to_string();
+                    if let Ok(c) = copy.canonicalize() {
+                        relocations.push((c.display().to_string(), named.clone()));
+                    }
+                    relocations.push((copy.display().to_string(), named));
+                }
+                eprintln!("run      : {} ({}, {} execution(s), every digest verified on the copies acquired)", dir.display(), v.run_id, v.executions.len());
+                // the run's objects are read with the governing directory's
+                // llvm-objdump, the reader matched to the compiler, unless
+                // --llvm-bin names one: never a Rust toolchain's (Module 08 H5)
+                match (&opts.llvm_bin, &v.governing) {
+                    (None, Some(g)) if !g.join("llvm-objdump").is_file() => {
+                        eprintln!(
+                            "refused  : run {}: its governing tool directory {} has no llvm-objdump, the reader of its objects matched to its compiler",
+                            dir.display(),
+                            g.display()
+                        );
+                        eprintln!("           nothing was written; restore the approved llvm-objdump in {}, or prepare and collect the run again", g.display());
+                        std::process::exit(3);
+                    }
+                    (None, g) => opts.llvm_bin = g.clone(),
+                    // a reader outside the run's approved configuration is
+                    // never used for credited evidence: the same directory
+                    // by another path (a symlink) is the same tools, any
+                    // other is refused before it runs (review of 02296f4,
+                    // P1)
+                    (Some(given), Some(g)) if std::fs::canonicalize(given).ok().is_none() || std::fs::canonicalize(given).ok() != std::fs::canonicalize(g).ok() => {
+                        eprintln!(
+                            "refused  : run {}: --llvm-bin {} is not its governing tool directory {}, the LLVM tools the run was approved and collected with",
+                            dir.display(),
+                            given.display(),
+                            g.display()
+                        );
+                        eprintln!(
+                            "           nothing was written; leave out --llvm-bin to read the run with {}, or prepare and collect again with the tools you mean",
+                            g.display()
+                        );
+                        std::process::exit(3);
+                    }
+                    _ => {}
+                }
+                if let Some(d) = &v.operation {
+                    eprintln!("operation: {d} (the collection init planned, checked before the tests ran)");
+                }
+                if let Some(p) = &v.plan {
+                    eprintln!("plan     : {p} (the setup plan the collect command was printed by: a reference, not checked)");
+                }
+                // What is analysed is what the tests ran: the one executable
+                // the run recorded, by its digest. An object given or found
+                // in the directory that is not it, and an export found there
+                // that is not the run's, are refused, never set aside
+                // quietly (review of 8d0f205, P1-02).
+                let refuse = |why: String| -> ! {
+                    eprintln!("refused  : run {}: {why}", dir.display());
+                    eprintln!("           nothing was written");
+                    std::process::exit(3);
+                };
+                if !opts.coverage_json.as_os_str().is_empty() {
+                    let found = std::fs::read(&opts.coverage_json).map(|b| collect::sha256_hex(&b)).unwrap_or_default();
+                    if found != v.export_sha256 {
+                        refuse(format!(
+                            "{} was found in the directory given, and it is not the run's coverage: leave the directory out, the run gives the coverage",
+                            opts.coverage_json.display()
+                        ));
+                    }
+                }
+                run_export = Some(v.export_sha256.clone());
+                opts.coverage_json = v.export.clone();
+                if opts.objects.is_empty() {
+                    opts.objects = vec![v.executable_copy.clone()];
+                }
+                if opts.objects.len() > 1 {
+                    refuse(format!(
+                        "{} objects are selected ({}); the run's tests ran one executable, {}: give it alone with --object, or none",
+                        opts.objects.len(),
+                        opts.objects.iter().map(|o| o.display().to_string()).collect::<Vec<_>>().join(", "),
+                        v.executable.display()
+                    ));
+                }
+                let given = opts.objects[0].clone();
+                match std::fs::read(&given).map(|b| collect::sha256_hex(&b)) {
+                    Ok(sha) if sha == v.executable_sha256 => {}
+                    Ok(sha) => refuse(format!(
+                        "the object {} (SHA-256 {sha}) is not the executable the tests ran, {} (SHA-256 {})",
+                        shown(&given, &relocations),
+                        v.executable.display(),
+                        v.executable_sha256
+                    )),
+                    Err(e) => refuse(format!("the object {} cannot be read: {e}", shown(&given, &relocations))),
+                }
+                // the object given is the executable by its bytes: what is
+                // analysed is the copy verified as it
+                let object = v.executable_copy.clone();
+                opts.objects = vec![object.clone()];
+                opts.objects_left_out.clear();
+                if let Some((dwarf, _)) = &v.dwarf {
+                    opts.dwarf = vec![(object.clone(), dwarf.clone())];
+                }
+                // the analysis build this coverage build was prepared from:
+                // the coverage is transferred to its object code only when
+                // the two are shown to be the same program but for the
+                // instrumentation, by the files of both (BF-SETUP-010); no
+                // option or origin changes that (BF-SETUP-047)
+                coverage_view = Some((opts.objects.clone(), opts.dwarf.clone()));
+                // what LLVM counted under a profile name two functions share
+                // is neither's, whatever the builds' records say or whether
+                // they are there (review of 8fe66b8, P1)
+                // a run that does not say (one collected by an earlier
+                // version): read from its own verified raw profiles, with the
+                // llvm-profdata that collected them; still unknown, nothing
+                // counted is any function's (review of 6210b60, P1)
+                if let Err(why) = &v.ownership {
+                    let read = match &v.llvm_profdata {
+                        _ if v.raw_profiles.is_empty() => Err(format!("{why}, and it holds no raw profile to read")),
+                        // the run records no digest of the tool: it is read
+                        // with only when it is of the LLVM version that
+                        // compiled the run (review of 6210b60)
+                        Some(tool) if tool.is_file() => match collect::llvm_tool_matches(tool, v.compiler_version.as_deref()) {
+                            Ok(()) => collect::shared_profile_names(tool, &v.raw_profiles).map_err(|e| format!("{why}, and its raw profiles cannot be read now ({e:#})")),
+                            Err(e) => Err(format!("{why}, and {e}")),
+                        },
+                        Some(tool) => Err(format!("{why}, and the llvm-profdata that collected it, {}, is not there to read its raw profiles", tool.display())),
+                        None => Err(format!("{why}, and it names no llvm-profdata to read its raw profiles with")),
+                    };
+                    match read {
+                        Ok(names) => {
+                            eprintln!(
+                                "note     : the run does not record which functions own its counters (collected by an earlier version): read now from its {} raw profile(s) with {}",
+                                v.raw_profiles.len(),
+                                v.llvm_profdata.as_ref().map(|t| t.display().to_string()).unwrap_or_default()
+                            );
+                            v.ownership = Ok(names);
+                        }
+                        Err(e) => {
+                            eprintln!("note     : {e}: no function's counts are shown as measured; collect again to measure them");
+                            opts.withhold_all = Some(e.clone());
+                            v.ownership = Err(e);
+                        }
+                    }
+                }
+                opts.withhold_functions = v.ownership.clone().unwrap_or_default();
+                if let Some(a) = &v.analysis_build {
+                    // the run's own coverage build: the sources it generated
+                    // (a configured header) are read from it, and from
+                    // nowhere else outside the source root
+                    opts.source_roots_also = vec![v.build.clone()];
+                    use butterfly_ingest::equivalence as eq;
+                    // from the run's own copies of both builds' records and of
+                    // the reference executable, and the analysis executable's
+                    // bytes, checked against the digest the run recorded
+                    let mut e = match (&v.equivalence, &v.analysis_executable) {
+                        (Some(files), Some(x)) => eq::check(&eq::Inputs {
+                            reference_steps: &files.reference_steps,
+                            coverage_steps: &files.coverage_steps,
+                            reference_executable: &files.reference_executable,
+                            analysis_build: a,
+                            analysis_executable: x,
+                            analysis_executable_sha256: v.analysis_executable_sha256.as_deref(),
+                            // named as the run recorded it, which is the
+                            // name the builds' records link it under; its
+                            // bytes are the verified copy's, by digest. The
+                            // private copy's path names no link in either
+                            // record (found in Module 08 work, a regression
+                            // of Module 05 F1)
+                            coverage_executable: &v.executable,
+                            coverage_executable_sha256: &v.executable_sha256,
+                        }),
+                        _ => eq::Equivalence {
+                            status: eq::Status::Unavailable,
+                            findings: vec![match &v.equivalence_unavailable {
+                                Some(why) => format!("the run holds no record of how its coverage build and the reference build were built: {why}. Prepare and collect again"),
+                                None => "the run holds no record of how its coverage build and a reference build were built: the coverage build was prepared by an earlier version of Butterfly, or the analysis build has no executable where the coverage build has its own. Prepare and collect again".into(),
+                            }],
+                            units: 0,
+                            libraries: (Vec::new(), Vec::new()),
+                            shared_names: Vec::new(),
+                            shared_sources: Default::default(),
+                        },
+                    };
+                    // and the names the builds' records show shared (review
+                    // of the matrix r2, P1)
+                    for n in &e.shared_names {
+                        if !opts.withhold_functions.contains(n) {
+                            opts.withhold_functions.push(n.clone());
+                        }
+                    }
+                    opts.withhold_owners = e.shared_sources.clone();
+                    let analysis_sha = v.analysis_executable_sha256.clone();
+                    if e.status == eq::Status::Proven && cfg!(target_os = "macos") && v.analysis_dwarf.is_none() {
+                        e.status = eq::Status::Unavailable;
+                        e.findings.push(
+                            "the run holds no debug information for the analysis build's executable (no line table), so its object code cannot be read: build it with debug information (RelWithDebInfo, or -g), then prepare and collect again".into(),
+                        );
+                    }
+                    if e.status == eq::Status::Proven {
+                        let x = v.analysis_executable.clone().expect("a proven equivalence names the executable");
+                        transfer_note = Some(format!(
+                            "analysis : {} -- its executable is the reference build's program, and the reference and coverage builds compiled and linked the same {} object(s) the same way: the coverage is transferred to {}",
+                            a.display(),
+                            e.units,
+                            x.display()
+                        ));
+                        opts.dwarf = v.analysis_dwarf.iter().map(|(d, _)| (x.clone(), d.clone())).collect();
+                        opts.objects = vec![x];
+                        // its line table names the generated sources in its
+                        // own build
+                        opts.identity_relocate = Some((v.build.clone(), PathBuf::from(a)));
+                    } else {
+                        eprintln!(
+                            "analysis : {} -- equivalence {}: the coverage is NOT transferred to the analysis build; the object code shown is the coverage build's",
+                            a.display(),
+                            e.status.word()
+                        );
+                        for f in &e.findings {
+                            eprintln!("           {f}");
+                        }
+                    }
+                    if e.libraries.0 != e.libraries.1 {
+                        eprintln!("           libraries linked: reference {:?}, coverage {:?}", e.libraries.0, e.libraries.1);
+                    }
+                    equivalence = Some(butterfly_model::BuildEquivalence {
+                        status: e.status.word().into(),
+                        analysis_build: a.display().to_string(),
+                        coverage_build: v.build.display().to_string(),
+                        analysis_executable: v.analysis_executable.as_ref().map(|x| x.display().to_string()),
+                        analysis_executable_sha256: analysis_sha,
+                        units: e.units,
+                        findings: e.findings.clone(),
+                        analysis_libraries: e.libraries.0.clone(),
+                        coverage_libraries: e.libraries.1.clone(),
+                        shared_profile_names: e.shared_names.clone(),
+                    });
+                }
+                opts.prove_sources = true;
+                if opts.source_root.is_none() && !v.source_root.as_os_str().is_empty() {
+                    opts.source_root = Some(v.source_root.clone());
+                }
+                for x in &v.executions {
+                    let Some((path, sha)) = &x.export else {
+                        if x.late {
+                            eprintln!("note     : {} ({}) has a profile written or changed after it closed: what it reached is not measured, and only its profiles stable since then count toward the run's coverage", x.id, x.test);
+                        } else if x.incomplete {
+                            eprintln!("note     : {} ({}) left an empty profile beside written ones: what it reached is not measured, and its written counters count toward the run's coverage", x.id, x.test);
+                        } else {
+                            eprintln!("note     : {} ({}) wrote no profile: what it reached is not measured", x.id, x.test);
+                        }
+                        unmeasured.push(butterfly_model::UnmeasuredExecution { test: x.test.clone(), run: v.run_id.clone(), execution: x.id.clone() });
+                        continue;
+                    };
+                    opts.tests.push(path.clone());
+                    opts.test_names.push(x.test.clone());
+                    opts.test_links.push(Some(butterfly_model::ExecutionLink {
+                        adapter: "generic".into(),
+                        run: v.run_id.clone(),
+                        execution: x.id.clone(),
+                        test: x.test.clone(),
+                        results_sha256: v.results_sha256.clone(),
+                        export_sha256: sha.clone(),
+                    }));
+                }
+                verified = Some(v);
             }
             if requirements.is_some() {
                 opts.requirements_list = requirements;
@@ -1145,13 +1817,15 @@ fn main() -> Result<()> {
             match &opts.monarch_profiles {
                 Some(p) => eprintln!("profiles : {}", p.display()),
                 None if opts.coverage_json.as_os_str().is_empty() => eprintln!("coverage : none (object-code MC/DC only)"),
-                None => eprintln!("coverage : {}", opts.coverage_json.display()),
+                None => eprintln!("coverage : {}", shown(&opts.coverage_json, &relocations)),
             }
             if let Some(d) = &opts.object_mcdc {
                 eprintln!("omcdc    : {}", d.display());
             }
-            for o in &opts.objects {
-                eprintln!("object   : {}", o.display());
+            if transfer_note.is_none() {
+                for o in &opts.objects {
+                    eprintln!("object   : {}", shown(o, &relocations));
+                }
             }
             if let Some(t) = &opts.trace {
                 eprintln!("trace    : {}", t.display());
@@ -1162,9 +1836,153 @@ fn main() -> Result<()> {
             if let Some(o) = &opts.ozone_report {
                 eprintln!("ozone    : {}", o.display());
             }
-            let ev = butterfly_ingest::ingest(&opts)?;
+            let mut ev = ingest_or_stop(&opts)?;
+            // a transfer maps the measured lines through the analysis
+            // executable's line table: one that does not describe the sources
+            // the run measured (compiled from other text, though its code is
+            // the same) puts coverage on the wrong lines, so the projection
+            // stays on the coverage build (review of 52dc4e1, P1 C)
+            if let Some(e) = equivalence.as_mut().filter(|e| e.status == "proven") {
+                // a source the line table names otherwise than the run read
+                // it; one it does not name has no instruction mapped to it
+                let unproven: Vec<String> = ev
+                    .provenance
+                    .source_identity
+                    .as_ref()
+                    .map(|s| s.unproven.iter().filter(|u| !u.ends_with(butterfly_ingest::identity::NOT_NAMED)).cloned().collect())
+                    .unwrap_or_else(|| vec!["the sources were not checked against it".to_string()]);
+                // a line table that names none of them is none: a build
+                // without debug information, such as a plain Release (review
+                // of the matrix r2, N1b)
+                let none = ev
+                    .provenance
+                    .source_identity
+                    .as_ref()
+                    .is_some_and(|s| s.checked > 0 && s.unproven.iter().filter(|u| u.ends_with(butterfly_ingest::identity::NOT_NAMED)).count() as u64 == s.checked);
+                if none {
+                    e.status = "unavailable".into();
+                    e.findings.push(
+                        "the analysis executable has no line table for the sources the run measured (it was built without debug information, as a plain Release build is): the coverage cannot be mapped to its instructions, so it stays on the coverage build. Butterfly does not add debug options to your build: configure it with them (RelWithDebInfo, or -g in its flags), build it, then prepare and collect again".into(),
+                    );
+                } else if !unproven.is_empty() {
+                    e.status = "unavailable".into();
+                    e.findings.push(format!(
+                        "the analysis executable's line table does not describe the sources the run measured ({}): its instructions cannot be mapped to their lines, so the coverage stays on the coverage build. Build the analysis build again, then collect again",
+                        unproven.iter().take(3).cloned().collect::<Vec<_>>().join("; ")
+                    ));
+                }
+                if e.status != "proven" {
+                    let (objects, dwarf) = coverage_view.clone().expect("a transfer starts from the coverage build's view");
+                    opts.objects = objects;
+                    opts.dwarf = dwarf;
+                    opts.identity_relocate = None;
+                    ev = ingest_or_stop(&opts)?;
+                }
+            }
+            if let Some(note) = transfer_note.take() {
+                match equivalence.as_ref().filter(|e| e.status != "proven") {
+                    None => eprintln!("{note}"),
+                    Some(e) => {
+                        eprintln!(
+                            "analysis : {} -- equivalence {}: the coverage is NOT transferred to the analysis build; the object code shown is the coverage build's",
+                            e.analysis_build, e.status
+                        );
+                        for f in &e.findings {
+                            eprintln!("           {f}");
+                        }
+                    }
+                }
+                for o in &opts.objects {
+                    eprintln!("object   : {}", shown(o, &relocations));
+                }
+            }
+            // the bytes ingest read are the bytes that were verified: a file
+            // changed between the two is not the run's, and the run is refused
+            // with nothing written
+            if let Some(want) = &run_export {
+                let changed = ev.provenance.inputs.iter().find(|a| a.role == "coverage-json").is_none_or(|a| &a.sha256 != want)
+                    || ev
+                        .tests
+                        .iter()
+                        .filter_map(|t| t.execution.as_ref().map(|l| (t, l)))
+                        .any(|(t, l)| !ev.provenance.inputs.iter().any(|a| a.role == "coverage-per-test" && a.path == t.path && a.sha256 == l.export_sha256));
+                let lost = ev.tests.iter().filter(|t| t.execution.is_some()).count() != opts.test_links.iter().flatten().count();
+                // and what was analysed is the executable and the debug
+                // information that were verified
+                let v = verified.as_ref().expect("a run's export is set with its verification");
+                let objects: Vec<_> = ev.provenance.inputs.iter().filter(|a| a.role == "object").collect();
+                // with the coverage transferred, the analysis build's
+                // executable, as the equivalence check read it
+                let transferred = equivalence.as_ref().filter(|e| e.status == "proven").and_then(|e| e.analysis_executable_sha256.clone());
+                let want = transferred.as_deref().unwrap_or(&v.executable_sha256);
+                let other_object = objects.len() != 1 || objects[0].sha256 != want;
+                let dwarf = if transferred.is_some() { &v.analysis_dwarf } else { &v.dwarf };
+                let other_dwarf = dwarf.as_ref().is_some_and(|(_, sha)| !ev.provenance.inputs.iter().any(|a| a.role == "dwarf" && &a.sha256 == sha));
+                if other_object || other_dwarf {
+                    eprintln!("refused  : run {}: the executable or the debug information analysed is not the run's", run.as_deref().unwrap_or(Path::new("")).display());
+                    eprintln!("           no test of this run is credited; nothing was written");
+                    std::process::exit(3);
+                }
+                if changed || lost {
+                    eprintln!(
+                        "refused  : run {}: a file changed after it was verified, or an execution's export was not attributed",
+                        run.as_deref().unwrap_or(Path::new("")).display()
+                    );
+                    eprintln!("           no test of this run is credited; collect the tests again with `butterfly collect`");
+                    std::process::exit(3);
+                }
+            }
+            if let Some(v) = &verified {
+                ev.provenance.setup_plan = v.plan.clone();
+                ev.provenance.setup_operation = v.operation.clone();
+                ev.provenance.unmeasured_executions = std::mem::take(&mut unmeasured);
+                // the run's coverage lacks what those executions reached: a
+                // line it shows unexecuted may have run (matrix M1, D4)
+                if !ev.provenance.unmeasured_executions.is_empty() {
+                    let named: Vec<String> = ev.provenance.unmeasured_executions.iter().map(|u| format!("{} ({})", u.execution, u.test)).collect();
+                    ev.provenance.caveats.insert(
+                        0,
+                        format!(
+                            "INCOMPLETE COVERAGE: in run {}, {} left no whole profile (a process that ended by exec or a signal leaves an empty one, and a process still writing after its execution closed leaves a late one), so what each reached is not measured and no test's reach is taken from it; only counters written and stable before its execution closed count toward this coverage. A zero count here is not proof that a line was not executed.",
+                            v.run_id,
+                            named.join(", ")
+                        ),
+                    );
+                }
+                // the object code shown is the instrumented executable unless
+                // the coverage was transferred: the generic caveat saying it
+                // is a non-instrumented build is then false (self-review of
+                // dca5b00, P2-9)
+                if !equivalence.as_ref().is_some_and(|e| e.status == "proven") {
+                    ev.provenance.caveats.retain(|c| c != butterfly_ingest::NON_INSTRUMENTED_CAVEAT);
+                    ev.provenance.caveats.push(
+                        "Source coverage and the object code shown both come from the instrumented executable the tests ran: its object code includes the instrumentation's own counter updates.".into(),
+                    );
+                }
+                if let Some(e) = equivalence.take() {
+                    if e.status != "proven" {
+                        ev.provenance.caveats.push(format!(
+                            "The coverage build is not shown equivalent to the analysis build {} ({}): the coverage is not transferred to it, and the object code shown is the instrumented coverage build's. {}",
+                            e.analysis_build,
+                            e.status,
+                            e.findings.join(" ")
+                        ));
+                    }
+                    ev.provenance.build_equivalence = Some(e);
+                }
+                withhold_ineligible(&mut ev, v);
+            }
+            // the evidence names the run's files and the executable by
+            // their own paths, not the private copies' it was read from
+            if !relocations.is_empty() {
+                let mut value = serde_json::to_value(&ev)?;
+                relocate(&mut value, &relocations);
+                ev = serde_json::from_value(value)?;
+            }
+            collect::pause_on("BUTTERFLY_INGEST_PAUSE", "before-write");
             let json = serde_json::to_string(&ev)?;
-            write_output(&out, json.as_bytes())?;
+            write_evidence(&out, json.as_bytes())?;
+            drop(acquired);
             print_summary(&ev);
             eprintln!("wrote {}", out.display());
             Ok(())
@@ -1203,9 +2021,12 @@ fn main() -> Result<()> {
         }
         Cmd::Report { evidence, resolutions, requirements, out, min_mcdc } => {
             let text = read_evidence_text(&evidence)?;
-            let ev: butterfly_model::Evidence = serde_json::from_str(&text)?;
+            let mut ev: butterfly_model::Evidence = serde_json::from_str(&text)?;
             ev.validate().map_err(|e| anyhow::anyhow!("{}: inconsistent evidence — {e}", evidence.display()))?;
             ev.check_summary_derivation().map_err(|e| anyhow::anyhow!("{}: {e}", evidence.display()))?;
+            // a file written before F14 says its name-only exports were
+            // attributed: the report says what its tests show instead
+            ev.restate_attribution();
             let (res, from) = load_resolutions(&evidence, &ev, resolutions)?;
             let reqs = load_report_requirements(&evidence, requirements)?;
             let html = butterfly_view::report::render_judged(&ev, &res, reqs.as_ref(), None, &[], min_mcdc);
@@ -1415,6 +2236,7 @@ fn main() -> Result<()> {
                             show(&ev.mcdc_policy)
                         ),
                         function: None,
+                        failed: None,
                     });
                 }
             }
@@ -1523,11 +2345,25 @@ fn main() -> Result<()> {
                 let config = trace_config.clone().unwrap_or_else(|| PathBuf::from("butterfly.toml"));
                 let (cfg, profile) = trace_config_at(&config, trace_profile.as_deref())?;
                 let cur = butterfly_trace::sidecar::currency(&side, &cfg, profile, &evidence, &text, &ev, trace_variant.as_deref(), &trace_tool());
-                let breach = |message: String| butterfly_ingest::gate::Breach { kind: "trace".into(), message, function: None };
+                let breach = |message: String| butterfly_ingest::gate::Breach { kind: "trace".into(), message, function: None, failed: None };
                 match cur.report() {
                     None => breaches.push(breach(format!("{} is stale: {}", tp.display(), cur.reasons.join("; ")))),
                     Some(rep) if rep.exit != 0 => {
-                        breaches.push(breach(format!("the trace fails under {}: {} errors, {} failed obligations", profile.name(), rep.errors, rep.failed_obligations)))
+                        // the breach names each failed obligation and its
+                        // item, from the current report (G1): two failures
+                        // of one obligation on two items stay two
+                        let failed = rep
+                            .obligations
+                            .iter()
+                            .filter(|r| r.fails)
+                            .map(|r| {
+                                let v = serde_json::to_value(r)?;
+                                Ok(serde_json::json!({ "obligation": v["obligation"], "item": v["item"], "outcome": v["outcome"], "reason": v["reason"] }))
+                            })
+                            .collect::<Result<Vec<_>, serde_json::Error>>()?;
+                        let mut b = breach(format!("the trace fails under {}: {} errors, {} failed obligations", profile.name(), rep.errors, rep.failed_obligations));
+                        b.failed = Some(failed);
+                        breaches.push(b)
                     }
                     Some(rep) => eprintln!("trace    current; passes under {} ({} satisfied, {} not checked)", profile.name(), rep.counts.satisfied, rep.counts.not_checked),
                 }
@@ -1547,6 +2383,10 @@ fn main() -> Result<()> {
                 }
                 for b in &breaches {
                     eprintln!("BREACH  {:<18} {}", b.kind, b.message);
+                    for o in b.failed.iter().flatten() {
+                        let s = |k: &str| o[k].as_str().unwrap_or_default().to_string();
+                        eprintln!("        {:<18} {} {}: {}", "", s("obligation"), s("item"), s("reason"));
+                    }
                 }
             }
             if !breaches.is_empty() {
@@ -1849,7 +2689,11 @@ fn main() -> Result<()> {
             let (cfg, profile) = trace_config_at(&config, profile.as_deref())?;
             let ev = match &evidence {
                 None => None,
-                Some(path) => Some(trace_evidence(path)?.1),
+                Some(path) => {
+                    let ev = trace_evidence(path)?.1;
+                    trace_root_matches(&config, &cfg, path, &ev);
+                    Some(ev)
+                }
             };
             let rep = butterfly_trace::check::run_on(&cfg, profile, ev.as_ref()).map_err(|e| anyhow::anyhow!("{e}"))?;
             {
@@ -1896,6 +2740,7 @@ fn main() -> Result<()> {
         Cmd::Trace { cmd: TraceCmd::Build { config, profile, evidence, variant, out } } => {
             let (cfg, profile) = trace_config_at(&config, profile.as_deref())?;
             let (text, ev) = trace_evidence(&evidence)?;
+            trace_root_matches(&config, &cfg, &evidence, &ev);
             let (side, rep) = butterfly_trace::sidecar::build(&cfg, profile, &evidence, &text, &ev, variant.as_deref(), &trace_tool()).map_err(|e| anyhow::anyhow!("{e}"))?;
             write_output(&out, (serde_json::to_string_pretty(&side)? + "\n").as_bytes())?;
             let c = &rep.counts;
@@ -1918,6 +2763,7 @@ fn main() -> Result<()> {
             // compared with them, never used in their place
             let (cfg, profile) = trace_config_at(&config, profile.as_deref())?;
             let (text, ev) = trace_evidence(&evidence)?;
+            trace_root_matches(&config, &cfg, &evidence, &ev);
             let tool = trace_tool();
             let cur = butterfly_trace::sidecar::currency(&side, &cfg, profile, &evidence, &text, &ev, variant.as_deref(), &tool);
             let (Some(rep), Some(binding)) = (cur.report(), cur.binding.as_ref()) else {
@@ -1960,20 +2806,33 @@ fn main() -> Result<()> {
             let rtext = read_sidecar_text(&requirements)?;
             let reqs: butterfly_model::reqtext::Requirements = serde_json::from_str(&rtext)?;
             reqs.validate().map_err(|e| anyhow::anyhow!("{}: inconsistent requirements — {e}", requirements.display()))?;
+            evidence_is_current(&evidence, &ev);
 
             let rep = butterfly_model::claimcheck::compare(&ev, &reqs);
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             }
             let monarch_bound = ev.test_results.as_ref().is_some_and(|r| r.is_bound());
-            if ev.tests.is_empty() && !monarch_bound {
+            let linked = ev.bound_tests().count();
+            // a collected run's tests the evidence credits nothing, and why:
+            // collecting again is not the answer (review of 8fe66b8, P2)
+            for d in &ev.provenance.diagnostic_runs {
+                eprintln!("note       run {} is diagnostic, so its tests' coverage credits no claim: {}", d.run, d.reasons.join("; "));
+            }
+            if linked < ev.tests.len() && ev.provenance.diagnostic_runs.is_empty() {
+                eprintln!(
+                    "note       {} per-test coverage export(s) are not linked to the execution they were measured from, so they were not used: collect the tests with `butterfly collect` and ingest with --run",
+                    ev.tests.len() - linked
+                );
+            }
+            if linked == 0 && !monarch_bound && ev.provenance.diagnostic_runs.is_empty() {
                 // Without per-test data a test claim cannot be checked at
                 // all, and silence would read as agreement.
-                eprintln!("note       no per-test coverage in this evidence, so test claims were not checked (see --tests on ingest)");
-            } else if ev.tests.is_empty() {
+                eprintln!("note       no per-test coverage in this evidence, so test claims were not checked (see `butterfly collect`)");
+            } else if linked == 0 && monarch_bound {
                 // Monarch's verdicts answer whether a claimed test ran, cites
                 // the requirement and passed; not which lines it executed.
-                eprintln!("note       no per-test coverage in this evidence: test claims were checked against Monarch's verdicts, not against the lines each test executed (see --tests on ingest)");
+                eprintln!("note       no per-test coverage in this evidence: test claims were checked against Monarch's verdicts, not against the lines each test executed (see `butterfly collect`)");
             }
             if ev.test_results.as_ref().is_some_and(|r| !r.is_bound()) {
                 eprintln!("note       the Monarch results are not bound to this build, so their verdicts were not used");
@@ -2171,6 +3030,197 @@ fn main() -> Result<()> {
 /// the destination rather than writing through it (#2, #248). A replaced
 /// link is said out loud -- the operator may have put it there on purpose,
 /// and needs to know it is now a plain file.
+/// Why the per-test reach of a verified run cannot be credited, if it
+/// cannot: one decision for the evidence, and so for the trace, claims,
+/// matrix, report and viewer, which read only bound runs (review of
+/// 8d0f205, P1-01). The digests say the run's files are the files it
+/// closed with; this says whether what it measured is the code analysed
+/// now. Counts taken from one source are never laid over another's lines.
+fn ineligible(ev: &butterfly_model::Evidence, v: &collect::Verified) -> Vec<String> {
+    let short = |r: &str| r.chars().take(12).collect::<String>();
+    let mut why: Vec<String> = v.withheld.iter().map(|w| format!("when collected, {w}")).collect();
+    // what LLVM counted under a name two functions share is neither's,
+    // and a run that did not read which functions own its counters is not
+    // known to have none shared (review of 8fe66b8, P1)
+    match &v.ownership {
+        Ok(_) => {
+            let shared: Vec<&str> = ev.provenance.unmeasured_functions.iter().map(|f| f.name.as_str()).collect();
+            if !shared.is_empty() {
+                why.push(format!(
+                    "two functions of its program share the profile name {} (LLVM counts the two as one), so what its tests reached there is not known",
+                    shared.join(", ")
+                ));
+            }
+        }
+        Err(e) => why.push(format!("which functions own its counters is not known ({e}), so no function's counts are shown as measured")),
+    }
+    // recorded by collect, and so withheld above; asked again in case a
+    // record says otherwise
+    if v.withheld.is_empty() {
+        if let Some(c) = &v.diagnostic {
+            why.push(format!("it was built by {c}, whose runs are diagnostic only"));
+        }
+    }
+    if cfg!(target_os = "macos") && v.dwarf.is_none() {
+        why.push("it holds no debug information of the executable".to_string());
+    }
+    match &v.revision {
+        None => why.push("it recorded no source revision: the sources were not in Git".to_string()),
+        Some(r) => {
+            if !v.clean && v.withheld.is_empty() {
+                why.push(format!("the sources differed from commit {} when the tests ran", short(r)));
+            }
+            match &ev.provenance.source_revision {
+                None => why.push("the source revision of the analysed build was not established".to_string()),
+                Some(sr) => {
+                    if !sr.state.is_clean() {
+                        let files: Vec<&str> = sr.modified.iter().take(3).map(|m| m.path.as_str()).collect();
+                        let named = if files.is_empty() { String::new() } else { format!(" ({})", files.join(", ")) };
+                        why.push(format!("the files the build used do not match commit {} now: they are {}{named}", short(r), sr.state.describe()));
+                    }
+                    match &sr.id {
+                        Some(id) if id.revision == *r => {}
+                        Some(id) => why.push(format!("the sources are at commit {} now; the tests ran at {}", short(&id.revision), short(r))),
+                        None => why.push("the sources' current commit is not known".to_string()),
+                    }
+                }
+            }
+        }
+    }
+    match &ev.provenance.source_identity {
+        None => why.push("whether the sources are the ones the executable was compiled from was not checked".to_string()),
+        Some(s) if !s.unproven.is_empty() => why.push(format!("the sources are not proven to be the ones the executable was compiled from: {}", s.unproven.join("; "))),
+        Some(_) => {}
+    }
+    why
+}
+
+/// [`butterfly_ingest::ingest`]; or, where the debug information is in a
+/// form this version cannot read (the DWARF 5 line table clang writes for
+/// C++ on macOS, a documented limit: decision D1 of the Module 03 matrix),
+/// a stop that says what to do. Nothing is written, so evidence written
+/// before stays as it is (exit 2).
+/// The folder `--source-root` names, resolved; refused with exit 2 when it
+/// names none, before anything is written (draft 4.1, I).
+fn source_root_folder(given: &std::path::Path) -> std::path::PathBuf {
+    let why = match std::fs::symlink_metadata(given) {
+        Err(_) => "it does not exist".to_string(),
+        Ok(m) if m.file_type().is_symlink() && !given.exists() => {
+            format!("it is a link to {}, which does not exist", std::fs::read_link(given).map(|t| t.display().to_string()).unwrap_or_default())
+        }
+        Ok(_) if !given.is_dir() => "it is not a folder".to_string(),
+        Ok(_) => match given.canonicalize() {
+            Ok(p) => return p,
+            Err(e) => format!("it cannot be resolved ({e})"),
+        },
+    };
+    eprintln!("refused  : --source-root {} is not a folder: {why}", given.display());
+    eprintln!("           nothing was written; give the folder the analysis read the sources from, or leave --source-root out");
+    std::process::exit(2);
+}
+
+fn ingest_or_stop(opts: &butterfly_ingest::IngestOptions) -> Result<butterfly_model::Evidence> {
+    match butterfly_ingest::ingest(opts) {
+        Err(e) if format!("{e:#}").contains("DW_LNCT_path") => {
+            eprintln!("stopped  : the debug information cannot be read ({e:#})");
+            eprintln!(
+                "           its line table describes its files in a form this version does not read, as clang writes DWARF 5 for C++ on macOS: a documented limit of this version. Nothing was written, and evidence written before stays as it is. Build with -gdwarf-4 (the coverage then stays on the coverage build: C++ on macOS is not proven), or collect on Linux"
+            );
+            std::process::exit(2);
+        }
+        r => r,
+    }
+}
+
+/// Unbind the run's tests when [`ineligible`] says so: their coverage and
+/// attribution stay, as diagnostic observations, and the evidence says why
+/// on every page.
+fn withhold_ineligible(ev: &mut butterfly_model::Evidence, v: &collect::Verified) {
+    let why = ineligible(ev, v);
+    if why.is_empty() {
+        return;
+    }
+    for t in &mut ev.tests {
+        if t.execution.as_ref().is_some_and(|l| l.run == v.run_id) {
+            t.execution = None;
+        }
+    }
+    ev.withhold_unbound_witnesses();
+    // the tests just unbound are no longer bound in what the file says (F14)
+    ev.restate_attribution();
+    ev.provenance.diagnostic_runs.push(butterfly_model::DiagnosticRun { run: v.run_id.clone(), reasons: why.clone() });
+    // the advice is the reason's: two functions under one name are named
+    // apart, not built again (review of 8fe66b8, P2)
+    let names = !ev.provenance.unmeasured_functions.is_empty();
+    const BUILD: &str = "Build again with an LLVM clang and DWARF 5 debug information (-g), from a clean, committed checkout, and collect again.";
+    let advice = if v.ownership.is_err() {
+        // collecting again measures them; whatever else the run lacks needs
+        // its own remedy
+        let again = "Its test verdicts stand. Collect again with this version, which records which functions own the counters, to measure them.";
+        if why.len() > 1 {
+            format!("{again} {BUILD}")
+        } else {
+            again.to_string()
+        }
+    } else if names && why.len() == 1 {
+        "Give the functions that share a profile name names of their own (a static function is named by its source's base name and its own), build again, and collect again."
+            .to_string()
+    } else {
+        BUILD.to_string()
+    };
+    let shown = if v.ownership.is_err() { "No function's counts are shown as measured" } else { "Its tests' coverage is shown" };
+    let text = format!("Run {} is diagnostic: {}. {shown}, but no requirement, claim or MC/DC witness is credited from it. {advice}", v.run_id, why.join("; "));
+    eprintln!("diagnostic: {text}");
+    ev.provenance.caveats.insert(0, text);
+}
+
+/// `p` as shown: a private copy's path as the path it is a copy of.
+fn shown(p: &Path, relocations: &[(String, String)]) -> String {
+    let s = p.display().to_string();
+    relocations.iter().find_map(|(from, to)| s.strip_prefix(from.as_str()).map(|rest| format!("{to}{rest}"))).unwrap_or(s)
+}
+
+/// Every string in `v` that starts with a private copy's path, renamed to
+/// the path it is a copy of.
+fn relocate(v: &mut serde_json::Value, relocations: &[(String, String)]) {
+    match v {
+        serde_json::Value::String(s) => {
+            if let Some((from, to)) = relocations.iter().find(|(from, _)| s.starts_with(from.as_str())) {
+                *s = format!("{to}{}", &s[from.len()..]);
+            }
+        }
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|x| relocate(x, relocations)),
+        serde_json::Value::Object(o) => o.values_mut().for_each(|x| relocate(x, relocations)),
+        _ => {}
+    }
+}
+
+/// Write the evidence of `ingest --run` as [`write_output`] does: written
+/// whole beside `path` and renamed over it, so a write that fails leaves
+/// whatever was at `path` as it was and no partial file. The failure names
+/// the output and says so (Module 05 F5, I12). A debug build fails the
+/// write part-way when `BUTTERFLY_INGEST_FAIL_WRITE=evidence`, and says so
+/// first, in a line of its own (F0).
+fn write_evidence(path: &Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(debug_assertions)]
+    if std::env::var("BUTTERFLY_INGEST_FAIL_WRITE").as_deref() == Ok("evidence") {
+        let n = bytes.len().div_ceil(2);
+        let r = butterfly_ingest::fsauth::write_atomic_failing_after(path, bytes, n);
+        if r.as_ref().is_err_and(|e| e.to_string().starts_with("injected write failure")) {
+            eprintln!(
+                "injected write failure: {} after {n} bytes (BUTTERFLY_INGEST_FAIL_WRITE=evidence, a debug build)",
+                path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
+            );
+        }
+        return r.map(|_| ()).map_err(|e| unwritten(path, e.into()));
+    }
+    write_output(path, bytes).map_err(|e| unwritten(path, e))
+}
+
+fn unwritten(path: &Path, e: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!("cannot write the evidence {}. Nothing was published: evidence that was there before is as it was, and no partial file is left\n  cause: {e:#}", path.display())
+}
+
 fn write_output(path: &Path, bytes: &[u8]) -> Result<()> {
     if let butterfly_ingest::fsauth::Wrote::ReplacedSymlink(target) = butterfly_ingest::fsauth::write_atomic(path, bytes).with_context(|| format!("writing {}", path.display()))? {
         replaced_warning(path, &target);
@@ -2359,16 +3409,22 @@ fn print_summary_with(ev: &butterfly_model::Evidence, res: &butterfly_model::Res
     }
     {
         let m = butterfly_model::reqmatrix::compute(ev);
-        if !m.rows.is_empty() || !m.requirements_without_code.is_empty() {
+        if !m.rows.is_empty() || !m.requirements_without_code.is_empty() || !m.requirements_not_measured.is_empty() {
             let src = if m.per_test_data { "covered by the named tests" } else { "aggregate — no per-test data, so a proxy, not obj 3/4 evidence" };
             // With a universe supplied, the headline is its size: the rows
             // are only the *implemented* ones, and a count that omitted the
             // no-code entries printed below would understate the traceability
             // scope while listing more IDs than it claimed (review of #42).
-            if m.requirements_without_code.is_empty() {
+            if m.requirements_without_code.is_empty() && m.requirements_not_measured.is_empty() {
                 eprintln!("reqs       {} requirement(s); lines {src}", m.rows.len());
             } else {
-                eprintln!("reqs       {} requirement(s) in the supplied universe, {} implemented; lines {src}", m.rows.len() + m.requirements_without_code.len(), m.rows.len());
+                eprintln!(
+                    "reqs       {} requirement(s): {} with measured code, {} not measured, {} with no code; lines {src}",
+                    m.rows.len() + m.requirements_not_measured.len() + m.requirements_without_code.len(),
+                    m.rows.len(),
+                    m.requirements_not_measured.len(),
+                    m.requirements_without_code.len()
+                );
             }
             for r in m.rows.iter().take(8) {
                 let tests = if !m.per_test_data {
@@ -2378,10 +3434,14 @@ fn print_summary_with(ev: &butterfly_model::Evidence, res: &butterfly_model::Res
                 } else {
                     r.tests.iter().map(|&t| ev.tests[t].name.as_str()).collect::<Vec<_>>().join(",")
                 };
-                eprintln!("           {:<16} {:>3} fn · {:>3}/{:<3} lines · tests: {tests}", r.requirement, r.functions.len(), r.lines_covered, r.lines_total);
+                let part = if m.requirements_partly_measured.contains(&r.requirement) { " · PART NOT MEASURED" } else { "" };
+                eprintln!("           {:<16} {:>3} fn · {:>3}/{:<3} lines · tests: {tests}{part}", r.requirement, r.functions.len(), r.lines_covered, r.lines_total);
             }
             if m.rows.len() > 8 {
                 eprintln!("           … and {} more requirement(s)", m.rows.len() - 8);
+            }
+            for r in &m.requirements_not_measured {
+                eprintln!("           {r:<16} NOT MEASURED — tagged in a source whose function the measurement left out");
             }
             for r in &m.requirements_without_code {
                 eprintln!("           {r:<16} NO CODE — in the supplied universe, tagged nowhere");
@@ -2638,5 +3698,83 @@ mod cleanup_tests {
         assert!(remove_output_in(&held, OsStr::new("collide")).is_err() && d.join("collide").is_dir());
         let _ = fs::remove_dir_all(&d);
         let _ = fs::remove_dir_all(&outside);
+    }
+}
+
+#[cfg(test)]
+mod eligibility_tests {
+    use super::{collect::Verified, ineligible};
+    use butterfly_model::revision::{RevisionId, SourceRevision, SourceState};
+    use butterfly_model::Evidence;
+    use std::path::PathBuf;
+
+    fn run(diagnostic: Option<&str>, clean: bool) -> Verified {
+        Verified {
+            run_id: "collect-0".into(),
+            plan: None,
+            operation: None,
+            analysis_build: None,
+            build: PathBuf::new(),
+            results_sha256: String::new(),
+            export: PathBuf::new(),
+            export_sha256: String::new(),
+            executable: PathBuf::new(),
+            executable_sha256: String::new(),
+            executable_copy: PathBuf::new(),
+            source_root: PathBuf::new(),
+            revision: Some("a".repeat(40)),
+            clean,
+            diagnostic: diagnostic.map(str::to_string),
+            dwarf: Some((PathBuf::from("symbols/x.dSYM/Contents/Resources/DWARF/x"), String::new())),
+            analysis_executable_sha256: None,
+            analysis_dwarf: None,
+            analysis_executable: None,
+            equivalence: None,
+            equivalence_unavailable: None,
+            withheld: Vec::new(),
+            ownership: Ok(Vec::new()),
+            raw_profiles: Vec::new(),
+            llvm_profdata: None,
+            compiler_version: None,
+            governing: None,
+            executions: Vec::new(),
+        }
+    }
+
+    fn at(revision: &str, state: SourceState) -> Evidence {
+        let mut ev = Evidence::default();
+        ev.provenance.source_revision = Some(SourceRevision { id: Some(RevisionId { revision: revision.into(), ..Default::default() }), state, ..Default::default() });
+        ev.provenance.source_identity = Some(butterfly_model::SourceIdentity { checked: 2, unproven: Vec::new() });
+        ev
+    }
+
+    #[test]
+    fn only_a_clean_run_of_the_sources_analysed_now_by_an_llvm_clang_is_credited() {
+        let a = "a".repeat(40);
+        assert!(ineligible(&at(&a, SourceState::Clean), &run(None, true)).is_empty());
+        // review of 8d0f205, P1-01: Apple clang, changed sources, another commit
+        let apple = ineligible(&at(&a, SourceState::Clean), &run(Some("Apple clang version 21.0.0"), true));
+        assert!(apple.iter().any(|w| w.contains("Apple clang") && w.contains("diagnostic only")), "{apple:?}");
+        assert!(ineligible(&at(&a, SourceState::Modified), &run(None, true)).iter().any(|w| w.contains("do not match commit aaaaaaaaaaaa now: they are modified")));
+        assert!(ineligible(&at(&"b".repeat(40), SourceState::Clean), &run(None, true)).iter().any(|w| w.contains("the sources are at commit bbbbbbbbbbbb now")));
+        assert!(ineligible(&at(&a, SourceState::Clean), &run(None, false)).iter().any(|w| w.contains("differed from commit")));
+        let unknown = ineligible(&at(&a, SourceState::Unknown("no debug information".into())), &run(None, true));
+        assert!(unknown.iter().any(|w| w.contains("they are unknown (no debug information)")), "{unknown:?}");
+        assert!(!ineligible(&Evidence::default(), &run(None, true)).is_empty(), "no source revision established is not a clean one");
+        // review of d099efa, P1-A: a clean checkout at the run's commit, and
+        // sources not proven to be what the executable was compiled from
+        let mut unproven = at(&a, SourceState::Clean);
+        unproven.provenance.source_identity =
+            Some(butterfly_model::SourceIdentity { checked: 2, unproven: vec!["/p/controller.c: the debug information records no checksum of it".into()] });
+        let why = ineligible(&unproven, &run(None, true));
+        assert!(why.iter().any(|w| w.contains("not proven to be the ones the executable was compiled from") && w.contains("controller.c")), "{why:?}");
+        let mut unasked = at(&a, SourceState::Clean);
+        unasked.provenance.source_identity = None;
+        assert!(ineligible(&unasked, &run(None, true)).iter().any(|w| w.contains("was not checked")));
+        // and what collect withheld is withheld here, said once
+        let mut dirty = run(None, false);
+        dirty.withheld = vec!["the sources differed from commit aaaaaaaaaaaa when the tests ran".into()];
+        let why = ineligible(&at(&a, SourceState::Clean), &dirty);
+        assert_eq!(why, ["when collected, the sources differed from commit aaaaaaaaaaaa when the tests ran"]);
     }
 }

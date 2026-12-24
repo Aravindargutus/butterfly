@@ -81,6 +81,15 @@ pub struct Matrix {
     /// In the supplied universe, tagged nowhere. Empty when no universe was
     /// supplied -- absence cannot be inferred from tags alone.
     pub requirements_without_code: Vec<String>,
+    /// Tagged in a source whose function the measurement left out (its
+    /// counts not known to be its own), and in no measured function: not
+    /// measured, which is neither code that is missing nor a miss. Listed
+    /// with or without a supplied universe.
+    pub requirements_not_measured: Vec<String>,
+    /// Rows whose requirement is also tagged where the measurement left a
+    /// function out: their counts are of the part measured, never the whole
+    /// (review of a147880, P1).
+    pub requirements_partly_measured: Vec<String>,
     /// Tagged, but no attributed test enters any implementing function.
     /// Meaningful only when `per_test_data`.
     pub requirements_without_tests: Vec<String>,
@@ -201,7 +210,8 @@ fn claimed_hit(ev: &Evidence, ran: &[usize], f: usize, ln: u32, claiming: &[usiz
 
 /// Build the matrix.
 pub fn compute(ev: &Evidence) -> Matrix {
-    let per_test_data = !ev.tests.is_empty();
+    // linked runs only: an unlinked export names a test, not an execution
+    let per_test_data = ev.bound_tests().next().is_some();
     let results_by_requirement = index(ev);
     let verdicts = |req: &str| results_by_requirement.get(req).map(|v| (v.tests.clone(), v.counts)).unwrap_or_default();
 
@@ -260,8 +270,7 @@ pub fn compute(ev: &Evidence) -> Matrix {
                 // entered, with no other code it ran holding the line
                 let claiming = &claimers[&(file_id, ln)];
                 let hitters: Vec<usize> = ev
-                    .tests
-                    .iter()
+                    .bound_tests()
                     .filter(|t| t.lines.get(&file_id).map(|rs| rs.iter().any(|&(a, b)| a <= ln && ln <= b)).unwrap_or(false))
                     .filter(|t| claiming.iter().any(|&f| claimed_hit(ev, &t.functions, f, ln, claiming)))
                     .map(|t| t.id)
@@ -295,7 +304,19 @@ pub fn compute(ev: &Evidence) -> Matrix {
         });
     }
 
-    let requirements_without_code = ev.requirements_universe.iter().filter(|r| !impls.contains_key(r.as_str())).cloned().collect();
+    let requirements_not_measured: Vec<String> = ev
+        .provenance
+        .unmeasured_functions
+        .iter()
+        .flat_map(|u| u.requirements.iter())
+        .filter(|r| !impls.contains_key(r.as_str()))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let left_out: BTreeSet<&str> = ev.provenance.unmeasured_functions.iter().flat_map(|u| u.requirements.iter().map(String::as_str)).collect();
+    let requirements_partly_measured: Vec<String> = impls.keys().filter(|r| left_out.contains(*r)).map(|r| r.to_string()).collect();
+    let requirements_without_code = ev.requirements_universe.iter().filter(|r| !impls.contains_key(r.as_str()) && !requirements_not_measured.contains(r)).cloned().collect();
     let functions_without_requirement = ev.functions.iter().filter(|f| f.requirements.is_empty() && f.line_requirements.is_empty()).map(|f| f.id).collect();
 
     // Monarch's verdicts per requirement (#16). The requirements in scope
@@ -321,6 +342,8 @@ pub fn compute(ev: &Evidence) -> Matrix {
     Matrix {
         rows,
         requirements_without_code,
+        requirements_not_measured,
+        requirements_partly_measured,
         requirements_without_tests: without_tests,
         functions_without_requirement,
         per_test_data,
@@ -336,6 +359,68 @@ pub fn compute(ev: &Evidence) -> Matrix {
 mod tests {
     use super::*;
     use crate::{Function, LineCov, SourceFile, SCHEMA};
+
+    /// A requirement tagged where the measurement left a function out is
+    /// not measured, by its exact identity: another ID that begins the same
+    /// is not it (review of 9b767ed, P2).
+    #[test]
+    fn a_requirement_tagged_in_a_function_left_out_is_not_measured_by_its_own_id() {
+        let mut ev = Evidence { schema: SCHEMA.into(), requirements_universe: vec!["LLR-SENSOR-01".into(), "LLR-SENSOR-010".into()], ..Default::default() };
+        ev.provenance.unmeasured_functions = vec![crate::UnmeasuredFunction {
+            name: "sensor.c:limit".into(),
+            files: vec!["a/sensor.c".into()],
+            owners_known: true,
+            requirements: vec!["LLR-SENSOR-010".into()],
+            reason: "shared".into(),
+        }];
+        let m = compute(&ev);
+        assert_eq!(m.requirements_not_measured, ["LLR-SENSOR-010"]);
+        assert_eq!(m.requirements_without_code, ["LLR-SENSOR-01"]);
+    }
+
+    /// A requirement tagged on a measured function and on one left out of
+    /// the measurement is only partly measured: its row is never the whole
+    /// (review of a147880, P1).
+    #[test]
+    fn a_requirement_also_tagged_where_a_function_was_left_out_is_partly_measured() {
+        let mut ev = Evidence {
+            schema: SCHEMA.into(),
+            files: vec![SourceFile {
+                id: 0,
+                path: "a/sensor.c".into(),
+                display: "a/sensor.c".into(),
+                text: vec!["int read(void) { return 1; }".into()],
+                lines: vec![LineCov { count: Some(1) }],
+                function_ids: vec![0],
+                lines_total: 1,
+                lines_covered: 1,
+                ..Default::default()
+            }],
+            functions: vec![Function {
+                id: 0,
+                name: "read".into(),
+                file_id: 0,
+                line_start: 1,
+                line_end: 1,
+                requirements: vec!["LLR-1".into()],
+                lines_total: 1,
+                lines_covered: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        ev.provenance.unmeasured_functions = vec![crate::UnmeasuredFunction {
+            name: "sensor.c:limit".into(),
+            files: vec!["a/sensor.c".into()],
+            owners_known: false,
+            requirements: vec!["LLR-1".into()],
+            reason: "shared".into(),
+        }];
+        let m = compute(&ev);
+        assert_eq!(m.requirements_partly_measured, ["LLR-1"]);
+        assert!(m.requirements_not_measured.is_empty(), "measured in part: a row, not a not-measured entry");
+        assert_eq!(m.rows.iter().map(|r| r.requirement.as_str()).collect::<Vec<_>>(), ["LLR-1"]);
+    }
 
     #[test]
     fn monomorphised_copies_do_not_double_count_and_respect_own_lines() {

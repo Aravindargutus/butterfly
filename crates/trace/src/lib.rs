@@ -37,7 +37,7 @@ pub mod config;
 pub mod export;
 pub mod finding;
 pub mod glob;
-mod junit;
+pub mod junit;
 pub mod model;
 pub mod obligations;
 pub mod records;

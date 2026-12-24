@@ -78,15 +78,31 @@ matrix exists to catch: a requirement fully covered by named tests
 partially reached (LLR-LIM-003's `case 1` arm is untested by design), one
 with no code at all (LLR-LIM-004), and the untagged functions.
 
+What a test reached counts only where its measurement is linked to the
+execution it came from. The exports in `build/tests` carry a test's name and
+nothing more, so the matrix and claims read a run `butterfly collect` made of
+the same tests: each run on its own through CTest, every file hashed in a
+closed run record, verified by `ingest --run`. `build.sh` is not a CMake
+build; the suites wrap `build/tests-instr` in a CTest project, one
+`add_test` per test (`collect_c_per_test` in `crates/testsupport`), made in
+`build/` so that the run records the checkout's commit, and collect that.
+The build folder is not given to ingest beside the run: its other images are
+not the executable the tests ran. Build with an LLVM clang (`CC=`), or the
+run is diagnostic and credits nothing:
+
 ```sh
-butterfly ingest build --source-root . --tests build/tests --requirements requirements.txt
+butterfly collect --build <ctest-build> --out run --llvm-bin <the llvm_bin in build/build-info.txt>
+butterfly ingest --source-root . --run run --requirements requirements.txt
 ```
+
+With `--tests build/tests` instead, the exports are recorded but give no
+test any reach, and the matrix is labelled the aggregate proxy.
 
 ## The document's claims against the measurement
 
 `llr.yaml` is the requirements document, with its own traceability claims,
 and they are deliberately not all true. `butterfly claims` compares them with
-what the tags and the per-test exports measured:
+what the tags and the collected run measured:
 
 ```sh
 butterfly requirements llr.yaml -o build/requirements.json

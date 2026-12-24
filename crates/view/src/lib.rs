@@ -37,12 +37,17 @@ use tokio::sync::{watch, Semaphore};
 struct Variant {
     name: String,
     path: PathBuf,
-    /// The evidence exactly as read, served verbatim by `/api/evidence`.
+    /// The evidence exactly as read: what the sidecars' digests and the
+    /// trace are taken over.
     /// Shared bytes rather than a `String` because it is immutable for the
     /// life of the process and is usually the largest thing sent: a response
     /// takes a reference-counted handle to this one buffer instead of a copy
     /// of it, so a slow reader holds no memory of its own (#73).
     evidence_json: Bytes,
+    /// What `/api/evidence` serves: the bytes read, or, for a file whose
+    /// per-test attribution caveat predates F14, those bytes with that one
+    /// caveat restated ([`served_text`]).
+    served_json: Bytes,
     summary: serde_json::Value,
     resolutions: Mutex<Resolutions>,
     resolutions_path: PathBuf,
@@ -697,7 +702,7 @@ pub async fn serve(evidence: Vec<PathBuf>, resolutions: PathBuf, opts: ServeOpti
     let mut loaded = Vec::new();
     for path in &evidence {
         let evidence_json = butterfly_model::limits::read_bounded_string(path, butterfly_model::limits::Kind::Evidence, &lim).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let ev: butterfly_model::Evidence = serde_json::from_str(&evidence_json).with_context(|| format!("{} is not a butterfly evidence file", path.display()))?;
+        let mut ev: butterfly_model::Evidence = serde_json::from_str(&evidence_json).with_context(|| format!("{} is not a butterfly evidence file", path.display()))?;
         ev.validate().map_err(|e| anyhow::anyhow!("{}: inconsistent evidence — {e}", path.display()))?;
         // The API gate and report read the summary; bind it to the records it
         // is derived from before serving (#249).
@@ -710,12 +715,17 @@ pub async fn serve(evidence: Vec<PathBuf>, resolutions: PathBuf, opts: ServeOpti
             .unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().trim_start_matches("evidence-").to_string()).unwrap_or_else(|| "default".into()));
         // `name` comes from the evidence file: never let it shape the path
         let resolutions_path = if multi { sidecar::path_for_variant(&resolutions, &name) } else { resolutions.clone() };
-        loaded.push((path, evidence_json, ev, name, resolutions_path));
+        // A file written before F14 says its name-only exports were
+        // attributed. What is served says what its tests show instead; the
+        // bytes read stay what every digest is taken over.
+        let restated = ev.restate_attribution();
+        let served = served_text(&evidence_json, restated).with_context(|| format!("{}: restating its per-test attribution", path.display()))?;
+        loaded.push((path, evidence_json, served, ev, name, resolutions_path));
     }
 
     if multi {
-        for (i, (pi, _, _, ni, si)) in loaded.iter().enumerate() {
-            for (pj, _, _, nj, sj) in loaded.iter().skip(i + 1) {
+        for (i, (pi, _, _, _, ni, si)) in loaded.iter().enumerate() {
+            for (pj, _, _, _, nj, sj) in loaded.iter().skip(i + 1) {
                 if ni == nj {
                     bail!(
                         "two evidence files are both the variant `{ni}`:\n  {}\n  {}\n\nThey would share one resolutions sidecar, so each would overwrite the other's review decisions. Give them distinct `variant` values in build-info, or serve them separately.",
@@ -740,7 +750,7 @@ pub async fn serve(evidence: Vec<PathBuf>, resolutions: PathBuf, opts: ServeOpti
         // no reviews at all -- the misleading empty state this whole check
         // exists to prevent. Refuse until the operator has moved the file
         // (review of #6).
-        for (path, _, _, name, side) in &loaded {
+        for (path, _, _, _, name, side) in &loaded {
             if side.exists() {
                 continue;
             }
@@ -759,7 +769,7 @@ pub async fn serve(evidence: Vec<PathBuf>, resolutions: PathBuf, opts: ServeOpti
     }
 
     let mut variants = Vec::new();
-    for (path, evidence_json, ev, name, resolutions_path) in loaded {
+    for (path, evidence_json, served, ev, name, resolutions_path) in loaded {
         // Absent is a normal first run. Present-but-unreadable is not: it
         // would become an empty set here and be written back over the real
         // file on the next mutation, losing every recorded decision. Ask
@@ -821,11 +831,14 @@ pub async fn serve(evidence: Vec<PathBuf>, resolutions: PathBuf, opts: ServeOpti
             eprintln!("butterfly: variant `{name}`: re-run `{cmd}`");
         }
 
+        // one buffer for both when nothing was restated
+        let read = Bytes::from(evidence_json);
         variants.push(Variant {
             name,
             path: path.clone(),
             // takes over the String's allocation; nothing is copied
-            evidence_json: Bytes::from(evidence_json),
+            served_json: served.map(Bytes::from).unwrap_or_else(|| read.clone()),
+            evidence_json: read,
             summary,
             resolutions: Mutex::new(res),
             resolutions_path,
@@ -1116,7 +1129,29 @@ async fn trace_handler(State(s): State<Arc<AppState>>, Query(q): Query<VQuery>) 
         let v = &st.variants[i];
         let t = &st.trace.as_ref().expect("a trace is served").trace;
         let text = std::str::from_utf8(&v.evidence_json).map_err(|e| e.to_string())?;
-        serde_json::to_vec(&trace::answer(t, &v.path, text, &v.evidence, &|p| for_display(p))).map(Bytes::from).map_err(|e| e.to_string())
+        // V1 support rule: a project changed since the evidence was taken
+        // gets no current trace; the answer is kept as the previous
+        // results, historical, beside what changed and how. Sources are
+        // read only inside the approved source root (#248).
+        let snapshot = butterfly_model::claimcheck::snapshot_within(&v.evidence, Some(&st.authority.source_root));
+        let answer = if snapshot.is_empty() {
+            trace::answer(t, &v.path, text, &v.evidence, &|p| for_display(p), butterfly_trace::sidecar::Snapshot::Within(&st.authority.source_root))
+        } else {
+            let answer = trace::answer(t, &v.path, text, &v.evidence, &|p| for_display(p), butterfly_trace::sidecar::Snapshot::Skip);
+            let mut changed = serde_json::json!({
+                "state": "project-changed",
+                "projectChanges": snapshot,
+                "rebuild": "Rebuild and rerun your tests (prepare, collect, ingest), then build the trace again",
+                "historical": if answer["state"] == "current" { answer.clone() } else { serde_json::Value::Null },
+            });
+            for k in ["sidecar", "config", "profile", "level"] {
+                if let Some(x) = answer.get(k) {
+                    changed[k] = x.clone();
+                }
+            }
+            changed
+        };
+        serde_json::to_vec(&answer).map(Bytes::from).map_err(|e| e.to_string())
     })
     .await
     {
@@ -1343,14 +1378,14 @@ async fn gates_handler(State(s): State<Arc<AppState>>, Query(q): Query<GateQuery
     };
     let st = s.clone();
     let serve_min = s.min_mcdc;
-    match run_blocking(&s, move || gates_body(&st.variants[i], &th, serve_min)).await {
+    match run_blocking(&s, move || gates_body(&st.variants[i], &th, serve_min, &st.authority)).await {
         Ok(body) => json_response(body),
         Err(r) => r,
     }
 }
 
 /// The gates' answer for one variant, as JSON: the work behind /api/gates.
-fn gates_body(v: &Variant, th: &butterfly_ingest::gate::Thresholds, serve_min_mcdc: Option<f64>) -> String {
+fn gates_body(v: &Variant, th: &butterfly_ingest::gate::Thresholds, serve_min_mcdc: Option<f64>, auth: &freshness::Authority) -> String {
     let ev = &*v.evidence;
     let res = v.lock_resolutions().clone();
     // The MC/DC floor in effect, resolved as `check` resolves it (review of
@@ -1373,6 +1408,11 @@ fn gates_body(v: &Variant, th: &butterfly_ingest::gate::Thresholds, serve_min_mc
     let work = butterfly_ingest::worklist::compute(ev, &res);
     let impact = butterfly_ingest::impact::compute(ev, &res).ok();
     let claims = v.requirements.as_ref().map(|q| butterfly_model::claimcheck::compare(ev, q));
+    // V1 support rule: the evidence is a snapshot of the project. When the
+    // project has changed since, the claims are kept only as the previous
+    // results -- historical, no current credit -- with what changed and how.
+    let snapshot = if claims.is_some() { butterfly_model::claimcheck::snapshot_within(ev, Some(&auth.source_root)) } else { Vec::new() };
+    let (claims, historical_claims) = if snapshot.is_empty() { (claims, None) } else { (None, claims) };
 
     // The command that does the same thing, so a reader can hand it to an
     // engineer or put it in CI. The GUI teaching the CLI beats the GUI
@@ -1414,6 +1454,8 @@ fn gates_body(v: &Variant, th: &butterfly_ingest::gate::Thresholds, serve_min_mc
         "worklistTotal": work.len(),
         "impact": impact,
         "claims": claims,
+        "projectChanges": snapshot,
+        "historicalClaims": historical_claims,
         // `check` exits 3 on a breach; say the same thing here so the two
         // cannot disagree about whether a build passes.
         "wouldExit": if breaches.is_empty() { 0 } else { 3 },
@@ -1622,7 +1664,27 @@ async fn evidence_handler(State(s): State<Arc<AppState>>, Query(q): Query<VQuery
     };
     // A reference-count increment, not a copy of the document (#73). The
     // explicit Content-Type replaces the octet-stream one `Bytes` implies.
-    json_response(v.evidence_json.clone())
+    json_response(v.served_json.clone())
+}
+
+/// The evidence text to serve when its attribution caveat was restated: the
+/// one JSON string that held the old caveat replaced by the new one, every
+/// other byte as read. `None` when nothing was restated. A file that does
+/// not hold the old caveat exactly once, as this serializer writes it, is
+/// served re-serialized from the parsed evidence rather than with the old
+/// claim left in.
+fn served_text(read: &str, restated: Option<(String, String)>) -> Result<Option<String>> {
+    let Some((old, new)) = restated else { return Ok(None) };
+    let quoted = serde_json::to_string(&old)?;
+    if read.matches(&quoted).count() == 1 {
+        return Ok(Some(read.replacen(&quoted, &serde_json::to_string(&new)?, 1)));
+    }
+    let mut v: serde_json::Value = serde_json::from_str(read)?;
+    let cav = v.pointer_mut("/provenance/caveats").and_then(serde_json::Value::as_array_mut).context("no provenance caveats")?;
+    for c in cav.iter_mut().filter(|c| c.as_str() == Some(old.as_str())) {
+        *c = serde_json::Value::String(new.clone());
+    }
+    Ok(Some(serde_json::to_string(&v)?))
 }
 
 /// The standalone report. It reparsed the whole evidence and rendered a new
@@ -1862,6 +1924,22 @@ fn update(v: &Variant, written: Option<&str>, mutate: impl FnOnce(&mut Resolutio
 mod tests {
     use super::*;
 
+    #[test]
+    fn served_text_replaces_only_the_restated_caveat() {
+        // Module 05 F14: the old claim is not served; every other byte is
+        let read = "{\"a\": 1,\n \"provenance\": {\"caveats\": [\"x\", \"per-test attribution: 2 of 2 export(s) attributed.\"]}}";
+        let restated = Some(("per-test attribution: 2 of 2 export(s) attributed.".to_string(), "per-test attribution: 2 of 2 export(s) kept; 0 bound, 2 not bound".to_string()));
+        let out = served_text(read, restated).unwrap().unwrap();
+        assert_eq!(out, read.replace("2 of 2 export(s) attributed.", "2 of 2 export(s) kept; 0 bound, 2 not bound"));
+        // written otherwise (escaped differently): re-serialized, the claim gone
+        let odd = read.replace("attributed.", "attribut\\u0065d.");
+        let restated = Some(("per-test attribution: 2 of 2 export(s) attributed.".to_string(), "new".to_string()));
+        let out = served_text(&odd, restated).unwrap().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["provenance"]["caveats"], serde_json::json!(["x", "new"]));
+        assert_eq!(served_text(read, None).unwrap(), None);
+    }
+
     // ---- the paths the Gates command prints (#214) ------------------------
     //
     // `current_dir()` is process-global, so nothing here changes it: these
@@ -1973,10 +2051,13 @@ mod tests {
         }
 
         pub(super) fn variant_with(dir: &Path, functions: usize) -> Variant {
+            // one buffer, served as read: nothing was restated
+            let read: Bytes = evidence_json_with_functions(functions).into();
             Variant {
                 name: "v".into(),
                 path: dir.join("evidence.json"),
-                evidence_json: evidence_json_with_functions(functions).into(),
+                served_json: read.clone(),
+                evidence_json: read,
                 summary: serde_json::json!({}),
                 resolutions: Mutex::new(Resolutions { schema: RESOLUTIONS_SCHEMA.into(), entries: Vec::new() }),
                 resolutions_path: dir.join("resolutions.json"),

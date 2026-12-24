@@ -80,8 +80,8 @@ pub(crate) fn prepare(opts: TraceOptions, names: &[String]) -> anyhow::Result<Tr
 /// resolve on this machine. That directory is the operator's layout, not the
 /// client's business (#340): wherever it begins a path in the answer it is
 /// written as the operator gave it instead.
-pub(crate) fn answer(t: &Trace, path: &Path, text: &str, ev: &butterfly_model::Evidence, display: &dyn Fn(&Path) -> String) -> Value {
-    let (mut v, root) = unscrubbed(t, path, text, ev, display);
+pub(crate) fn answer(t: &Trace, path: &Path, text: &str, ev: &butterfly_model::Evidence, display: &dyn Fn(&Path) -> String, snapshot: sidecar::Snapshot) -> Value {
+    let (mut v, root) = unscrubbed(t, path, text, ev, display, snapshot);
     // the directory of the configuration the answer was checked against, as
     // that load resolved it: not resolved a second time, which could differ
     // or fail and leave it in the answer
@@ -168,7 +168,7 @@ fn unroot_str(s: &str, dir: &str, given: &str) -> String {
     out
 }
 
-fn unscrubbed(t: &Trace, path: &Path, text: &str, ev: &butterfly_model::Evidence, display: &dyn Fn(&Path) -> String) -> (Value, Option<PathBuf>) {
+fn unscrubbed(t: &Trace, path: &Path, text: &str, ev: &butterfly_model::Evidence, display: &dyn Fn(&Path) -> String, snapshot: sidecar::Snapshot) -> (Value, Option<PathBuf>) {
     let o = &t.opts;
     let place = json!({ "sidecar": display(&o.sidecar), "config": display(&o.config) });
     let refused = |state: &str, reasons: Vec<String>| {
@@ -188,7 +188,7 @@ fn unscrubbed(t: &Trace, path: &Path, text: &str, ev: &butterfly_model::Evidence
     };
     let root = Some(cfg.root.clone());
     let profile = t.profile.unwrap_or(cfg.profile);
-    let cur = sidecar::currency(&side, &cfg, profile, path, text, ev, o.variant.as_deref(), &o.tool);
+    let cur = sidecar::currency_with(&side, &cfg, profile, path, text, ev, o.variant.as_deref(), &o.tool, snapshot);
     let (Some(report), Some(binding)) = (cur.report(), cur.binding.as_ref()) else {
         let mut v = refused("stale", cur.reasons);
         v["profile"] = json!(profile.name());

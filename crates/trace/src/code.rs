@@ -69,6 +69,7 @@ use crate::config::{CodeLink, Config};
 use crate::finding::Finding;
 use crate::model::{Class, Kind, Obligation, Outcome};
 use crate::records::{Record, Set};
+use butterfly_model::claimcheck::RootFrom;
 use butterfly_model::limits::{self, Limits};
 use butterfly_model::nesting::{colocated, within};
 use butterfly_model::{Evidence, Function};
@@ -230,16 +231,28 @@ fn normalise(p: &Path) -> Option<Vec<String>> {
 }
 
 /// An absolute evidence path relative to the source root, compared as
-/// written and, failing that, as both resolve on this machine. `None` when
-/// it lies outside the root.
+/// written: never resolved on this machine, where a link put in after ingest
+/// would move a file the evidence placed outside the root into it (review of
+/// a96be5b). `None` when it lies outside the root.
 fn relative_abs(p: &Path, roots: &[PathBuf]) -> Option<Vec<String>> {
-    for r in roots {
-        if let Ok(rel) = p.strip_prefix(r) {
-            return normalise(rel);
+    roots.iter().find_map(|r| p.strip_prefix(r).ok().and_then(normalise))
+}
+
+/// `p` made absolute against the working directory, `.` and `..` read as
+/// written: what the configuration says, not where links lead now.
+pub fn lexical(p: &Path) -> PathBuf {
+    let p = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_path_buf()) };
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
         }
     }
-    let canon = p.canonicalize().ok()?;
-    roots.iter().find_map(|r| canon.strip_prefix(r).ok().and_then(normalise))
+    out
 }
 
 /// A relative evidence path -- a prefix-mapped build records them -- placed
@@ -388,6 +401,11 @@ struct Index<'a> {
     by_file: HashMap<usize, Vec<usize>>,
     /// Function id to its position in `ev.functions`.
     at: HashMap<usize, usize>,
+    /// The recorded owners of functions the measurement left out, as the
+    /// evidence writes them, and where each stands: a claim's path is
+    /// matched against them as against the analysed files (ownership
+    /// contract R10, R12).
+    owners: Vec<(String, Scope)>,
 }
 
 impl<'a> Index<'a> {
@@ -422,7 +440,21 @@ impl<'a> Index<'a> {
             }
         }
         let at = ev.functions.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
-        Index { ev, scope, places, by_file, at }
+        let mut owners: Vec<(String, Scope)> = Vec::new();
+        for o in ev.provenance.unmeasured_functions.iter().filter(|u| u.owners_known).flat_map(|u| u.files.iter()) {
+            if owners.iter().any(|(p, _)| p == o) {
+                continue;
+            }
+            let p = Path::new(o);
+            let rel = if p.is_absolute() { relative_abs(p, roots) } else { normalise(p) };
+            let s = match rel {
+                None => Scope::Outside,
+                Some(r) if cfg.exclude.iter().any(|g| crate::glob::matches(g, &r.join("/"))) => Scope::Excluded(r),
+                Some(r) => Scope::In(r),
+            };
+            owners.push((o.clone(), s));
+        }
+        Index { ev, scope, places, by_file, at, owners }
     }
 
     fn function(&self, id: usize) -> Option<&Function> {
@@ -513,6 +545,59 @@ impl<'a> Index<'a> {
         Some(Place { file, function: f.name.clone(), function_id: first, lines: (f.line_start, f.line_end), whole: true })
     }
 
+    /// The files a claim's path selects (§7.2, ownership contract R10, R12):
+    /// the analysed files, and the recorded owners of functions left out of
+    /// the measurement, whose path is `want`; failing any, those whose path
+    /// is longer and ends with it. Excluded files are taken out of the tier;
+    /// a tier of excluded files only is out of scope, and an excluded exact
+    /// file never falls through to the suffix tier.
+    #[allow(clippy::type_complexity)]
+    fn select(&self, want: &[String]) -> Result<(BTreeSet<usize>, Vec<String>, &'static str), Resolution> {
+        let shown = want.join("/");
+        let tier = |pred: &dyn Fn(&Vec<String>) -> bool| {
+            let (mut inside, mut excluded, mut owners_in, mut owners_ex) = (BTreeSet::new(), 0usize, Vec::new(), 0usize);
+            for (&id, s) in &self.scope {
+                match s {
+                    Scope::In(r) if pred(r) => {
+                        inside.insert(id);
+                    }
+                    Scope::Excluded(r) if pred(r) => excluded += 1,
+                    _ => {}
+                }
+            }
+            for (p, s) in &self.owners {
+                match s {
+                    Scope::In(r) if pred(r) => owners_in.push(p.clone()),
+                    Scope::Excluded(r) if pred(r) => owners_ex += 1,
+                    _ => {}
+                }
+            }
+            (inside, owners_in, excluded + owners_ex)
+        };
+        let (exact_in, exact_owners, exact_ex) = tier(&|r| r[..] == want[..]);
+        if !exact_in.is_empty() || !exact_owners.is_empty() {
+            return Ok((exact_in, exact_owners, "is"));
+        }
+        if exact_ex > 0 {
+            return Err(Resolution::OutOfScope { reason: format!("{shown} is excluded by [trace] exclude") });
+        }
+        let (suffix_in, suffix_owners, suffix_ex) = tier(&|r| r.len() > want.len() && r.ends_with(want));
+        if suffix_in.is_empty() && suffix_owners.is_empty() && suffix_ex > 0 {
+            return Err(Resolution::OutOfScope { reason: format!("the only analysed files ending with {shown} are excluded by [trace] exclude") });
+        }
+        Ok((suffix_in, suffix_owners, "ends with"))
+    }
+
+    /// The function left out of the measurement a claim may name, among the
+    /// in-scope files of the tier its path selects (ownership contract R1).
+    fn withheld(&self, claim: &str) -> Option<&'a butterfly_model::UnmeasuredFunction> {
+        let (path, symbol) = split_claim(claim)?;
+        let want = normalise(Path::new(path)).filter(|w| !w.is_empty())?;
+        let (files, owners, _) = self.select(&want).ok()?;
+        let paths: BTreeSet<&str> = files.iter().filter_map(|&id| self.ev.files.iter().find(|f| f.id == id)).map(|f| f.path.as_str()).collect();
+        butterfly_model::claimcheck::possible_owner(self.ev, symbol, &|p| paths.contains(p) || owners.iter().any(|o| o == p))
+    }
+
     /// §7.2: the exact path first; failing any file at that exact path, the
     /// files whose path ends with it, component by component and in that
     /// direction only. One function is resolved; more is ambiguous. Code
@@ -526,33 +611,10 @@ impl<'a> Index<'a> {
         let Some(want) = normalise(Path::new(path)).filter(|w| !w.is_empty()) else {
             return Resolution::Unresolved { reason: format!("{path:?} is not a path under the source root") };
         };
-        let files_where = |pred: &dyn Fn(&Vec<String>) -> bool| -> (BTreeSet<usize>, BTreeSet<usize>) {
-            let (mut inside, mut excluded) = (BTreeSet::new(), BTreeSet::new());
-            for (&id, s) in &self.scope {
-                match s {
-                    Scope::In(r) if pred(r) => {
-                        inside.insert(id);
-                    }
-                    Scope::Excluded(r) if pred(r) => {
-                        excluded.insert(id);
-                    }
-                    _ => {}
-                }
-            }
-            (inside, excluded)
-        };
         let shown = want.join("/");
-        let (exact_in, exact_ex) = files_where(&|r| *r == want);
-        let (files, how) = if !exact_in.is_empty() {
-            (exact_in, "is")
-        } else if !exact_ex.is_empty() {
-            return Resolution::OutOfScope { reason: format!("{shown} is excluded by [trace] exclude") };
-        } else {
-            let (suffix_in, suffix_ex) = files_where(&|r| r.len() > want.len() && r.ends_with(&want));
-            if suffix_in.is_empty() && !suffix_ex.is_empty() {
-                return Resolution::OutOfScope { reason: format!("the only analysed files ending with {shown} are excluded by [trace] exclude") };
-            }
-            (suffix_in, "ends with")
+        let (files, how) = match self.select(&want) {
+            Ok((files, _, how)) => (files, how),
+            Err(r) => return r,
         };
         if files.is_empty() {
             return Resolution::Unresolved { reason: format!("no analysed file is or ends with {shown}") };
@@ -593,6 +655,57 @@ pub(crate) fn place_name(p: &Place) -> String {
     }
 }
 
+/// The prefix of an unresolved claim that may name a function left out of
+/// the measurement: not checked, never missing code.
+const LEFT_OUT: &str = "may name code the measurement left out: ";
+
+/// The prefix of a claim of evidence that records no source root and fits
+/// several, under which the claim names different code: not checked, never
+/// missing code (ownership contract draft 4.1, L).
+const ROOT_UNAVAILABLE: &str = "root-unavailable: ";
+
+/// The source root the evidence identifies, as saved: the one ingest
+/// recorded, or for evidence that records none, the only one its labels fit
+/// ([`RootFrom::of`], the decision claims takes too).
+pub fn evidence_root(ev: &Evidence) -> Option<PathBuf> {
+    if let Some(r) = ev.provenance.source_root.as_deref() {
+        return Some(PathBuf::from(r));
+    }
+    match RootFrom::of(ev) {
+        RootFrom::Known(Some(c)) => Some(PathBuf::from(butterfly_model::claimcheck::root_path(&c))),
+        _ => None,
+    }
+}
+
+/// The configuration's source root against the root the evidence
+/// identifies (draft 4.1, Q): `Some((ours, theirs))` when the configuration
+/// names another folder. It names the saved root when, as written or
+/// resolved now, it is that root; the saved root itself is never resolved
+/// again, so no change on disk since ingest -- a link in its place or in
+/// place of a folder above it -- moves it (reviews of 51e3c49, a96be5b).
+pub fn source_root_conflict(cfg: &Config, ev: &Evidence) -> Option<(PathBuf, PathBuf)> {
+    let theirs = evidence_root(ev)?;
+    let written = lexical(&cfg.source_root);
+    let resolved = cfg.source_root.canonicalize().ok();
+    let named = cfg.source_root_named.as_deref().map(lexical);
+    let same = written == theirs || resolved.as_ref() == Some(&theirs) || named.as_ref() == Some(&theirs);
+    (!same).then(|| (resolved.unwrap_or(written), theirs))
+}
+
+/// What a resolution names, whatever root its places are shown from.
+fn named(r: &Resolution) -> (u8, Vec<usize>, bool) {
+    match r {
+        Resolution::Resolved { place } => (0, vec![place.function_id], false),
+        Resolution::Ambiguous { candidates } => {
+            let mut ids: Vec<usize> = candidates.iter().map(|p| p.function_id).collect();
+            ids.sort_unstable();
+            (1, ids, false)
+        }
+        Resolution::Unresolved { reason } => (2, vec![], reason.starts_with(LEFT_OUT)),
+        Resolution::OutOfScope { .. } => (3, vec![], false),
+    }
+}
+
 /// Why a disputed link credits nothing: the prefix the other passes look for.
 const DISPUTED: &str = "disputed: its claim and its implements tags name different code (TR-K-03)";
 
@@ -603,19 +716,57 @@ const DISPUTED: &str = "disputed: its claim and its implements tags name differe
 /// nothing in silence.
 pub fn analyse(cfg: &Config, set: &Set, ev: &Evidence) -> Result<Code, String> {
     let canon = cfg.source_root.canonicalize().map_err(|e| format!("[trace] source_root {}: {e}", cfg.source_root.display()))?;
-    let absolute = std::env::current_dir().map(|d| d.join(&cfg.source_root)).unwrap_or_else(|_| cfg.source_root.clone());
+    // one root for claims and trace, whoever asks for the analysis
+    if let Some((ours, theirs)) = source_root_conflict(cfg, ev) {
+        return Err(format!(
+            "[trace] source_root is {}, but the evidence's source root is {}: claims would be read against other files than the ones measured",
+            ours.display(),
+            theirs.display()
+        ));
+    }
+    let absolute = lexical(&cfg.source_root);
     let mut roots = vec![canon];
     if absolute != roots[0] {
         roots.push(absolute);
     }
+    // files are placed under the root the evidence identifies, as saved;
+    // only evidence that identifies none is placed under the configuration's
+    if let Some(saved) = evidence_root(ev) {
+        roots = vec![saved];
+    }
     let idx = Index::new(cfg, ev, &roots);
+    // evidence that records no source root and fits several: each of them
+    // is read too, and a claim decided only where they agree (draft 4.1, L)
+    let plausible = match RootFrom::of(ev) {
+        RootFrom::Plausible(v) => v,
+        RootFrom::Known(_) => vec![],
+    };
+    let others: Vec<Index> = plausible.iter().map(|c| PathBuf::from(butterfly_model::claimcheck::root_path(c))).map(|p| Index::new(cfg, ev, &[p])).collect();
+    let decide = |ix: &Index, claim: &str| {
+        let mut resolution = ix.resolve(claim);
+        // a function the measurement left out may be the one, in the
+        // tier and scope the claim's path selects: the claim is not
+        // missing code and credits no measured function it also matches;
+        // the requirement is decided not checked below (ownership
+        // contract R1, R12)
+        if !matches!(resolution, Resolution::OutOfScope { .. }) {
+            if let Some(u) = ix.withheld(claim) {
+                resolution = Resolution::Unresolved { reason: format!("{LEFT_OUT}{} is in the program, and left out of the measurement: {}", u.name, u.reason) };
+            }
+        }
+        resolution
+    };
     let mut code = Code::default();
 
     // ---- claims ----
     for r in set.records.iter().filter(|r| r.class != Class::Retired && r.kind.is_some_and(Kind::is_requirement)) {
         for claim in &r.code_claims {
-            let resolution = idx.resolve(claim);
+            let mut resolution = decide(&idx, claim);
+            if others.iter().any(|o| named(&decide(o, claim)) != named(&resolution)) {
+                resolution = Resolution::Unresolved { reason: format!("{ROOT_UNAVAILABLE}{}", butterfly_model::claimcheck::root_unavailable(&plausible)) };
+            }
             match &resolution {
+                Resolution::Unresolved { reason } if reason.starts_with(LEFT_OUT) || reason.starts_with(ROOT_UNAVAILABLE) => {}
                 Resolution::Unresolved { reason } => {
                     code.findings.push(Finding::error("TR-K-01", format!("{}: claim {claim} is unresolved: {reason}", r.id)).on(&r.id).at(&r.file, r.line))
                 }
@@ -798,7 +949,7 @@ pub fn analyse(cfg: &Config, set: &Set, ev: &Evidence) -> Result<Code, String> {
 
     // ---- O-LLR-CODE ----
     for r in set.records.iter().filter(|r| r.kind == Some(Kind::LowLevel) && r.class != Class::Retired) {
-        let decided = llr_code(cfg, r, &code.edges);
+        let decided = llr_code(cfg, r, &code.edges, ev);
         code.llr.insert(r.id.clone(), decided);
     }
 
@@ -877,7 +1028,7 @@ pub fn analyse(cfg: &Config, set: &Set, ev: &Evidence) -> Result<Code, String> {
 
 /// `O-LLR-CODE` for the LLR `r` (§7.3), from its implements edges as
 /// [`analyse`] marked them. A dispute is said there, of every requirement.
-fn llr_code(cfg: &Config, r: &Record, edges: &[Edge]) -> (Outcome, String) {
+fn llr_code(cfg: &Config, r: &Record, edges: &[Edge], ev: &Evidence) -> (Outcome, String) {
     let mine: Vec<&Edge> = edges.iter().filter(|e| e.role == Role::Implements && e.requirement == r.id).collect();
     let shown = |es: &[&&Edge]| es.iter().filter_map(|e| e.place()).map(place_name).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ");
     let yaml = |e: &&&Edge| matches!(e.source, Source::Yaml { .. });
@@ -896,6 +1047,27 @@ fn llr_code(cfg: &Config, r: &Record, edges: &[Edge]) -> (Outcome, String) {
             CodeLink::Either if !claims.is_empty() => (Outcome::Satisfied, format!("by claim {}", shown(&claims))),
             CodeLink::Either => (Outcome::Satisfied, format!("by tag at {}", shown(&tags))),
         };
+    }
+    // its code is, or may be, a function the measurement left out (its tag
+    // there, or a claim of one): not checked, never "no code" (review of
+    // a147880, P2-1)
+    let tagged = ev.provenance.unmeasured_functions.iter().find(|u| u.requirements.contains(&r.id));
+    if let Some(u) = tagged {
+        return (Outcome::NotChecked, format!("not measured: its code is, or may be, {}, which the measurement left out ({})", u.name, u.reason));
+    }
+    let claimed = mine.iter().find_map(|e| match (&e.source, &e.resolution) {
+        (Source::Yaml { .. }, Resolution::Unresolved { reason }) => reason.strip_prefix(LEFT_OUT),
+        _ => None,
+    });
+    if let Some(why) = claimed {
+        return (Outcome::NotChecked, format!("not measured: its code may be a function the measurement left out ({why})"));
+    }
+    let unplaced = mine.iter().find_map(|e| match (&e.source, &e.resolution) {
+        (Source::Yaml { .. }, Resolution::Unresolved { reason }) => reason.strip_prefix(ROOT_UNAVAILABLE),
+        _ => None,
+    });
+    if let Some(why) = unplaced {
+        return (Outcome::NotChecked, format!("not checked: {why}"));
     }
     let mut why: Vec<String> = Vec::new();
     for e in &mine {

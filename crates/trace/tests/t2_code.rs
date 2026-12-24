@@ -829,3 +829,95 @@ fn a_tag_only_some_compilations_read_as_a_comment_is_reported_and_not_counted() 
     let r = llr_1_by_tags("src/a.c", &["int x; /* a /* b */ @satisfies LLR-1 */", "", "int y;", "int f(void) {", "}"], (4, 5));
     assert!(k08(&r).is_empty(), "{}", check::render(&r));
 }
+
+/// A function the measurement left out (two statics under one profile
+/// name, review of a147880): its claim and its tag are not missing code.
+/// `O-LLR-CODE` is not checked, with the reason, and no TR-K-01 is raised;
+/// a claim of code that is not there still is.
+#[test]
+fn code_the_measurement_left_out_is_not_checked_and_never_no_code() {
+    let records = [
+        llr_claiming("LLR-1", &["a/sensor.c::limit"]),
+        llr_claiming("LLR-2", &[]),
+        llr_claiming("LLR-3", &["a/sensor.c::nothing"]),
+        // every source of the base name, and the measured one by its own
+        // path (review of e073c8f)
+        llr_claiming("LLR-4", &["sensor.c::limit"]),
+        llr_claiming("LLR-5", &["c/sensor.c::limit"]),
+    ];
+    let d = project(&toml("C"), &[("r.yaml", &reqs(&records))]);
+    let mut ev = evidence(
+        &d,
+        &[
+            ("a/sensor.c", &["static int limit(int x) { return x; } /* @satisfies LLR-2 */", "int left(int x) { return limit(x); }"]),
+            ("c/sensor.c", &["int limit(int x) { return x; }"]),
+        ],
+        &[("a/sensor.c", "left", 2, 2), ("c/sensor.c", "limit", 1, 1)],
+    );
+    ev.provenance.unmeasured_functions = vec![butterfly_model::UnmeasuredFunction {
+        name: "sensor.c:limit".into(),
+        files: vec![d.join("a/sensor.c").display().to_string()],
+        owners_known: false,
+        requirements: vec!["LLR-2".into()],
+        reason: "two functions of the program share the profile name sensor.c:limit".into(),
+    }];
+    let r = run_ev(&d, Profile::Development, &ev);
+    for id in ["LLR-1", "LLR-2"] {
+        let (outcome, why) = row_of(&r, "O-LLR-CODE", id);
+        assert_eq!(outcome, &Outcome::NotChecked, "{id}: {why}");
+        assert!(why.contains("not measured") && why.contains("sensor.c:limit"), "{id}: {why}");
+    }
+    assert!(!r.findings.iter().any(|f| f.code == "TR-K-01" && f.id.as_deref() == Some("LLR-1")), "{}", check::render(&r));
+    // a claim that may name the left-out helper credits not the measured
+    // `limit` it also resolves to; that one, by its own path, is credited
+    let (outcome, why) = row_of(&r, "O-LLR-CODE", "LLR-4");
+    assert_eq!(outcome, &Outcome::NotChecked, "LLR-4: {why}");
+    assert_eq!(row_of(&r, "O-LLR-CODE", "LLR-5"), (&Outcome::Satisfied, "by claim c/sensor.c::limit"));
+    // code that is not in the program is still unresolved
+    assert!(r.findings.iter().any(|f| f.code == "TR-K-01" && f.id.as_deref() == Some("LLR-3")), "{}", check::render(&r));
+    assert_eq!(row_of(&r, "O-LLR-CODE", "LLR-3").0, &Outcome::Gap);
+}
+#[test]
+fn review_n8b_exact_root() {
+    let mut errors = Vec::new();
+    for known in [true, false] {
+        let d = project(
+            &toml("C"),
+            &[(
+                "r.yaml",
+                &reqs(&[llr_claiming("LLR-1", &["sensor.c::limit"]), llr_claiming("LLR-2", &["a/sensor.c::limit"]), llr_claiming("LLR-4", &["missing/sensor.c::limit"])]),
+            )],
+        );
+        let mut ev = evidence(
+            &d,
+            &[
+                ("a/sensor.c", &["static int limit(int i) {return i;}", "int left(int i) {return limit(i);}"]),
+                ("b/sensor.c", &["static int limit(int i) {return i;}", "int right(int i) {return limit(i);}"]),
+                ("sensor.c", &["int limit(int i) {return i;}"]),
+            ],
+            &[("a/sensor.c", "left", 2, 2), ("b/sensor.c", "right", 2, 2), ("sensor.c", "limit", 1, 1)],
+        );
+        ev.provenance.unmeasured_functions = vec![butterfly_model::UnmeasuredFunction {
+            name: "sensor.c:limit".into(),
+            files: if known {
+                vec![d.join("a/sensor.c").display().to_string(), d.join("b/sensor.c").display().to_string()]
+            } else {
+                vec![d.join("a/sensor.c").display().to_string()]
+            },
+            owners_known: known,
+            requirements: vec![],
+            reason: "shared local profile".into(),
+        }];
+        for profile in [Profile::Development, Profile::Release] {
+            let r = run_ev(&d, profile, &ev);
+            assert_eq!(row_of(&r, "O-LLR-CODE", "LLR-2").0, &Outcome::NotChecked);
+            assert_eq!(row_of(&r, "O-LLR-CODE", "LLR-4").0, &Outcome::Gap);
+            let (outcome, why) = row_of(&r, "O-LLR-CODE", "LLR-1");
+            println!("exact-root known={known} {profile:?} {outcome:?} {why}");
+            if outcome != &Outcome::Satisfied {
+                errors.push(format!("known={known} {profile:?} sensor.c::limit lost credit {why}"));
+            }
+        }
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}

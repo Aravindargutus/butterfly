@@ -407,12 +407,15 @@ test('a selection that is not a requirement row says what it is', () => {
 
 // ---- from the code (M5) ----
 
-// The page's evidence: a.c's text, and two measured runs -- one under the
-// name of an execution the trace declares, one under no such name.
+// The page's evidence: a.c's text, and two measured runs of collection
+// ci-1, each linked by the engine to its execution -- one of an execution
+// the trace declares, one of a test it does not.
+const LINK = (execution, test) => JSON.stringify({ adapter: 'generic', run: 'ci-1', execution, test, resultsSha256: 'r', exportSha256: 'x' });
 function withEvidence(run) {
   run(`S.ev = { files: [{ text: Array.from({ length: 16 }, (_, i) => 'line ' + (i + 1)) }, { text: ['int main() {', '}'] }],
     functions: [{ id: 0, name: 'f', fileId: 0, lineStart: 1, lineEnd: 5 }, { id: 1, name: 'ns::g', fileId: 0, lineStart: 11, lineEnd: 15 }, { id: 2, name: 'main', fileId: 1, lineStart: 1, lineEnd: 2 }],
-    tests: [{ name: 't::n', functions: [0], lines: { 0: [[1, 3], [7, 8]] } }, { name: 'smoke', functions: [0, 1], lines: { 0: [[2, 2], [12, 13]] } }] };`);
+    tests: [{ name: 't::n', functions: [0], lines: { 0: [[1, 3], [7, 8]] }, execution: ${LINK('e1', 't::n')} },
+      { name: 'smoke', functions: [0, 1], lines: { 0: [[2, 2], [12, 13]] }, execution: ${LINK('e3', 'smoke')} }] };`);
 }
 function codePage(sel, opts = {}) {
   const env = setup();
@@ -535,9 +538,45 @@ test('reach is joined by test name and adapter, and says so where nothing was me
   assert.match(panel, /t::rgeneric · run ci-1Test failed · reach not measured/);
   assert.match(panel, /smoke reached lines 2; it verifies nothing this function is credited with/);
   const none = codePage('0', { noTests: true }).body.textContent;
-  assert.match(none, /This evidence has no per-test coverage, so no test's reach can be shown\./);
+  assert.match(none, /This evidence has no per-test coverage linked to an execution, so no test's reach can be shown\./);
   // the heading never says measured where nothing listed was
   assert.match(none, /Reach not measured this evidence has no per-test coverage/);
+});
+
+test('an export that only carries a test\'s name, or is linked to another execution, gives that test no reach', () => {
+  // the exchange the link is for: a file named t::n holding what another
+  // execution reached must never be drawn as t::n's (BF-SETUP-070)
+  const reach = (js) => {
+    const env = setup();
+    withEvidence(env.run);
+    env.run(js);
+    env.context.__d = sample();
+    env.context.__idx = env.run('traceIndex(__d)');
+    return JSON.parse(JSON.stringify(env.run('tReach(__idx, __idx.v.functions[0])')));
+  };
+  const tn = r => r.reach.find(t => t.name === 't::n');
+  const named = reach('delete S.ev.tests[0].execution;');
+  assert.equal(tn(named).measured, false);
+  assert.equal(tn(named).cov.why, 'a coverage export carries its name, but nothing links it to this execution, so it is not used');
+  assert.equal(named.unlinked, 1);
+  assert.ok(!named.others.some(o => o.name === 't::n'), 'nor is it listed as another measured test');
+  // linked to t::r's execution while it carries t::n's name: neither is it
+  const crossed = reach(`S.ev.tests[0].execution = ${LINK('e2', 't::r')};`);
+  assert.deepEqual(crossed.reach.map(t => t.measured), [false, false]);
+  // linked to t::n in another run
+  const old = reach(`S.ev.tests[0].execution.run = 'ci-0';`);
+  assert.equal(tn(old).measured, false);
+  // and the panel says so
+  const env = setup();
+  withEvidence(env.run);
+  env.run('for (const t of S.ev.tests) delete t.execution;');
+  env.context.__d = sample();
+  const idx = env.run('traceIndex(__d)');
+  const body = new Element('div');
+  env.context.renderTraceCode(body, idx, '0');
+  assert.match(body.textContent, /This evidence has no per-test coverage linked to an execution/);
+  assert.match(body.textContent, /2 coverage exports carry a test's name but no link to the execution measured, so what they reached is not shown\./);
+  assert.doesNotMatch(body.textContent, /requirement lines? reached/);
 });
 
 test('the trace panel climbs every level, says how each link is made, and lays out the verification', () => {
@@ -839,7 +878,9 @@ test('typing in a search filters as the words are typed, not as they stood when 
 // names the function, and a tag of a project's own pattern places it on
 // line 11. The evidence holds no tag (the ingest does not read that
 // pattern; `evTags` gives it one): the trace's links decide. The per-test
-// coverage is Monarch run r1's own profiles, unless `exports`.
+// coverage is Monarch run r1's own profiles, unless `exports`: then each
+// export carries the link the engine verified (`links` by test name, else
+// solo's to generic run g-1 and the others' to Monarch run r1).
 function sensorPage(opts = {}) {
   const env = setup();
   env.run(`S.ev = { files: [{ text: Array.from({ length: 16 }, (_, i) => 'line ' + (i + 1)),
@@ -847,7 +888,7 @@ function sensorPage(opts = {}) {
     functions: [{ id: 0, fileId: 0, lineStart: 9, lineEnd: 14, requirements: [], lineRequirements: ${JSON.stringify(opts.evTags || {})} }],
     tests: [{ name: 'valid', functions: [0], lines: { 0: [[9, 10], [13, 14]] } }, { name: 'fault', functions: [0], lines: { 0: [[9, 12], [14, 14]] } },
       { name: 'stray', functions: [0], lines: { 0: [[9, 10]] } }, { name: 'solo', functions: [0], lines: { 0: [[9, 11]] } }] };
-    ${opts.exports ? '' : `S.ev.testResults = { sha256: 'r1', coverageProfiles: { directory: 'p', collected: 3, absent: 0, unreadable: 0 },
+    ${opts.exports ? `for (const t of S.ev.tests) t.execution = ${JSON.stringify(opts.links || {})}[t.name] || (t.name === 'solo' ? { adapter: 'generic', run: 'g-1', execution: 'e1', test: 'solo' } : { adapter: 'monarch', run: 'r1', execution: t.name, test: t.name });` : `S.ev.testResults = { sha256: 'r1', coverageProfiles: { directory: 'p', collected: 3, absent: 0, unreadable: 0 },
       tests: ['valid', 'fault', 'stray', 'solo'].map((id, k) => ({ id, coverage: { testRun: k, inAggregate: true } })) };`}
     ${opts.profilesOnly ? `S.ev.testResults = { sha256: 'r1', coverageProfiles: { directory: 'p', collected: 3, absent: 0, unreadable: 0 }, tests: [{ id: 'valid' }, { id: 'fault' }] };` : ''}`);
   if (opts.evJs) env.run(opts.evJs);
@@ -900,7 +941,7 @@ test('reach answers the fault-path question: each test against the lines the tra
     `stray${run}Test passed · 2/6 requirement lines reached (lines 9–10) · verifies LLR-1`,
     'Other measured tests that reached this function',
     'solo reached lines 9–11; it verifies nothing this function is credited with',
-    "Drawn only where a per-test measurement is bound to the execution: a Monarch run's own profile, or a coverage export under a test name one adapter alone runs. Never inferred from the links above.",
+    "Drawn only where a per-test measurement is bound to the execution: a Monarch run's own profile, or a collected run's export the engine verified as that execution's. Never inferred from the links above, nor from a test's name.",
   ]);
   // a tag only the evidence holds places nothing: the page shows the lines
   // the trace's links place (the server works them out; t3_view.rs tests
@@ -1182,9 +1223,10 @@ test('leaving the trace page drops the marked requirement with the rest of its s
   assert.deepEqual(JSON.parse(JSON.stringify(env.run('[S.traceOpen, S.traceLens, S.traceTop, S.traceDrawn]'))), [false, null, null, null]);
 });
 
-test('a Monarch run that made profiles, with coverage exports given instead, binds the exports by name', () => {
+test('a Monarch run that made profiles, with linked exports given instead, binds each by its link', () => {
   // the run recorded coverage_profiles, but the evidence's per-test coverage
-  // is --tests exports: no test carries a profile decision (#35 review)
+  // is exports: no test carries a profile decision (#35 review), and each
+  // export carries the execution the engine linked it to
   const execs = [{ procedure: 'TP-1', adapter: 'generic', test: 'solo', cases: ['TC-1N'], ended: 'pass', credit: 'credited', reason: 'passed', run: 'g-1' }];
   const rows = p => all(p.body, e => e.attrs.class === 't-reach')[0].children.map(e => e.textContent);
   const got = rows(sensorPage({ execs, exports: true, profilesOnly: true }));
@@ -1223,25 +1265,25 @@ test('two tests of one name under two adapters are two tests: each keeps its own
   assert.ok(got.includes("faultgeneric · run g-1Test failed · reach not measured: this evidence's per-test coverage is Monarch run r1's, and this generic execution is not of it"), got.join('\n'));
   assert.ok(!got.some(r => /Test failed · \d+\/\d+/.test(r)), 'the failure never takes the Monarch test\'s coverage');
   assert.ok(!got.some(r => /^faultmonarch.*Test failed/.test(r)), 'nor does the pass take the failure');
-  // coverage exports name no adapter: with two adapters running "fault",
-  // neither is bound; "valid", run by one, still is
+  // an export is bound by the execution it is linked to, never by its
+  // name: "fault"'s is Monarch r1's, so the generic "fault" has none
   const ex = rows(sensorPage({ execs, exports: true }));
-  const two = 'monarch and generic each run a test named fault, and a coverage export names no adapter';
-  assert.ok(ex.includes(`faultmonarch · run r1Test passed · reach not measured: ${two}`), ex.join('\n'));
-  assert.ok(ex.includes(`faultgeneric · run g-1Test failed · reach not measured: ${two}`), ex.join('\n'));
+  assert.ok(ex.includes('faultmonarch · run r1Test passed · 1/1 requirement line reached (line 11)'), ex.join('\n'));
+  assert.ok(ex.includes('faultgeneric · run g-1Test failed · reach not measured: a coverage export carries its name, but nothing links it to this execution, so it is not used'), ex.join('\n'));
   assert.ok(ex.includes('validmonarch · run r1Test passed · 4/6 requirement lines reached (lines 9–10, 13–14)'), ex.join('\n'));
+  // linked to the generic execution instead, it is that one's alone
+  const gen = rows(sensorPage({ execs, exports: true, links: { fault: { adapter: 'generic', run: 'g-1', execution: 'e2', test: 'fault' } } }));
+  assert.ok(gen.includes('faultgeneric · run g-1Test failed · 5/6 requirement lines reached (lines 9–12, 14)'), gen.join('\n'));
+  assert.ok(gen.includes('faultmonarch · run r1Test passed · reach not measured: a coverage export carries its name, but nothing links it to this execution, so it is not used'), gen.join('\n'));
   // a Monarch execution of another run does not take this run's profiles
   const old = rows(sensorPage({ mutate: d => { d.report.executions[0].run = 'r0'; } }));
   assert.ok(old.includes("faultmonarch · run r0Test passed · reach not measured: this evidence's per-test coverage is Monarch run r1's, and this monarch execution is not of it"), old.join('\n'));
-  // one measurement bound to two executions (one adapter's test in two
-  // runs) is one dot in the source, the same colour on both lines
+  // one adapter's test in two runs: the measurement is the run it is
+  // linked to, and the other run's execution of that name takes none of it
   const twice = [1, 2].map(k => ({ procedure: 'TP-1', adapter: 'generic', test: 'solo', cases: ['TC-1N'], ended: 'pass', credit: 'credited', reason: 'passed', run: `g-${k}` }));
-  const p2 = sensorPage({ execs: twice, exports: true });
-  assert.equal((all(p2.body, e => e.attrs.class === 'pane-tools')[0].textContent.match(/solo/g) || []).length, 1);
-  const soloDots = all(p2.body, e => (e.attrs.class || '').startsWith('t-r t-in') && e.textContent.startsWith('sologeneric'))
-    .map(r => all(r, x => x.attrs.class === 't-rdot')[0].attrs.style);
-  assert.equal(soloDots.length, 4, 'two runs, under each of the two requirements');
-  assert.equal(new Set(soloDots).size, 1);
+  const r2 = rows(sensorPage({ execs: twice, exports: true }));
+  assert.ok(r2.some(r => r.startsWith('sologeneric · run g-1Test passed · ') && /requirement lines? reached/.test(r)), r2.join('\n'));
+  assert.ok(r2.includes('sologeneric · run g-2Test passed · reach not measured: a coverage export carries its name, but nothing links it to this execution, so it is not used'), r2.join('\n'));
 });
 
 test('the copied chain gives each execution its run, how it ended, its credit, and why it gives none', () => {
@@ -1315,7 +1357,9 @@ test('an execution that did not run, or that no run of this build decides, takes
     { procedure: 'TP-1', adapter: 'generic', test: 'gone', cases: ['TC-1N'], ended: 'notRun', credit: 'gap', reason: 'absent from the run' },
     { procedure: 'TP-1', adapter: 'generic', test: 'elsewhere', cases: ['TC-1N'], ended: 'notChecked', credit: 'notChecked', reason: 'its result is not bound to the analysed build: its executable 1234 is not the analysed object' },
   ];
-  const evJs = `S.ev.tests.push({ name: 'gone', functions: [0], lines: { 0: [[9, 14]] } }, { name: 'elsewhere', functions: [0], lines: { 0: [[9, 14]] } });`;
+  // measurements linked to executions of those names in another run
+  const link = test => JSON.stringify({ adapter: 'generic', run: 'g-0', execution: 'e1', test });
+  const evJs = `S.ev.tests.push({ name: 'gone', functions: [0], lines: { 0: [[9, 14]] }, execution: ${link('gone')} }, { name: 'elsewhere', functions: [0], lines: { 0: [[9, 14]] }, execution: ${link('elsewhere')} });`;
   const rows = all(sensorPage({ execs, exports: true, evJs }).body, e => e.attrs.class === 't-reach')[0].children.map(e => e.textContent);
   assert.ok(rows.includes('gonegenericTest not run · reach not measured'), rows.join('\n'));
   assert.ok(rows.includes('elsewheregenericResult not checked · reach not measured: no run of the analysed build decides it'), rows.join('\n'));

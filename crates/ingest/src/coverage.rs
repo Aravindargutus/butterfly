@@ -137,6 +137,55 @@ pub struct CovFunction {
     pub filenames: Vec<String>,
 }
 
+/// The export with each function named in `names` taken out, and every line
+/// it spans, in each file, left without a count: what LLVM counted under a
+/// profile name two functions of the program share is neither function's,
+/// so it is shown as not measured, never as covered or as missed (review of
+/// the matrix r2, P1).
+/// A function [`withhold`] took out: its name, its sources, and the lines
+/// of its code in each.
+pub type Withheld = (String, Vec<String>, Vec<(String, u32, u32)>);
+
+/// Returns each function taken out.
+pub fn withhold(cov: &mut CovExport, names: &[String]) -> Vec<Withheld> {
+    let mut out: Vec<Withheld> = Vec::new();
+    if names.is_empty() {
+        return out;
+    }
+    let mut spans: Vec<(String, u32, u32)> = Vec::new();
+    cov.functions.retain(|f| {
+        if !names.contains(&f.name) {
+            return true;
+        }
+        let mut body = Vec::new();
+        for r in &f.regions {
+            if let Some(file) = f.filenames.get(r.file_id) {
+                spans.push((file.clone(), r.line_start, r.line_end));
+                if r.kind == KIND_CODE {
+                    body.push((file.clone(), r.line_start, r.line_end));
+                }
+            }
+        }
+        out.push((f.name.clone(), f.filenames.clone(), body));
+        false
+    });
+    for file in &mut cov.files {
+        let mine: Vec<(u32, u32)> = spans.iter().filter(|(f, ..)| *f == file.filename).map(|(_, a, b)| (*a, *b)).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let within = |l: u32| mine.iter().any(|(a, b)| l >= *a && l <= *b);
+        for s in file.segments.iter_mut().filter(|s| within(s.line)) {
+            s.has_count = false;
+            s.count = 0;
+        }
+        if let Some(d) = &mut file.direct_lines {
+            d.retain(|l, _| !within(*l));
+        }
+    }
+    out
+}
+
 pub fn parse(text: &str) -> Result<CovExport> {
     let root: Value = serde_json::from_str(text).context("coverage export is not valid JSON")?;
     let ty = root.get("type").and_then(Value::as_str).unwrap_or("");
